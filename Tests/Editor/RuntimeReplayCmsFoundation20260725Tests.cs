@@ -272,7 +272,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
-        public void ExternalDrain_UnregisteredLogicalCommandExecutesLiveButIsNotJournaled()
+        public void ExternalDrain_UnregisteredLogicalCommandIsRejectedBeforeExecution()
         {
             var registry = CreateValueRegistry();
             var bus = new RuntimeCommandsBus(
@@ -282,18 +282,31 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var command = new GameRuntimeCommand();
             command.AddOrReplace(logic);
             var beforeExecuteCount = 0;
+            var afterExecuteCount = 0;
+            var failedCount = 0;
+            var completedCount = 0;
             var journalCount = 0;
             var result = default(RuntimeCommandExecutionResult);
             bus.BeforeExecute += _ => beforeExecuteCount++;
+            bus.AfterExecute += _ => afterExecuteCount++;
+            bus.ExecuteFailed += (_, _) => failedCount++;
             bus.JournalEntryRecorded += _ => journalCount++;
-            bus.CommandCompleted += value => result = value;
+            bus.CommandCompleted += value =>
+            {
+                result = value;
+                completedCount++;
+            };
 
             bus.Enqueue(command);
             bus.Drain(applyBeforeTick: 11);
 
-            Assert.That(beforeExecuteCount, Is.EqualTo(1));
-            Assert.That(logic.ExecutionCount, Is.EqualTo(1));
+            Assert.That(beforeExecuteCount, Is.Zero);
+            Assert.That(logic.ExecutionCount, Is.Zero);
+            Assert.That(afterExecuteCount, Is.Zero);
+            Assert.That(failedCount, Is.EqualTo(1));
+            Assert.That(completedCount, Is.EqualTo(1));
             Assert.That(journalCount, Is.Zero);
+            Assert.That(bus.JournalSequence, Is.Zero);
             Assert.That(result.Status, Is.EqualTo(RuntimeCommandExecutionStatus.Unsupported));
             Assert.That(result.HasEncodedCommand, Is.False);
             Assert.That(result.HasJournalEntry, Is.False);
@@ -353,19 +366,37 @@ namespace DingoGameObjectsCMS.Tests.Editor
             };
             var command = new GameRuntimeCommand();
             command.AddOrReplace(logic);
+            var beforeExecuteCount = 0;
+            var afterExecuteCount = 0;
+            var failedCount = 0;
+            var completedCount = 0;
             var journalCount = 0;
             var result = default(RuntimeCommandExecutionResult);
+            bus.BeforeExecute += _ => beforeExecuteCount++;
+            bus.AfterExecute += _ => afterExecuteCount++;
+            bus.ExecuteFailed += (_, _) => failedCount++;
             bus.JournalEntryRecorded += _ => journalCount++;
-            bus.CommandCompleted += value => result = value;
+            bus.CommandCompleted += value =>
+            {
+                result = value;
+                completedCount++;
+            };
 
             bus.Enqueue(command);
             bus.Drain(applyBeforeTick: 13);
 
-            Assert.That(logic.Value, Is.EqualTo(109));
+            Assert.That(beforeExecuteCount, Is.Zero);
+            Assert.That(logic.Value, Is.EqualTo(9));
+            Assert.That(afterExecuteCount, Is.Zero);
+            Assert.That(failedCount, Is.EqualTo(1));
+            Assert.That(completedCount, Is.EqualTo(1));
             Assert.That(journalCount, Is.Zero);
+            Assert.That(bus.JournalSequence, Is.Zero);
             Assert.That(result.Status,
                 Is.EqualTo(RuntimeCommandExecutionStatus.Unsupported));
             Assert.That(result.ReplayJournalExcluded, Is.False);
+            Assert.That(result.HasEncodedCommand, Is.False);
+            Assert.That(result.HasJournalEntry, Is.False);
             Assert.That(result.Exception, Is.TypeOf<NotSupportedException>());
             Assert.That(
                 result.Exception.Message,

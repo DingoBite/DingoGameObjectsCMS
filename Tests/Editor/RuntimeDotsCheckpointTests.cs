@@ -258,33 +258,43 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void StoreRootPatch_RoundTripsWithoutAnAssetOrigin_AndChangesFingerprint()
         {
-            if (!RuntimeComponentTypeRegistry.TryGetId(typeof(NetworkOwner_GRC), out var componentTypeId))
+            using var registryScope = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest
             {
-                Assert.Ignore("The compiled runtime component registry is not initialized for NetworkOwner_GRC.");
+                Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION,
+                Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(1, typeof(NetworkOwner_GRC)) },
+                ReservedIds = new List<int>(),
+            });
+            Assert.That(RuntimeComponentTypeRegistry.TryGetId(typeof(NetworkOwner_GRC), out var componentTypeId), Is.True);
+
+            try
+            {
+                var storeId = new FixedString32Bytes("map");
+                var store = RuntimeStores.GetOrAddRuntimeStore(storeId);
+                store.TakeRootRW().AddOrReplace(new NetworkOwner_GRC { ConnectionId = 73 });
+                store.FlushToQuiescence();
+
+                var codecs = new RuntimePatchCodecRegistry("root-checkpoint-test");
+                codecs.Register(new RuntimeCheckpointNetworkOwnerCodec(componentTypeId));
+                var participant = new RuntimeStoresReplayCheckpointParticipant(_world, StoreRealm.Server, new GameAssetLibraryLock().Seal(), new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance), new RuntimeReplayStoreScope("map"));
+                var registry = CreateRegistry(participant);
+                var checkpoint = registry.Capture(12L, 0UL);
+                var before = registry.CaptureFingerprint(12L);
+
+                store.TakeRootRW().TakeRW<NetworkOwner_GRC>().ConnectionId = 99;
+                store.FlushToQuiescence();
+                var after = registry.CaptureFingerprint(12L);
+                Assert.That(after.OverallHash, Is.Not.EqualTo(before.OverallHash));
+
+                registry.Restore(checkpoint);
+
+                var restored = RuntimeStores.GetRuntimeStore(storeId, StoreRealm.Server);
+                Assert.That(restored.TakeRootRO().TakeRO<NetworkOwner_GRC>().ConnectionId, Is.EqualTo(73));
+                Assert.That(restored.TakeRootRO().Origin.InstanceGuid.isValid, Is.False);
             }
-
-            var storeId = new FixedString32Bytes("map");
-            var store = RuntimeStores.GetOrAddRuntimeStore(storeId);
-            store.TakeRootRW().AddOrReplace(new NetworkOwner_GRC { ConnectionId = 73 });
-            store.FlushToQuiescence();
-
-            var codecs = new RuntimePatchCodecRegistry("root-checkpoint-test");
-            codecs.Register(new RuntimeCheckpointNetworkOwnerCodec(componentTypeId));
-            var participant = new RuntimeStoresReplayCheckpointParticipant(_world, StoreRealm.Server, new GameAssetLibraryLock().Seal(), new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance), new RuntimeReplayStoreScope("map"));
-            var registry = CreateRegistry(participant);
-            var checkpoint = registry.Capture(12L, 0UL);
-            var before = registry.CaptureFingerprint(12L);
-
-            store.TakeRootRW().TakeRW<NetworkOwner_GRC>().ConnectionId = 99;
-            store.FlushToQuiescence();
-            var after = registry.CaptureFingerprint(12L);
-            Assert.That(after.OverallHash, Is.Not.EqualTo(before.OverallHash));
-
-            registry.Restore(checkpoint);
-
-            var restored = RuntimeStores.GetRuntimeStore(storeId, StoreRealm.Server);
-            Assert.That(restored.TakeRootRO().TakeRO<NetworkOwner_GRC>().ConnectionId, Is.EqualTo(73));
-            Assert.That(restored.TakeRootRO().Origin.InstanceGuid.isValid, Is.False);
+            finally
+            {
+                RuntimeStores.ResetState();
+            }
         }
 
         [Test]
