@@ -22,6 +22,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimeBaselineChunkPayloadBudget BaselineChunkPayloadBytes;
         public readonly Func<int, RuntimeSessionManifestSnapshot, RuntimeSessionHandshakeResult> ValidateManifest;
         public readonly Func<RuntimeCommandJournalBatch, bool> JournalBatchFitsTransport;
+        public readonly Action<int, ulong, RuntimeInputReceipt> InputReceipt;
 
         public RuntimeProtocolServerOutput(
             Action<int, RuntimeSessionManifestSnapshot> manifest,
@@ -35,7 +36,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<int, RuntimeCommandJournalBatch> journalBatch = null,
             Action<int, RuntimeCheckpointChunk> checkpointChunk = null,
             Func<int, RuntimeSessionManifestSnapshot, RuntimeSessionHandshakeResult> validateManifest = null,
-            Func<RuntimeCommandJournalBatch, bool> journalBatchFitsTransport = null)
+            Func<RuntimeCommandJournalBatch, bool> journalBatchFitsTransport = null,
+            Action<int, ulong, RuntimeInputReceipt> inputReceipt = null)
         {
             Manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
             Reject = reject ?? throw new ArgumentNullException(nameof(reject));
@@ -49,6 +51,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             CheckpointChunk = checkpointChunk;
             ValidateManifest = validateManifest;
             JournalBatchFitsTransport = journalBatchFitsTransport ?? (_ => true);
+            InputReceipt = inputReceipt;
             BaselineChunkPayloadBytes = baselineChunkPayloadBytes
                                         ?? throw new ArgumentNullException(
                                             nameof(baselineChunkPayloadBytes));
@@ -69,6 +72,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private readonly RuntimeNetworkTelemetry _telemetry;
         private readonly Dictionary<int, ConnectionState> _connections = new();
         private readonly Dictionary<NetStoreRef, StoreState> _stores = new();
+        private readonly Func<ulong> _allocateSessionId;
         private ulong _nextSessionId;
         private bool _disposed;
         private bool _sessionInvalidated;
@@ -80,21 +84,26 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public event Action<int> ConnectionInvalidated;
         public event Action<int, NetStoreRef, RuntimeConnectionStoreReplicationState> BaselineStarted;
         public event Action<int> ConnectionRemoved;
+        public event Action<RuntimeInputReceipt> InputReceiptReceived;
 
         public RuntimeProtocolServerCoordinator(
             RuntimeProtocolContext context,
             RuntimeProtocolServerOutput output,
             ulong firstSessionId = 1,
-            RuntimeNetworkTelemetry telemetry = null)
+            RuntimeNetworkTelemetry telemetry = null,
+            Func<ulong> allocateSessionId = null)
         {
             _context = context ?? throw new ArgumentNullException(nameof(context));
             _output = output ?? throw new ArgumentNullException(nameof(output));
             if (context.ManifestTemplate == null)
                 throw new InvalidOperationException("Protocol server requires an authoritative manifest template.");
+            if (context.Inputs != null && output.InputReceipt == null)
+                throw new InvalidOperationException("Input processing requires a protocol receipt output.");
             if (firstSessionId == 0)
                 throw new ArgumentOutOfRangeException(nameof(firstSessionId));
 
             _nextSessionId = firstSessionId;
+            _allocateSessionId = allocateSessionId;
             _telemetry = telemetry ?? new RuntimeNetworkTelemetry();
             _projection = new RuntimeServerStoreProjection(context);
             _baselineCodec = new RuntimeStoreBaselineCodec(context.PatchCodecs);
@@ -147,6 +156,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return;
             _telemetry.RemoveConnection(connectionId);
             _context.CommandRegistry?.RemoveConnection(connectionId);
+            _context.Inputs?.RemoveConnection(connectionId);
             ConnectionRemoved?.Invoke(connectionId);
         }
 
@@ -642,6 +652,56 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _output.CommandResult(connectionId, result);
             return result;
         }
+
+        public void ReceiveInput(int connectionId, ulong sessionId, in RuntimeCommandEnvelope envelope, double nowSeconds)
+        {
+            if (_disposed || _sessionInvalidated)
+                return;
+            if (!_connections.TryGetValue(connectionId, out var connection))
+                return;
+            if (connection.Handshake?.CanCreateReplica != true || connection.Handshake.SessionId != sessionId)
+            {
+                _output.InputReceipt?.Invoke(connectionId, sessionId, new RuntimeInputReceipt(envelope.ClientSequence, 0, RuntimeCommandRejectCode.SessionNotReady, Array.Empty<RuntimeInputStoreRevision>()));
+                return;
+            }
+            if (_context.Inputs == null)
+            {
+                _output.InputReceipt?.Invoke(connectionId, sessionId, new RuntimeInputReceipt(envelope.ClientSequence, 0, RuntimeCommandRejectCode.UnknownCommand, Array.Empty<RuntimeInputStoreRevision>()));
+                return;
+            }
+
+            bool IsCurrent() => !_disposed && !_sessionInvalidated && IsCurrentConnection(connectionId, connection) && connection.Handshake?.CanCreateReplica == true && connection.Handshake.SessionId == sessionId;
+            var authority = new RuntimeCommandAuthority(connectionId, true, generation => AllowsGeneration(connection, generation), objectMembershipValidator: target => IsAcknowledged(connection, target));
+            _context.Inputs.Receive(connectionId, envelope, authority, nowSeconds, receipt =>
+            {
+                if (IsCurrent())
+                    _output.InputReceipt?.Invoke(connectionId, sessionId, receipt);
+            }, IsCurrent);
+        }
+
+        public ulong SendInput(GameRuntimeCommand command, uint expectedGeneration, int senderConnectionId = 0)
+        {
+            if (_disposed || _sessionInvalidated || _context.Inputs == null)
+                return 0;
+            bool IsCurrent() => !_disposed && !_sessionInvalidated;
+            bool AllowsLocalGeneration(uint generation)
+            {
+                foreach (var reference in _stores.Keys)
+                {
+                    if (reference.StoreGeneration == generation)
+                        return true;
+                }
+                return false;
+            }
+            var authority = new RuntimeCommandAuthority(senderConnectionId, true, AllowsLocalGeneration, expectedGeneration, target => _context.TryGetAuthoritativeStore(target.Store, out var store) && store.TryTakeRO(target.ObjectId, out _));
+            return _context.Inputs.DispatchLocal(command, authority, receipt =>
+            {
+                if (IsCurrent())
+                    InputReceiptReceived?.Invoke(receipt);
+            }, IsCurrent);
+        }
+
+        public bool ForgetInput(ulong sequence) => !_disposed && !_sessionInvalidated && _context.Inputs?.ForgetLocalInput(sequence) == true;
 
         public void RequestBaseline(int connectionId, in NetStoreRef storeReference)
         {
@@ -1579,6 +1639,13 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private ulong TakeSessionId()
         {
+            if (_allocateSessionId != null)
+            {
+                var allocated = _allocateSessionId();
+                if (allocated == 0)
+                    throw new InvalidOperationException("Protocol session allocator returned a zero identity.");
+                return allocated;
+            }
             if (_nextSessionId == 0 || _nextSessionId == ulong.MaxValue)
                 throw new InvalidOperationException("Protocol session id range is exhausted.");
             return _nextSessionId++;

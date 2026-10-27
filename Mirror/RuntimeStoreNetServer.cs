@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoUnityExtensions;
 using Mirror;
@@ -11,6 +12,7 @@ namespace DingoGameObjectsCMS.Mirror
 {
     public class RuntimeStoreNetServer : IDisposable
     {
+        private static ulong _nextSessionId = 1;
         private readonly RuntimeProtocolServerCoordinator _coordinator;
         private double _lastStateStreamTickTime;
 
@@ -36,6 +38,12 @@ namespace DingoGameObjectsCMS.Mirror
             remove => _coordinator.ConnectionRemoved -= value;
         }
 
+        public event Action<RuntimeInputReceipt> InputReceiptReceived
+        {
+            add => _coordinator.InputReceiptReceived += value;
+            remove => _coordinator.InputReceiptReceived -= value;
+        }
+
         public RuntimeStoreNetServer(RuntimeProtocolContext context)
         {
             if (context == null)
@@ -55,7 +63,9 @@ namespace DingoGameObjectsCMS.Mirror
                     SendJournalBatch,
                     SendCheckpointChunk,
                     RuntimeSessionManifestTransportBudget.Validate,
-                    RuntimeJournalTransportBudget.Fits));
+                    RuntimeJournalTransportBudget.Fits,
+                    SendInputReceipt),
+                allocateSessionId: AllocateSessionId);
             _coordinator.ConnectionInvalidated += DisconnectInvalidatedConnection;
 
             NetworkServer.RegisterHandler<RtSessionHello>(OnHello, requireAuthentication: true);
@@ -66,6 +76,7 @@ namespace DingoGameObjectsCMS.Mirror
                 OnJournalResync,
                 requireAuthentication: true);
             NetworkServer.RegisterHandler<RtCommandEnvelope>(OnCommand, requireAuthentication: true);
+            NetworkServer.RegisterHandler<RtInputEnvelope>(OnInput, requireAuthentication: true);
             _lastStateStreamTickTime = NetworkTime.localTime;
             CoroutineParent.AddLateUpdater(this, TickStateStreams, RuntimeStore.UPDATE_ORDER + 3);
             Trace("Endpoint created; Mirror handlers registered.");
@@ -89,6 +100,13 @@ namespace DingoGameObjectsCMS.Mirror
                 throw new ArgumentNullException(nameof(frame));
             return _coordinator.SendStateStream(connectionId, frame);
         }
+
+        public ulong SendInput(GameRuntimeCommand command, uint expectedGeneration)
+        {
+            return _coordinator.SendInput(command, expectedGeneration, NetworkServer.localConnection?.connectionId ?? 0);
+        }
+
+        public bool ForgetInput(ulong sequence) => _coordinator.ForgetInput(sequence);
 
         public RuntimeNetworkTelemetrySnapshot CaptureTelemetry(bool resetWindow = false)
         {
@@ -147,6 +165,7 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkServer.UnregisterHandler<RtStoreResyncRequest>();
             NetworkServer.UnregisterHandler<RtCommandJournalResyncRequest>();
             NetworkServer.UnregisterHandler<RtCommandEnvelope>();
+            NetworkServer.UnregisterHandler<RtInputEnvelope>();
             CoroutineParent.RemoveLateUpdater(this);
             _coordinator.ConnectionInvalidated -= DisconnectInvalidatedConnection;
             _coordinator.Dispose();
@@ -209,6 +228,23 @@ namespace DingoGameObjectsCMS.Mirror
                 + $"sequence={message.Value.ClientSequence}, generation={message.Value.ExpectedStoreGeneration}, "
                 + $"payload={message.Value.Payload?.Length ?? 0}.");
             _coordinator.ReceiveCommand(connection.connectionId, message.Value, NetworkTime.localTime);
+        }
+
+        private void OnInput(NetworkConnectionToClient connection, RtInputEnvelope message)
+        {
+            _coordinator.ReceiveInput(connection.connectionId, message.SessionId, message.Value, NetworkTime.localTime);
+        }
+
+        private static void SendInputReceipt(int connectionId, ulong sessionId, RuntimeInputReceipt value)
+        {
+            RequireConnection(connectionId).Send(new RtInputReceipt { SessionId = sessionId, Value = value }, Channels.Reliable);
+        }
+
+        private static ulong AllocateSessionId()
+        {
+            if (_nextSessionId == ulong.MaxValue)
+                throw new InvalidOperationException("Mirror runtime session id range is exhausted.");
+            return _nextSessionId++;
         }
 
         private void OnJournalResync(

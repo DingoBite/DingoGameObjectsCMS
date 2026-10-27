@@ -284,6 +284,60 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     }
 
     [Serializable, Preserve]
+    public struct RtInputEnvelope : NetworkMessage
+    {
+        public ulong SessionId;
+        public RuntimeCommandEnvelope Value;
+    }
+
+    [Serializable, Preserve]
+    public struct RtInputReceipt : NetworkMessage
+    {
+        public ulong SessionId;
+        public RuntimeInputReceipt Value;
+    }
+
+    public static class RuntimeInputReceiptMirrorSerialization
+    {
+        [WeaverPriority]
+        public static void WriteRuntimeInputReceipt(this NetworkWriter writer, RuntimeInputReceipt value)
+        {
+            writer.WriteULong(value.InputSequence);
+            writer.WriteULong(value.CommittedThrough);
+            writer.WriteByte((byte)value.RejectCode);
+            var count = value.Stores?.Length ?? 0;
+            if (count > RuntimeProtocol.MAX_INPUT_RECEIPT_STORES)
+                throw new InvalidOperationException("Input receipt store count exceeds the protocol limit.");
+            writer.WriteInt(count);
+            for (var i = 0; i < count; i++)
+            {
+                var store = value.Stores[i];
+                writer.WriteFixedString32Bytes(store.Store.StoreId);
+                writer.WriteUInt(store.Store.StoreGeneration);
+                writer.WriteULong(store.StoreRevision);
+            }
+        }
+
+        [WeaverPriority]
+        public static RuntimeInputReceipt ReadRuntimeInputReceipt(this NetworkReader reader)
+        {
+            var sequence = reader.ReadULong();
+            var committedThrough = reader.ReadULong();
+            var rejectCode = (RuntimeCommandRejectCode)reader.ReadByte();
+            var count = reader.ReadInt();
+            if (count < 0 || count > RuntimeProtocol.MAX_INPUT_RECEIPT_STORES)
+                throw new FormatException("Input receipt store count exceeds the protocol limit.");
+            var stores = new RuntimeInputStoreRevision[count];
+            for (var i = 0; i < count; i++)
+            {
+                var reference = new NetStoreRef(reader.ReadFixedString32Bytes(), reader.ReadUInt());
+                stores[i] = new RuntimeInputStoreRevision(reference, reader.ReadULong());
+            }
+            return new RuntimeInputReceipt(sequence, committedThrough, rejectCode, stores);
+        }
+    }
+
+    [Serializable, Preserve]
     public struct RuntimeCommandJournalWireEntry
     {
         public long ApplyBeforeTick;

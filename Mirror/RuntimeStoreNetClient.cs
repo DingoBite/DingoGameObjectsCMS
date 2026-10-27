@@ -1,6 +1,7 @@
 #if MIRROR
 using System;
 using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoUnityExtensions;
 using Mirror;
@@ -19,6 +20,12 @@ namespace DingoGameObjectsCMS.Mirror
         {
             add => _coordinator.CommandResultReceived += value;
             remove => _coordinator.CommandResultReceived -= value;
+        }
+
+        public event Action<RuntimeInputReceipt> InputReceiptReceived
+        {
+            add => _coordinator.InputReceiptReceived += value;
+            remove => _coordinator.InputReceiptReceived -= value;
         }
 
         public event Action<RuntimeStateStreamFrame> StateStreamFrameReceived
@@ -50,7 +57,8 @@ namespace DingoGameObjectsCMS.Mirror
                     SendAck,
                     SendResync,
                     SendCommand,
-                    SendJournalResync),
+                    SendJournalResync,
+                    SendInput),
                 clientNonce);
 
             NetworkClient.RegisterHandler<RtSessionManifest>(OnManifest);
@@ -60,6 +68,7 @@ namespace DingoGameObjectsCMS.Mirror
                 OnCheckpointChunk);
             NetworkClient.RegisterHandler<RtStoreDelta>(OnDelta);
             NetworkClient.RegisterHandler<RtCommandResult>(OnCommandResult);
+            NetworkClient.RegisterHandler<RtInputReceipt>(OnInputReceipt);
             NetworkClient.RegisterHandler<RtStateStreamFrame>(OnStateStream);
             NetworkClient.RegisterHandler<RtCommandJournalBatch>(
                 OnJournalBatch);
@@ -77,6 +86,13 @@ namespace DingoGameObjectsCMS.Mirror
             CoroutineParent.AddLateUpdater(this, Tick, TIMEOUT_TICK_ORDER);
             Trace("Handshake timeout tick scheduled.");
         }
+
+        public ulong SendInput(GameRuntimeCommand command, uint expectedGeneration)
+        {
+            return _coordinator.SendInput(command, expectedGeneration);
+        }
+
+        public bool ForgetInput(ulong sequence) => _coordinator.ForgetInput(sequence);
 
         public RuntimeNetworkTelemetrySnapshot CaptureTelemetry(bool resetWindow = false)
         {
@@ -100,6 +116,7 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.UnregisterHandler<RtCheckpointChunk>();
             NetworkClient.UnregisterHandler<RtStoreDelta>();
             NetworkClient.UnregisterHandler<RtCommandResult>();
+            NetworkClient.UnregisterHandler<RtInputReceipt>();
             NetworkClient.UnregisterHandler<RtStateStreamFrame>();
             NetworkClient.UnregisterHandler<RtCommandJournalBatch>();
             if (_tickScheduled)
@@ -190,6 +207,11 @@ namespace DingoGameObjectsCMS.Mirror
             _coordinator.ReceiveCommandResult(new RuntimeCommandResult(
                 message.ClientSequence,
                 message.RejectCode));
+        }
+
+        private void OnInputReceipt(RtInputReceipt message)
+        {
+            _coordinator.ReceiveInputReceipt(message.SessionId, message.Value);
         }
 
         private void OnStateStream(RtStateStreamFrame message)
@@ -292,6 +314,11 @@ namespace DingoGameObjectsCMS.Mirror
                 $"SEND Command type={value.CommandTypeId}, sequence={value.ClientSequence}, "
                 + $"generation={value.ExpectedStoreGeneration}, payload={value.Payload?.Length ?? 0}.");
             NetworkClient.Send(new RtCommandEnvelope { Value = value }, Channels.Reliable);
+        }
+
+        private static void SendInput(ulong sessionId, RuntimeCommandEnvelope value)
+        {
+            NetworkClient.Send(new RtInputEnvelope { SessionId = sessionId, Value = value }, Channels.Reliable);
         }
 
         private static void SendJournalResync(

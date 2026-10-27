@@ -10,7 +10,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 {
     public static class RuntimeProtocol
     {
-        public const ushort VERSION = 4;
+        public const ushort VERSION = 5;
         public const int BASELINE_CHUNK_BYTES = 32 * 1024;
         public const int MAX_BASELINE_BYTES = 16 * 1024 * 1024;
         public const int MAX_BASELINE_CHUNKS = ushort.MaxValue;
@@ -22,6 +22,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public const int MAX_PENDING_JOURNAL_ENTRIES = 16 * 1_024;
         public const int MAX_PENDING_JOURNAL_BYTES = 16 * 1024 * 1024;
         public const int MAX_RELIABLE_DELTA_BATCH_BYTES = 32 * 1024;
+        public const int MAX_INPUT_RECEIPT_STORES = 1_024;
     }
 
     public readonly struct RuntimeReliableDeltaTransportEnvelope
@@ -73,6 +74,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public string AssetCatalogHash;
         public string ResourceCatalogHash;
         public string StateStreamCatalogHash;
+        public string InputCatalogHash;
     }
 
     [Serializable, Preserve]
@@ -104,6 +106,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         InvalidStore = 8,
         InvalidEnvelope = 9,
         CommandRejected = 10,
+        InputCatalogMismatch = 11,
     }
 
     public static class RuntimeSessionDescriptorValidator
@@ -122,6 +125,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return RuntimeProtocolRejectCode.AssetCatalogMismatch;
             if (!EqualsRequired(expected.StateStreamCatalogHash, actual.StateStreamCatalogHash))
                 return RuntimeProtocolRejectCode.StateStreamCatalogMismatch;
+            if (!EqualsOptionalExact(expected.InputCatalogHash, actual.InputCatalogHash))
+                return RuntimeProtocolRejectCode.InputCatalogMismatch;
             return RuntimeProtocolRejectCode.None;
         }
 

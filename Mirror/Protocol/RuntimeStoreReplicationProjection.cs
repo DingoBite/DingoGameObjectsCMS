@@ -238,7 +238,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 store,
                 connectionId,
                 _context.IsObjectVisibleForReliableProjection);
-            var networkContext = CreateRestrictedNetworkContext(connectionId, store, projectedTopology);
+            var projectionCohort = new List<(RuntimeStore Store, RuntimeProjectedStoreSnapshot Topology)>();
+            var networkContext = CreateRestrictedNetworkContext(connectionId, store, projectedTopology, projectionCohort);
+            ValidateReliableReferences(projectionCohort, new RuntimeObjectPatchEngine(_context.PatchCodecs, networkContext));
             var storeReference = new NetStoreRef(store.Id, store.StoreGeneration);
             var projected = new RuntimeStoreBaselinePayload
             {
@@ -311,8 +313,6 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 store,
                 connectionId,
                 _context.IsObjectVisibleForReliableProjection);
-            var networkContext = CreateRestrictedNetworkContext(connectionId, store, topology);
-            var patchEngine = new RuntimeObjectPatchEngine(_context.PatchCodecs, networkContext);
             var desiredIds = new HashSet<long>();
             desiredIds.Add(RuntimeStore.STORE_ROOT_OBJECT_ID);
             for (var i = 0; i < topology.Nodes.Count; i++)
@@ -320,8 +320,12 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 desiredIds.Add(topology.Nodes[i].ObjectId);
             }
 
-            if (!desiredIds.SetEquals(shadow.ObjectIds))
-                ValidateReliableReferences(store, topology, patchEngine);
+            var membershipChanged = !desiredIds.SetEquals(shadow.ObjectIds);
+            var projectionCohort = membershipChanged ? new List<(RuntimeStore Store, RuntimeProjectedStoreSnapshot Topology)>() : null;
+            var networkContext = CreateRestrictedNetworkContext(connectionId, store, topology, projectionCohort);
+            var patchEngine = new RuntimeObjectPatchEngine(_context.PatchCodecs, networkContext);
+            if (membershipChanged)
+                ValidateReliableReferences(projectionCohort, patchEngine);
 
             var leavingNodes = new List<(long Id, RuntimeConnectionObjectShadow Shadow)>();
             foreach (var objectId in shadow.ObjectIds.ToArray())
@@ -490,7 +494,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 store,
                 connectionId,
                 _context.IsObjectVisibleForReliableProjection);
-            var networkContext = CreateRestrictedNetworkContext(connectionId, store, topology);
+            var projectionCohort = new List<(RuntimeStore Store, RuntimeProjectedStoreSnapshot Topology)>();
+            var networkContext = CreateRestrictedNetworkContext(connectionId, store, topology, projectionCohort);
             var patchEngine = new RuntimeObjectPatchEngine(_context.PatchCodecs, networkContext);
             var desiredIds = new HashSet<long>();
             desiredIds.Add(RuntimeStore.STORE_ROOT_OBJECT_ID);
@@ -499,7 +504,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 desiredIds.Add(topology.Nodes[i].ObjectId);
             }
 
-            ValidateReliableReferences(store, topology, patchEngine);
+            ValidateReliableReferences(projectionCohort, patchEngine);
 
             var leavingNodes = new List<(long Id, RuntimeConnectionObjectShadow Shadow)>();
             foreach (var objectId in shadow.ObjectIds.ToArray())
@@ -618,10 +623,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             };
         }
 
-        private RuntimeNetworkPatchCodecContext CreateRestrictedNetworkContext(
-            int connectionId,
-            RuntimeStore projectedStore,
-            RuntimeProjectedStoreSnapshot projectedTopology)
+        private RuntimeNetworkPatchCodecContext CreateRestrictedNetworkContext(int connectionId, RuntimeStore projectedStore, RuntimeProjectedStoreSnapshot projectedTopology, List<(RuntimeStore Store, RuntimeProjectedStoreSnapshot Topology)> projectionCohort)
         {
             var allowed = new HashSet<NetObjectRef>();
             var stores = _context.GetManifestStores();
@@ -636,6 +638,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         connectionId,
                         _context
                             .IsObjectVisibleForReliableProjection);
+                // Validate against the same visibility snapshot used to constrain reference encoding.
+                projectionCohort?.Add((store, snapshot));
                 for (var nodeIndex = 0; nodeIndex < snapshot.Nodes.Count; nodeIndex++)
                 {
                     allowed.Add(new NetObjectRef(storeReference, snapshot.Nodes[nodeIndex].ObjectId));
@@ -727,6 +731,15 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             }
 
             return result;
+        }
+
+        private void ValidateReliableReferences(IReadOnlyList<(RuntimeStore Store, RuntimeProjectedStoreSnapshot Topology)> projectionCohort, RuntimeObjectPatchEngine patchEngine)
+        {
+            for (var i = 0; i < projectionCohort.Count; i++)
+            {
+                var projection = projectionCohort[i];
+                ValidateReliableReferences(projection.Store, projection.Topology, patchEngine);
+            }
         }
 
         private void ValidateReliableReferences(

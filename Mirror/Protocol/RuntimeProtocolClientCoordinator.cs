@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
@@ -18,6 +19,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Action<RtStoreResyncData> Resync;
         public readonly Action<RuntimeCommandEnvelope> Command;
         public readonly Action<RtCommandJournalResyncData> JournalResync;
+        public readonly Action<ulong, RuntimeCommandEnvelope> Input;
 
         public RuntimeProtocolClientOutput(
             Action<RuntimeSessionDescriptor, ulong> hello,
@@ -26,7 +28,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<RtStoreAckData> ack,
             Action<RtStoreResyncData> resync,
             Action<RuntimeCommandEnvelope> command,
-            Action<RtCommandJournalResyncData> journalResync = null)
+            Action<RtCommandJournalResyncData> journalResync = null,
+            Action<ulong, RuntimeCommandEnvelope> input = null)
         {
             Hello = hello ?? throw new ArgumentNullException(nameof(hello));
             Ready = ready ?? throw new ArgumentNullException(nameof(ready));
@@ -35,6 +38,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Resync = resync ?? throw new ArgumentNullException(nameof(resync));
             Command = command ?? throw new ArgumentNullException(nameof(command));
             JournalResync = journalResync;
+            Input = input;
         }
     }
 
@@ -58,6 +62,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private readonly List<RuntimeCommandJournalBatch> _pendingJournalBatches = new();
         private readonly RuntimeCheckpointChunkAssembler _checkpointAssembler = new();
         private ulong _nextCommandSequence;
+        private ulong _nextInputSequence;
+        private ulong _inputCommittedThrough;
+        private readonly HashSet<ulong> _pendingInputs = new();
         private RuntimeCheckpointBoundary? _initialCheckpointBoundary;
         private RuntimeRecoveryCheckpoint _initialRecoveryCheckpoint;
         private RuntimeCommandJournalCatchupReceiver _journalReceiver;
@@ -74,12 +81,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private bool _disposed;
 
         public event Action<RuntimeCommandResult> CommandResultReceived;
+        public event Action<RuntimeInputReceipt> InputReceiptReceived;
         public event Action<RuntimeStateStreamFrame> StateStreamFrameReceived;
         public event Action<bool> ReplicaReadyChanged;
 
         public bool IsReplicaReady => _initialPublicationComplete;
         public ulong SessionId => _handshake.Manifest?.SessionId ?? 0;
         public RuntimeNetworkTelemetry Telemetry => _telemetry;
+        public ulong InputCommittedThrough => _inputCommittedThrough;
 
         public RuntimeProtocolClientCoordinator(
             RuntimeProtocolContext context,
@@ -191,6 +200,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 + $"stores={stores?.Count ?? 0}; resetting initial publication state.");
 
             _initialStores.Clear();
+            _pendingInputs.Clear();
+            _nextInputSequence = 0;
+            _inputCommittedThrough = 0;
             _pendingJournalBatches.Clear();
             _pendingJournalEntryCount = 0;
             _pendingJournalPayloadBytes = 0;
@@ -414,6 +426,54 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             CommandResultReceived?.Invoke(result);
         }
 
+        public ulong SendInput(GameRuntimeCommand command, uint expectedGeneration)
+        {
+            if (_disposed || !_initialPublicationComplete || _handshake.State != RuntimeSessionHandshakeState.Ready || _context.InputSchema == null || _output.Input == null)
+                return 0;
+            var allowsGeneration = false;
+            foreach (var store in _handshake.Manifest.Stores)
+            {
+                if (store.StoreGeneration == expectedGeneration)
+                    allowsGeneration = true;
+            }
+            if (!allowsGeneration || expectedGeneration == 0)
+                return 0;
+            if (_nextInputSequence == ulong.MaxValue)
+                throw new InvalidOperationException("Protocol client input sequence is exhausted.");
+            var payload = _context.InputSchema.Encode(command, RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Client), out var commandTypeId);
+            var sequence = ++_nextInputSequence;
+            _pendingInputs.Add(sequence);
+            _output.Input(_handshake.Manifest.SessionId, new RuntimeCommandEnvelope { CommandTypeId = commandTypeId, ClientSequence = sequence, ExpectedStoreGeneration = expectedGeneration, Payload = payload });
+            return sequence;
+        }
+
+        public bool ReceiveInputReceipt(ulong sessionId, in RuntimeInputReceipt receipt)
+        {
+            if (_disposed || _handshake.Manifest == null || sessionId != _handshake.Manifest.SessionId || _handshake.State != RuntimeSessionHandshakeState.Ready || !_pendingInputs.Contains(receipt.InputSequence))
+                return false;
+            if (receipt.InputSequence == 0 || receipt.CommittedThrough > _nextInputSequence || !Enum.IsDefined(typeof(RuntimeCommandRejectCode), receipt.RejectCode) || receipt.Stores == null || receipt.Stores.Length > RuntimeProtocol.MAX_INPUT_RECEIPT_STORES)
+                return false;
+            if (!receipt.Accepted && (receipt.CommittedThrough != 0 || receipt.Stores.Length != 0))
+                return false;
+            if (receipt.Accepted && receipt.CommittedThrough < receipt.InputSequence)
+                return false;
+            var stores = new HashSet<NetStoreRef>();
+            foreach (var store in receipt.Stores)
+            {
+                if (!_handshake.Manifest.ContainsStore(store.Store) || !stores.Add(store.Store))
+                    return false;
+            }
+            _pendingInputs.Remove(receipt.InputSequence);
+            _inputCommittedThrough = Math.Max(_inputCommittedThrough, receipt.CommittedThrough);
+            InputReceiptReceived?.Invoke(receipt);
+            return true;
+        }
+
+        public bool ForgetInput(ulong sequence)
+        {
+            return _pendingInputs.Remove(sequence);
+        }
+
         public RuntimeCommandJournalReceiveResult ReceiveJournalBatch(
             RuntimeCommandJournalBatch batch)
         {
@@ -574,6 +634,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             }
             _initialStores.Clear();
             _receivers.Clear();
+            _pendingInputs.Clear();
             _pendingJournalBatches.Clear();
             _journalReceiver = null;
             _initialRecoveryCheckpoint = null;

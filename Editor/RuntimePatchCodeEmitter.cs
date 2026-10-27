@@ -200,8 +200,20 @@ namespace DingoGameObjectsCMS.Editor
         {
             if (component?.Schema == null || component.RuntimeType == null)
                 throw new InvalidOperationException("Generated runtime patch component descriptor is incomplete.");
+            EmitComponentCodec(builder, component, profile, CodecClassName(component), (uint)component.Schema.ComponentTypeId);
+        }
+
+        public static void EmitComponentCodec(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedComponentDescriptor component, RuntimePatchCodeEmissionProfile profile, string codecClassName, uint componentTypeId)
+        {
+            if (builder == null)
+                throw new ArgumentNullException(nameof(builder));
+            if (profile == null)
+                throw new ArgumentNullException(nameof(profile));
+            if (component?.Schema == null || component.RuntimeType == null)
+                throw new InvalidOperationException("Generated runtime patch component descriptor is incomplete.");
+            codecClassName = RuntimeGeneratedCodeNames.RequireIdentifier(codecClassName, nameof(codecClassName));
             var componentType = TypeName(component.RuntimeType);
-            builder.Open($"public class {CodecClassName(component)} : RuntimeComponentPatchCodec<{componentType}>");
+            builder.Open($"public class {codecClassName} : RuntimeComponentPatchCodec<{componentType}>");
             for (var i = 0; i < component.Fields.Count; i++)
             {
                 var field = component.Fields[i];
@@ -209,7 +221,7 @@ namespace DingoGameObjectsCMS.Editor
             }
             if (component.Fields.Count > 0)
                 builder.Line();
-            builder.Open($"public {CodecClassName(component)}() : base({component.Schema.ComponentTypeId}u)");
+            builder.Open($"public {codecClassName}() : base({componentTypeId}u)");
             builder.Close();
             builder.Line();
             EmitFieldInfoLookup(builder, component, componentType);

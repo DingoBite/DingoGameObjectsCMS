@@ -1,0 +1,158 @@
+using System;
+using System.Collections.Generic;
+using DingoGameObjectsCMS.RuntimeObjects.Objects;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using DingoGameObjectsCMS.RuntimeObjects.Replay;
+
+namespace DingoGameObjectsCMS.RuntimeObjects.Commands
+{
+    public readonly struct RuntimeCommandSchemaDescriptor
+    {
+        public readonly uint TypeId;
+        public readonly int Version;
+        public readonly string LayoutHash;
+
+        public RuntimeCommandSchemaDescriptor(uint typeId, int version, string layoutHash)
+        {
+            if (typeId == 0)
+                throw new ArgumentOutOfRangeException(nameof(typeId));
+            if (version <= 0)
+                throw new ArgumentOutOfRangeException(nameof(version));
+            if (!RuntimeReplayHash.IsSha256Hex(layoutHash))
+                throw new ArgumentException("A command schema requires a SHA-256 layout hash.", nameof(layoutHash));
+            TypeId = typeId;
+            Version = version;
+            LayoutHash = layoutHash.ToLowerInvariant();
+        }
+    }
+
+    public static class RuntimeCommandSchemaCatalog
+    {
+        public const uint FORMAT_VERSION = 1;
+
+        public static string CalculateHash(IReadOnlyList<RuntimeCommandSchemaDescriptor> schemas)
+        {
+            if (schemas == null)
+                throw new ArgumentNullException(nameof(schemas));
+            var ordered = new RuntimeCommandSchemaDescriptor[schemas.Count];
+            for (var i = 0; i < schemas.Count; i++)
+            {
+                var schema = schemas[i];
+                ordered[i] = new RuntimeCommandSchemaDescriptor(schema.TypeId, schema.Version, schema.LayoutHash);
+            }
+            Array.Sort(ordered, (first, second) => first.TypeId.CompareTo(second.TypeId));
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteUInt32(FORMAT_VERSION);
+            writer.WriteInt32(ordered.Length);
+            for (var i = 0; i < ordered.Length; i++)
+            {
+                var schema = ordered[i];
+                if (i > 0 && ordered[i - 1].TypeId == schema.TypeId)
+                    throw new InvalidOperationException($"Command schema id '{schema.TypeId}' is duplicated.");
+                writer.WriteUInt32(schema.TypeId);
+                writer.WriteInt32(schema.Version);
+                writer.WriteString(schema.LayoutHash);
+            }
+            return RuntimeReplayHash.ToHex(RuntimeReplayHash.CalculateSha256(writer.ToArray()));
+        }
+    }
+
+    public class RuntimeCommandSchemaRegistry
+    {
+        private readonly Dictionary<uint, RuntimeComponentPatchCodec> _codecs = new();
+        private readonly Dictionary<Type, uint> _typeIds = new();
+        private readonly List<RuntimeCommandSchemaDescriptor> _schemas = new();
+
+        public string CatalogHash { get; private set; }
+        public bool IsSealed { get; private set; }
+        public int Count => _codecs.Count;
+
+        public static RuntimeCommandSchemaRegistry CreateEmptySealed()
+        {
+            var registry = new RuntimeCommandSchemaRegistry();
+            registry.Seal();
+            return registry;
+        }
+
+        public void Register(RuntimeComponentPatchCodec codec, int version, string layoutHash)
+        {
+            if (IsSealed)
+                throw new InvalidOperationException("A sealed command schema registry cannot change.");
+            if (codec == null)
+                throw new ArgumentNullException(nameof(codec));
+            var type = codec.ComponentRuntimeType;
+            if (type == null || type.IsAbstract || !typeof(GameRuntimeComponent).IsAssignableFrom(type) || !typeof(ICommandLogic).IsAssignableFrom(type))
+                throw new ArgumentException("A command codec requires a concrete ICommandLogic runtime component.", nameof(codec));
+            var schema = new RuntimeCommandSchemaDescriptor(codec.ComponentTypeId, version, layoutHash);
+            if (_codecs.ContainsKey(schema.TypeId))
+                throw new InvalidOperationException($"Command schema id '{schema.TypeId}' is already registered.");
+            if (_typeIds.ContainsKey(type))
+                throw new InvalidOperationException($"Command component '{type.FullName}' is already registered.");
+            _codecs.Add(schema.TypeId, codec);
+            _typeIds.Add(type, schema.TypeId);
+            _schemas.Add(schema);
+        }
+
+        public string Seal()
+        {
+            if (IsSealed)
+                return CatalogHash;
+            CatalogHash = RuntimeCommandSchemaCatalog.CalculateHash(_schemas);
+            IsSealed = true;
+            return CatalogHash;
+        }
+
+        public bool Contains(Type componentType)
+        {
+            if (componentType == null)
+                throw new ArgumentNullException(nameof(componentType));
+            return _typeIds.ContainsKey(componentType);
+        }
+
+        public uint GetTypeId(Type componentType)
+        {
+            if (componentType == null)
+                throw new ArgumentNullException(nameof(componentType));
+            if (_typeIds.TryGetValue(componentType, out var typeId))
+                return typeId;
+            throw new NotSupportedException($"Command component '{componentType.FullName}' has no registered schema.");
+        }
+
+        public byte[] Encode(GameRuntimeCommand command, RuntimePatchCodecContext context, out uint commandTypeId)
+        {
+            RequireSealed();
+            if (command == null)
+                throw new ArgumentNullException(nameof(command));
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            if (command.Components.Count != 1 || command.Components[0] is not ICommandLogic)
+                throw new NotSupportedException("An Input command requires exactly one registered ICommandLogic component.");
+            var component = command.Components[0];
+            commandTypeId = GetTypeId(component.GetType());
+            return _codecs[commandTypeId].EncodeCanonical(component, context);
+        }
+
+        public GameRuntimeCommand Decode(uint commandTypeId, byte[] payload, RuntimePatchCodecContext context)
+        {
+            RequireSealed();
+            if (payload == null)
+                throw new ArgumentNullException(nameof(payload));
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            if (!_codecs.TryGetValue(commandTypeId, out var codec))
+                throw new NotSupportedException($"Command schema id '{commandTypeId}' is not registered.");
+            var component = codec.DecodeCanonical(payload, context);
+            if (component == null || component.GetType() != codec.ComponentRuntimeType || component is not ICommandLogic)
+                throw new InvalidOperationException($"Command codec '{commandTypeId}' returned a different component type.");
+            var command = new GameRuntimeCommand();
+            command.AddOrReplace(component);
+            return command;
+        }
+
+        private void RequireSealed()
+        {
+            if (!IsSealed)
+                throw new InvalidOperationException("Command schema registration must be sealed before encoding or decoding.");
+        }
+    }
+}

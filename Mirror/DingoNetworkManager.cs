@@ -365,6 +365,7 @@ namespace DingoGameObjectsCMS.Mirror
                 NetworkServer.RegisterHandler<RtStoreResyncRequest>((_, _) => { });
                 NetworkServer.RegisterHandler<RtCommandJournalResyncRequest>((_, _) => { });
                 NetworkServer.RegisterHandler<RtCommandEnvelope>((_, _) => { });
+                NetworkServer.RegisterHandler<RtInputEnvelope>((_, _) => { });
             }
             if (NetworkClient.active && !NetworkServer.active)
             {
@@ -374,6 +375,7 @@ namespace DingoGameObjectsCMS.Mirror
                 NetworkClient.RegisterHandler<RtCheckpointChunk>(_ => { });
                 NetworkClient.RegisterHandler<RtStoreDelta>(_ => { });
                 NetworkClient.RegisterHandler<RtCommandResult>(_ => { });
+                NetworkClient.RegisterHandler<RtInputReceipt>(_ => { });
                 NetworkClient.RegisterHandler<RtStateStreamFrame>(_ => { });
                 NetworkClient.RegisterHandler<RtCommandJournalBatch>(_ => { });
             }
@@ -526,6 +528,7 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkServer.UnregisterHandler<RtStoreResyncRequest>();
             NetworkServer.UnregisterHandler<RtCommandJournalResyncRequest>();
             NetworkServer.UnregisterHandler<RtCommandEnvelope>();
+            NetworkServer.UnregisterHandler<RtInputEnvelope>();
         }
 
         private static void UnregisterClientHandlers()
@@ -536,6 +539,7 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.UnregisterHandler<RtCheckpointChunk>();
             NetworkClient.UnregisterHandler<RtStoreDelta>();
             NetworkClient.UnregisterHandler<RtCommandResult>();
+            NetworkClient.UnregisterHandler<RtInputReceipt>();
             NetworkClient.UnregisterHandler<RtStateStreamFrame>();
             NetworkClient.UnregisterHandler<RtCommandJournalBatch>();
         }

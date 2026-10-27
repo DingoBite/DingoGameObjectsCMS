@@ -200,6 +200,31 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void InputHandlersConsumeSuspendedPacketsAndRejectRetiredSessionAfterResume()
+        {
+            StartServer();
+            var connection = AddConnection(31);
+            var oldSession = CompleteHandshake(connection, 40);
+            var envelope = new RuntimeCommandEnvelope { ClientSequence = 1, CommandTypeId = 1, ExpectedStoreGeneration = _stores[0].StoreGeneration, Payload = Array.Empty<byte>() };
+            ReceiveServer(connection, new RtInputEnvelope { SessionId = oldSession, Value = envelope });
+            Assert.That(connection.DrainMessages<RtInputReceipt>()[0].Value.RejectCode, Is.EqualTo(RuntimeCommandRejectCode.UnknownCommand));
+            _manager.SuspendRuntime();
+            ReceiveServer(connection, new RtInputEnvelope { SessionId = oldSession, Value = envelope });
+            Assert.That(connection.DrainMessages<RtInputReceipt>(), Is.Empty);
+            _manager.ResumeRuntime();
+            var newSession = CompleteHandshake(connection, 41);
+            Assert.That(newSession, Is.Not.EqualTo(oldSession), "Replacement endpoints require a new session identity even if store generations remain unchanged.");
+            ReceiveServer(connection, new RtInputEnvelope { SessionId = oldSession, Value = envelope });
+            var stale = connection.DrainMessages<RtInputReceipt>();
+            Assert.That(stale.Count, Is.EqualTo(1));
+            Assert.That(stale[0].SessionId, Is.EqualTo(oldSession));
+            Assert.That(stale[0].Value.RejectCode, Is.EqualTo(RuntimeCommandRejectCode.SessionNotReady));
+            ReceiveServer(connection, new RtInputEnvelope { SessionId = newSession, Value = envelope });
+            Assert.That(connection.DrainMessages<RtInputReceipt>()[0].Value.RejectCode, Is.EqualTo(RuntimeCommandRejectCode.UnknownCommand));
+            Assert.That(connection.DisconnectCount, Is.Zero);
+        }
+
+        [Test]
         public void ProtocolRemovalResumePreservesReplacementEndpointHandlersAndExactNotificationsAcrossCycles()
         {
             StartServer();
@@ -338,6 +363,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
                 _manager.SuspendRuntime();
                 ReceiveClient(Manifest(12, 99));
+                ReceiveClient(new RtInputReceipt { SessionId = 12, Value = new RuntimeInputReceipt(1, 1, RuntimeCommandRejectCode.None, Array.Empty<RuntimeInputStoreRevision>()) });
                 Assert.That(_manager.RtClient, Is.Null);
                 Assert.That(ready.Count, Is.EqualTo(2), "A late Manifest must be consumed while suspended.");
                 Assert.That(NetworkClient.isConnected, Is.True);
@@ -383,7 +409,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             return connection;
         }
 
-        private void CompleteHandshake(DingoNetworkManagerLifecycleTestConnection connection, ulong nonce)
+        private ulong CompleteHandshake(DingoNetworkManagerLifecycleTestConnection connection, ulong nonce)
         {
             ReceiveServer(connection, new RtSessionHello { Descriptor = _descriptor, ClientNonce = nonce });
             var manifests = connection.DrainManifests();
@@ -406,6 +432,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(chunk.ChunkCount, Is.EqualTo(baselines.Count));
             }
             ReceiveServer(connection, new RtStoreAck { SessionId = first.SessionId, Store = first.Store, BaselineId = first.BaselineId, DeliverySequence = first.DeliverySequence });
+            return first.SessionId;
         }
 
         private void ReceiveServer<T>(NetworkConnectionToClient connection, T value) where T : struct, NetworkMessage

@@ -548,6 +548,69 @@ Keep per-connection interest filtering and shadow state. If measurements prove
 duplicate encoding material, group identical interest memberships and encode a
 common payload once while retaining per-connection delivery and ACK state.
 
+Object visibility is per connection and ancestor-closed: hiding a parent removes
+its subtree from that replica without removing authoritative objects. Re-entry
+materializes the current GA baseline and overrides with the same network object
+identity. Reliable runtime references, including those on store roots, must stay
+within that connection's visible manifest-store cohort. Baseline and interest
+projection validate this closure before publishing shadow or membership changes;
+ordinary mutation deltas do so when membership changes. Journal-scoped stores
+retain their whole-store reliable projection semantics.
+
+Visibility transitions across stores are not coordinated atomically. Callers must
+publish reference-clearing updates and wait for that connection to acknowledge
+them before hiding their targets. During re-entry, publish and obtain
+acknowledgement of target entries before publishing their referrers.
+`RefreshInterestAll` reevaluates stores individually; callers own this sequencing.
+
+## Input
+
+CMS Input transports typed `GameRuntimeCommand` instances containing one
+registered `ICommandLogic` component. `RuntimeCommandSchemaGenerator` generates
+canonical codecs from an explicit command profile, reusing the field layouts
+and serializers of the Store patch generator. Command ids and catalog hashes
+are independent of the Store component ledger. Serialized fields carry only
+data; registration injects the trusted sender context, executor and completion
+token after decoding. Protocol version 5 validates `InputCatalogHash` during
+the session handshake; both endpoints must use compatible command catalogs.
+
+`RuntimeInputCoordinator.Register<T>` owns feature admission and binding. A
+validated input executes immediately through the same `ICommandLogic` executor
+used by `RuntimeCommandsBus`; it does not change ordinary command scheduling.
+Input handlers update domain intent. The domain retains ownership of its
+simulation clock, batching and state mutations. The first transport is reliable
+and ordered, with a sequence independent of ordinary command requests. Every
+input transition is delivered; latest-state coalescing before execution is not
+part of this contract.
+
+The injected `RuntimeInputCompletion` has two terminal paths: `Reject(code)`
+reports failure for that request, while `Processed(stores)` schedules a shared
+publication barrier after the Store updater. The barrier flushes the declared
+authoritative stores to joint quiescence and captures their exact identities,
+generations and committed revisions. A successful no-op uses the existing
+revision. A failed flush never produces a successful receipt.
+
+Successful final receipts are held until the preceding inputs have also reached
+a terminal publication boundary. `CommittedThrough` describes that complete
+prefix; `Stores` aggregates its revision dependencies. An earlier pending input
+can complete after a later request has been rejected. Rejections always carry
+zero committed watermark and no Store dependencies, so rejecting request N does
+not acknowledge state produced by earlier requests. There is no separate
+admission acknowledgement and no repeated watermark-only result.
+
+Clients correlate each final result separately and reconcile prediction only
+after the active replicas reach all stated Store revisions. Rejection removes
+only that request's prediction. Bindings retire pending requests explicitly;
+completion tokens cannot publish into a replacement registration, connection,
+session or Store generation. Declared Store dependencies cover effects owned
+by the feature; the Input layer does not infer additional gameplay mutations.
+
+`RuntimeStoreNetClient` and `RuntimeStoreNetServer` expose `SendInput`,
+`InputReceiptReceived` and `ForgetInput`. Server-local dispatch uses the same
+admission and completion path. Command outcomes/journals remain independent:
+receiving an Input does not create a second event transport or a new physics
+clock, and raw held samples are not automatically recorded as replay outcomes.
+
 ## Command bus
 
 `RuntimeCommandsBus` is a late-update command queue.

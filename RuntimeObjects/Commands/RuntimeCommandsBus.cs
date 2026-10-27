@@ -659,15 +659,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
 
         private static void ExecuteCommand(GameRuntimeCommand command)
         {
-            var components = command.Components;
-            if (components == null || components.Count == 0)
-                return;
-
-            foreach (var c in components)
-            {
-                if (c is ICommandLogic logic)
-                    logic.Execute(command);
-            }
+            RuntimeCommandExecutionUtils.Execute(command);
         }
 
         private static bool IsIncludedInReplayStoreScope(
