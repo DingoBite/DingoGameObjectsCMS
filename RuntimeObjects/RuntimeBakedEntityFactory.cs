@@ -63,6 +63,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects
                 DetachSceneOwnership(entityManager, graph);
                 entityManager.AddComponentData(root, new RuntimeEntityFactoryOwner { FactoryRoot = factoryRoot, FactoryInstance = factoryInstance });
                 entityManager.AddComponentData(root, new RuntimeEntityFactoryProductIdentity { ProductId = productId });
+                entityManager.AddComponentData(root, new RuntimeEntityFactoryProductDefinition { AssetIndex = productDefinition.RuntimeGameAssetIdentity.AssetIndex });
                 entityManager.AddComponent<RuntimeBakedEntityGraphLive>(root);
                 entityManager.World.GetOrCreateSystemManaged<RuntimeBakedEntityGraphCleanupSystem>().TrackGraph(root, retained, graph);
                 SetPreparationState(entityManager, graph, true);

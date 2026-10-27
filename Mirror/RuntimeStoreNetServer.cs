@@ -54,7 +54,8 @@ namespace DingoGameObjectsCMS.Mirror
                     SendStateStreamMessage,
                     SendJournalBatch,
                     SendCheckpointChunk,
-                    RuntimeSessionManifestTransportBudget.Validate));
+                    RuntimeSessionManifestTransportBudget.Validate,
+                    RuntimeJournalTransportBudget.Fits));
             _coordinator.ConnectionInvalidated += DisconnectInvalidatedConnection;
 
             NetworkServer.RegisterHandler<RtSessionHello>(OnHello, requireAuthentication: true);

@@ -4,10 +4,12 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using DingoGameObjectsCMS.Modding;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.Serialization;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using UnityEngine;
 using UnityEngine.Scripting;
 
@@ -16,42 +18,46 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
     [Serializable, Preserve]
     public sealed class GameAssetModuleContentFile
     {
-        private readonly byte[] _content;
-
-        public string RelativePath { get; }
-        public string Kind { get; }
-        public long Size { get; }
-        public string Sha256 { get; }
+        private readonly GameAssetModuleStorageLease _storage;
+        public GameAssetModuleFileEntry Entry { get; }
+        public string RelativePath => Entry.RelativePath;
+        public string Kind => Entry.Kind;
+        public long Size => Entry.Size;
+        public string Sha256 => Entry.Sha256;
+        public bool IsDiskBacked => _storage.IsDiskBacked;
 
         public GameAssetModuleContentFile(
             string relativePath,
             string kind,
             byte[] content)
         {
-            RelativePath = GameAssetModuleContentScanner
-                .RequireCanonicalRelativePath(relativePath);
-            Kind = string.IsNullOrWhiteSpace(kind)
-                ? throw new ArgumentException(
-                    "A GameAsset module file kind is required.",
-                    nameof(kind))
-                : kind;
-            _content = content == null
-                ? throw new ArgumentNullException(nameof(content))
-                : (byte[])content.Clone();
-            Size = _content.LongLength;
-            Sha256 = GameAssetModuleContentScanner.CalculateBytesHash(_content);
+            if (content == null)
+                throw new ArgumentNullException(nameof(content));
+            Entry = new GameAssetModuleFileEntry(relativePath, kind, content.LongLength, GameAssetModuleContentScanner.CalculateBytesHash(content));
+            _storage = new MemoryGameAssetModuleStorage(relativePath, content).AcquireLease();
+        }
+
+        internal GameAssetModuleContentFile(GameAssetModuleFileEntry entry, GameAssetModuleStorageLease storage)
+        {
+            Entry = entry ?? throw new ArgumentNullException(nameof(entry));
+            _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         }
 
         public byte[] CopyBytes()
         {
-            return (byte[])_content.Clone();
+            using var stream = OpenRead();
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            return buffer.ToArray();
         }
+
+        public Stream OpenRead(CancellationToken cancellation = default) => _storage.OpenRead(Entry, cancellation);
+        internal GameAssetModuleContentFile WithKind(string kind) => new(Entry.WithKind(kind), _storage);
+        internal void ReleaseStorage() => _storage.Dispose();
 
         internal string ReadAllText()
         {
-            using var stream = new MemoryStream(
-                _content,
-                writable: false);
+            using var stream = OpenRead();
             using var reader = new StreamReader(
                 stream,
                 Encoding.UTF8,
@@ -78,32 +84,56 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
         }
     }
 
-    public sealed class GameAssetModuleContentSnapshot
+    public sealed class GameAssetModuleContentSnapshot : IDisposable
     {
         private readonly Dictionary<string, GameAssetModuleContentFile> _files;
+        private readonly GameAssetModuleStorageLease _storage;
+        private readonly IReadOnlyDictionary<string, JObject> _preparedDocuments;
 
-        public string SourceRootPath { get; }
+        public string SourceRootPath => _storage.DiagnosticLocation;
+        public bool IsDiskBacked => _storage.IsDiskBacked;
         public string ModuleId { get; }
         public int ManifestVersion { get; }
         public string GeneratedUtc { get; }
         public IReadOnlyList<GameAssetModuleAssetEntry> Assets { get; }
-        public IReadOnlyList<GameAssetModuleContentFile> Files { get; }
+        public IReadOnlyList<GameAssetModuleFileEntry> Files { get; }
         public IReadOnlyList<ModDependency> DependsOn { get; }
         public string ContentHash { get; }
 
         public string AssetContentHash { get; }
+        public bool HasPreparedDocuments => _preparedDocuments != null;
+
+        private GameAssetModuleContentSnapshot(GameAssetModuleContentSnapshot source, IReadOnlyDictionary<string, JObject> preparedDocuments)
+        {
+            _storage = source._storage.Retain();
+            _preparedDocuments = preparedDocuments;
+            ModuleId = source.ModuleId;
+            ManifestVersion = source.ManifestVersion;
+            GeneratedUtc = source.GeneratedUtc;
+            Assets = source.Assets;
+            Files = source.Files;
+            DependsOn = source.DependsOn;
+            ContentHash = source.ContentHash;
+            AssetContentHash = source.AssetContentHash;
+            _files = new Dictionary<string, GameAssetModuleContentFile>(source._files.Count, StringComparer.Ordinal);
+            foreach (var file in source._files.Values)
+            {
+                _files.Add(file.RelativePath, new GameAssetModuleContentFile(file.Entry, _storage));
+            }
+        }
 
         public GameAssetModuleContentSnapshot(
             string sourceRootPath,
             string moduleId,
             ModManifest manifest,
             IReadOnlyList<GameAssetModuleContentFile> files,
-            IReadOnlyList<ModDependency> dependsOn = null)
+            IReadOnlyList<ModDependency> dependsOn = null,
+            GameAssetModuleStorageLease storage = null)
         {
             DependsOn = dependsOn ?? Array.Empty<ModDependency>();
-            SourceRootPath = Path.GetFullPath(
-                sourceRootPath
-                ?? throw new ArgumentNullException(nameof(sourceRootPath)));
+            if (sourceRootPath == null)
+                throw new ArgumentNullException(nameof(sourceRootPath));
+            _storage = storage ?? new MemoryGameAssetModuleStorage(files ?? throw new ArgumentNullException(nameof(files))).AcquireLease();
             ModuleId = GameAssetModuleContentScanner
                 .RequireCanonicalModuleId(moduleId);
             if (manifest == null)
@@ -141,7 +171,6 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 throw new ArgumentNullException(nameof(files));
             }
             var copiedFiles = files.ToArray();
-            Files = Array.AsReadOnly(copiedFiles);
 
             _files = new Dictionary<string, GameAssetModuleContentFile>(
                 StringComparer.Ordinal);
@@ -153,15 +182,16 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                            ?? throw new InvalidDataException(
                                $"GameAsset module '{ModuleId}' content entry {index} is null.");
                 if (!caseInsensitivePaths.Add(file.RelativePath)
-                    || !_files.TryAdd(file.RelativePath, file))
+                    || !_files.TryAdd(file.RelativePath, new GameAssetModuleContentFile(file.Entry, _storage)))
                 {
                     throw new InvalidDataException(
                         $"GameAsset module '{ModuleId}' contains duplicate or case-colliding path '{file.RelativePath}'.");
                 }
             }
+            Files = Array.AsReadOnly(copiedFiles.Select(file => file.Entry).ToArray());
             ContentHash = GameAssetModuleContentScanner.CalculateContentHash(
                 ModuleId,
-                copiedFiles);
+                Files);
             AssetContentHash = GameAssetModuleContentScanner.CalculateAssetContentHash(
                 ModuleId,
                 manifest,
@@ -189,6 +219,55 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 canonical);
         }
 
+        public Stream OpenRead(string relativePath, CancellationToken cancellation = default) => RequireFile(relativePath).OpenRead(cancellation);
+
+        public GameAssetModuleContentSnapshot Retain()
+        {
+            return new GameAssetModuleContentSnapshot(this, _preparedDocuments);
+        }
+
+        // Worker-safe preparation. Only GA documents are retained in memory; physical resources keep their selected backend.
+        // Publish the returned owner after preparation completes. Every materialized package receives its own mutable document copies.
+        public GameAssetModuleContentSnapshot PrepareDocuments(CancellationToken cancellation = default)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (HasPreparedDocuments)
+                return Retain();
+
+            using var owner = Retain();
+            var documents = new Dictionary<string, JObject>(Assets.Count, StringComparer.Ordinal);
+            foreach (var asset in Assets)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                try
+                {
+                    using var stream = owner.OpenRead(asset.RelativeJsonPath, cancellation);
+                    using var reader = new StreamReader(stream, Encoding.UTF8, true);
+                    documents.Add(asset.RelativeJsonPath, JObject.Parse(reader.ReadToEnd()));
+                }
+                catch (JsonException exception)
+                {
+                    throw new InvalidDataException($"GameAsset '{ModuleId}:{asset.RelativeJsonPath}' is invalid JSON.", exception);
+                }
+            }
+            cancellation.ThrowIfCancellationRequested();
+            return new GameAssetModuleContentSnapshot(owner, documents);
+        }
+
+        internal bool TryCopyPreparedDocument(string relativePath, out JObject document)
+        {
+            if (_preparedDocuments != null && _preparedDocuments.TryGetValue(relativePath, out var prepared))
+            {
+                using var owner = _storage.Retain();
+                document = (JObject)prepared.DeepClone();
+                return true;
+            }
+            document = null;
+            return false;
+        }
+
+        public void Dispose() => _storage.Dispose();
+
         public byte[] ReadAllBytes(string relativePath)
         {
             return RequireFile(relativePath).CopyBytes();
@@ -203,6 +282,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
     public static class GameAssetModuleContentScanner
     {
         private const int CONTENT_HASH_FORMAT_VERSION = 1;
+        public const long MAX_DISK_DOCUMENT_BYTES = 16L * 1024 * 1024;
         private static StringComparison FileSystemPathComparison =>
             Path.DirectorySeparatorChar == '\\'
                 ? StringComparison.OrdinalIgnoreCase
@@ -212,35 +292,70 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             string moduleRoot,
             string expectedModuleId,
             params string[] excludedRelativePaths)
+            => ScanCore(moduleRoot, expectedModuleId, false, default, excludedRelativePaths);
+
+        public static GameAssetModuleContentSnapshot ScanDiskBacked(string moduleRoot, string expectedModuleId, params string[] excludedRelativePaths)
+            => ScanCore(moduleRoot, expectedModuleId, true, default, excludedRelativePaths);
+
+        public static GameAssetModuleContentSnapshot ScanDiskBacked(string moduleRoot, string expectedModuleId, CancellationToken cancellation, params string[] excludedRelativePaths)
+            => ScanCore(moduleRoot, expectedModuleId, true, cancellation, excludedRelativePaths);
+
+        private static GameAssetModuleContentSnapshot ScanCore(string moduleRoot, string expectedModuleId, bool diskBacked, CancellationToken cancellation, string[] excludedRelativePaths)
         {
             var root = RequireModuleRoot(moduleRoot);
             expectedModuleId = RequireCanonicalModuleId(expectedModuleId);
             var exclusions = BuildExclusions(excludedRelativePaths);
 
-            var firstCapture = CaptureFiles(root, exclusions);
-            var files = CaptureFiles(root, exclusions);
-            if (!HaveIdenticalContent(firstCapture, files))
+            var firstDisk = diskBacked ? new DiskGameAssetModuleStorage(root) : null;
+            var disk = diskBacked ? new DiskGameAssetModuleStorage(root) : null;
+            using var firstStorage = firstDisk?.AcquireLease();
+            using var storage = disk?.AcquireLease();
+            var firstCapture = CaptureFiles(root, exclusions, firstDisk, firstStorage, cancellation);
+            List<GameAssetModuleContentFile> files = null;
+            try
             {
-                throw new IOException(
-                    $"GameAsset module '{expectedModuleId}' changed while its session snapshot was being captured. Retry after the edit transaction completes.");
-            }
-            if (files.Count == 0)
-            {
-                throw new InvalidDataException(
-                    $"GameAsset module '{expectedModuleId}' at '{root}' contains no files.");
-            }
+                files = CaptureFiles(root, exclusions, disk, storage, cancellation);
+                if (!HaveIdenticalContent(firstCapture, files))
+                {
+                    throw new IOException(
+                        $"GameAsset module '{expectedModuleId}' changed while its session snapshot was being captured. Retry after the edit transaction completes.");
+                }
+                if (files.Count == 0)
+                {
+                    throw new InvalidDataException(
+                        $"GameAsset module '{expectedModuleId}' at '{root}' contains no files.");
+                }
 
-            var manifest = LoadAndValidateManifest(
-                root,
-                expectedModuleId,
-                files);
-            PromoteManifestAssets(files, manifest);
-            return new GameAssetModuleContentSnapshot(
-                root,
-                expectedModuleId,
-                manifest,
-                Array.AsReadOnly(files.ToArray()),
-                LoadDependencies(root, expectedModuleId, files));
+                if (diskBacked && files.Any(file => (file.Kind == "manifest" || file.Kind == "dependency") && file.Size > MAX_DISK_DOCUMENT_BYTES))
+                    throw new InvalidDataException("A disk-backed module metadata document exceeds the preparation limit.");
+
+                var manifest = LoadAndValidateManifest(
+                    root,
+                    expectedModuleId,
+                    files);
+                PromoteManifestAssets(files, manifest);
+                return new GameAssetModuleContentSnapshot(
+                    root,
+                    expectedModuleId,
+                    manifest,
+                    Array.AsReadOnly(files.ToArray()),
+                    LoadDependencies(root, expectedModuleId, files),
+                    storage?.Retain());
+            }
+            finally
+            {
+                foreach (var file in firstCapture)
+                {
+                    file.ReleaseStorage();
+                }
+                if (files != null)
+                {
+                    foreach (var file in files)
+                    {
+                        file.ReleaseStorage();
+                    }
+                }
+            }
         }
 
         public static string RequireCanonicalModuleId(string moduleId)
@@ -321,7 +436,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
 
         public static string CalculateContentHash(
             string moduleId,
-            IReadOnlyList<GameAssetModuleContentFile> files)
+            IReadOnlyList<GameAssetModuleFileEntry> files)
         {
             moduleId = RequireCanonicalModuleId(moduleId);
             if (files == null)
@@ -358,6 +473,8 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             return CalculateBytesHash(buffer.ToArray());
         }
 
+        public static string CalculateContentHash(string moduleId, IReadOnlyList<GameAssetModuleContentFile> files) => CalculateContentHash(moduleId, files?.Select(file => file.Entry).ToArray());
+
         public static string CalculateBytesHash(byte[] bytes)
         {
             if (bytes == null)
@@ -386,13 +503,17 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
 
         private static List<GameAssetModuleContentFile> CaptureFiles(
             string root,
-            HashSet<string> exclusions)
+            HashSet<string> exclusions,
+            DiskGameAssetModuleStorage disk,
+            GameAssetModuleStorageLease storage,
+            CancellationToken cancellation)
         {
             var result = new List<GameAssetModuleContentFile>();
             var directories = new Stack<string>();
             directories.Push(root);
             while (directories.Count > 0)
             {
+                cancellation.ThrowIfCancellationRequested();
                 var directory = directories.Pop();
                 var childDirectories = Directory.GetDirectories(directory);
                 Array.Sort(childDirectories, StringComparer.Ordinal);
@@ -423,11 +544,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                     {
                         continue;
                     }
-                    var bytes = File.ReadAllBytes(diskFiles[index]);
-                    result.Add(new GameAssetModuleContentFile(
-                        relativePath,
-                        Classify(relativePath),
-                        bytes));
+                    result.Add(disk != null ? new GameAssetModuleContentFile(disk.CaptureEntry(relativePath, Classify(relativePath), cancellation), storage) : new GameAssetModuleContentFile(relativePath, Classify(relativePath), File.ReadAllBytes(diskFiles[index])));
                 }
             }
 
@@ -747,10 +864,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                     continue;
                 }
 
-                files[index] = new GameAssetModuleContentFile(
-                    file.RelativePath,
-                    "gameAsset",
-                    file.CopyBytes());
+                files[index] = file.WithKind("gameAsset");
             }
         }
 
@@ -759,6 +873,8 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             ModManifestEntry expected,
             string moduleId)
         {
+            if (file.IsDiskBacked && file.Size > MAX_DISK_DOCUMENT_BYTES)
+                throw new InvalidDataException($"GameAsset document '{file.RelativePath}' exceeds the preparation limit.");
             GameAssetIdentityDocument identity;
             try
             {

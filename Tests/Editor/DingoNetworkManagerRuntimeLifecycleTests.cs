@@ -129,6 +129,34 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void SceneOwnedManagerAwakePreservesItsParentAndDoesNotForcePersistence()
+        {
+            var parent = new GameObject("Scene-owned network composition");
+            var diagnostics = new List<string>();
+            Application.LogCallback capture = (message, trace, type) =>
+            {
+                if (type != LogType.Log)
+                    diagnostics.Add(message);
+            };
+            Application.logMessageReceived += capture;
+            try
+            {
+                _networkRoot.transform.SetParent(parent.transform, false);
+                _manager.dontDestroyOnLoad = false;
+                _manager.Awake();
+                Assert.That(_networkRoot.transform.parent, Is.SameAs(parent.transform));
+                Assert.That(NetworkManager.singleton, Is.SameAs(_manager));
+                Assert.That(diagnostics, Is.Empty, "Scene-owned initialization must not warn about forced persistence or hierarchy changes.");
+            }
+            finally
+            {
+                Application.logMessageReceived -= capture;
+                _networkRoot.transform.SetParent(null, false);
+                Object.DestroyImmediate(parent);
+            }
+        }
+
+        [Test]
         public void SuspendConsumesLateHelloAndResumeStartsFreshHandshakeOnRetainedConnection()
         {
             StartServer();

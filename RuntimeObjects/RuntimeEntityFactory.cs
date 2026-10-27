@@ -7,6 +7,8 @@ using Unity.Collections;
 using Unity.Entities;
 using UnityEngine.Scripting;
 using DingoECSUtils.DotsPrefabLibAccess;
+using DingoGameObjectsCMS.AssetLibrary;
+using DingoGameObjectsCMS.RuntimeObjects.DotsState;
 
 namespace DingoGameObjectsCMS.RuntimeObjects
 {
@@ -26,6 +28,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects
     public struct RuntimeEntityFactoryProductIdentity : IComponentData
     {
         public ulong ProductId;
+    }
+
+    [RuntimeDotsDerived]
+    [Serializable, Preserve]
+    public struct RuntimeEntityFactoryProductDefinition : IComponentData
+    {
+        public GameAssetIndex AssetIndex;
     }
 
     public readonly struct RuntimeOwnedEntityPrefab
@@ -94,6 +103,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects
                 {
                     ProductId = productId,
                 });
+            entityManager.AddComponentData(prefab, new RuntimeEntityFactoryProductDefinition { AssetIndex = productDefinition.RuntimeGameAssetIdentity.AssetIndex });
             try
             {
                 using var projectionCommands =

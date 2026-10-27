@@ -7,6 +7,21 @@ using UnityEngine.Scripting;
 
 namespace DingoGameObjectsCMS.Mirror.Protocol
 {
+    public static class RuntimeJournalTransportBudget
+    {
+        public static bool Fits(RuntimeCommandJournalBatch batch)
+        {
+            return Fits(batch, NetworkMessages.MaxMessageSize(Channels.Reliable));
+        }
+
+        public static bool Fits(RuntimeCommandJournalBatch batch, int maxPackedBytes)
+        {
+            using var writer = NetworkWriterPool.Get();
+            NetworkMessages.Pack(RuntimeCommandJournalWireCodec.ToWire(batch), writer);
+            return writer.Position <= maxPackedBytes;
+        }
+    }
+
     public readonly struct RuntimeReliableDeltaWireSize
     {
         public readonly int PackedBytes;

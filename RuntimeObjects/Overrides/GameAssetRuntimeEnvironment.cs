@@ -11,6 +11,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
     public class GameAssetRuntimeEnvironment : IDisposable
     {
         private bool _disposed;
+        private readonly bool _ownsMountedPackages;
 
         public RuntimePatchCodecRegistry PatchCodecs { get; }
         public GameAssetTemplateCache Templates { get; }
@@ -23,13 +24,17 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         public string RuntimeSchemaHash => PatchCodecs.SchemaHash;
 
         public GameAssetRuntimeEnvironment(RuntimePatchCodecRegistry patchCodecs, RuntimePatchCodecContext templateContext)
-            : this(patchCodecs, templateContext, null, false) {}
+            : this(patchCodecs, templateContext, null, false, null) {}
 
         public GameAssetRuntimeEnvironment(RuntimePatchCodecRegistry patchCodecs, RuntimePatchCodecContext templateContext, PrefabGameAssetIndex prefabIndex)
-            : this(patchCodecs, templateContext, prefabIndex, true) {}
+            : this(patchCodecs, templateContext, prefabIndex, true, null) {}
 
-        private GameAssetRuntimeEnvironment(RuntimePatchCodecRegistry patchCodecs, RuntimePatchCodecContext templateContext, PrefabGameAssetIndex prefabIndex, bool requirePrefabIndex)
+        public GameAssetRuntimeEnvironment(RuntimePatchCodecRegistry patchCodecs, RuntimePatchCodecContext templateContext, IReadOnlyList<ModPackage> selectedModules, PrefabGameAssetIndex prefabIndex)
+            : this(patchCodecs, templateContext, prefabIndex, false, selectedModules ?? throw new ArgumentNullException(nameof(selectedModules))) {}
+
+        private GameAssetRuntimeEnvironment(RuntimePatchCodecRegistry patchCodecs, RuntimePatchCodecContext templateContext, PrefabGameAssetIndex prefabIndex, bool requirePrefabIndex, IReadOnlyList<ModPackage> selectedModules)
         {
+            _ownsMountedPackages = selectedModules != null;
             PatchCodecs = patchCodecs ?? throw new ArgumentNullException(nameof(patchCodecs));
             if (templateContext == null)
                 throw new ArgumentNullException(nameof(templateContext));
@@ -38,7 +43,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             if (!RuntimeComponentTypeRegistry.IsInitialized)
                 throw new InvalidOperationException("Runtime component types must be initialized before the GA runtime environment.");
 
-            GameAssetLibraryManifest.EnsureInitialized();
+            if (selectedModules == null)
+                GameAssetLibraryManifest.EnsureInitialized();
             Templates = new GameAssetTemplateCache(PatchCodecs, templateContext);
             try
             {
@@ -48,13 +54,30 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
                         throw new InvalidOperationException($"Prefab GameAsset definitions are not ready: {error}");
                     PrefabDefinitions = definitions;
                 }
-                MountedModules = GameAssetLibraryManifest.CollectImmutableModPackages();
-                LibraryLock = BuildConfiguredSessionSnapshot();
+                if (selectedModules == null)
+                {
+                    MountedModules = GameAssetLibraryManifest.CollectImmutableModPackages();
+                    LibraryLock = BuildConfiguredSessionSnapshot();
+                }
+                else
+                {
+                    var packages = new ModPackage[selectedModules.Count];
+                    MountedModules = Array.AsReadOnly(packages);
+                    for (var index = 0; index < packages.Length; index++)
+                    {
+                        packages[index] = new ModPackage(selectedModules[index].ContentSnapshot);
+                    }
+                    GameAssetLibraryManifest.BindSelectedPackageResolvers(MountedModules);
+                    LibraryLock = GameAssetLibraryLockBuilder.Build(Templates, MountedModules, PrefabDefinitions);
+                    if (LibraryLock.Entries.Count == 0)
+                        throw new InvalidOperationException("The selected session package set contains no loadable GameAssets.");
+                }
             }
             catch
             {
                 Templates.Clear();
                 PrefabDefinitions?.Dispose();
+                ReleaseOwnedPackages();
                 throw;
             }
         }
@@ -66,6 +89,17 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             _disposed = true;
             Templates.Clear();
             PrefabDefinitions?.Dispose();
+            ReleaseOwnedPackages();
+        }
+
+        private void ReleaseOwnedPackages()
+        {
+            if (!_ownsMountedPackages || MountedModules == null)
+                return;
+            foreach (var module in MountedModules)
+            {
+                module?.ReleaseRuntimeAssets();
+            }
         }
 
         private GameAssetLibraryLock BuildConfiguredSessionSnapshot()

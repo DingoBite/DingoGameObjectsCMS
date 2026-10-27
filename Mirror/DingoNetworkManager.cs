@@ -36,8 +36,10 @@ namespace DingoGameObjectsCMS.Mirror
         public override void Awake()
         {
             base.Awake();
-            DontDestroyOnLoad(gameObject);
-            NotifyRuntimeRoleChanged();
+            if (ReferenceEquals(singleton, this))
+            {
+                NotifyRuntimeRoleChanged();
+            }
         }
 
         public void SetProtocolContextFactory(RuntimeProtocolContextFactory contextFactory)

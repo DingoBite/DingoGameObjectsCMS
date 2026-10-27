@@ -1800,6 +1800,64 @@ namespace DingoGameObjectsCMS.Tests.Editor
                         CHECKPOINT_HASH)));
         }
 
+        [Test]
+        public void ServerCoordinator_FreezesEveryBaselineBeforePublicationCallbacks()
+        {
+            var first = RegisterServerStore("first");
+            var second = RegisterServerStore("second");
+            var fixture = CreateProtocolFixture(first, second);
+            var before = RuntimeStores.GetRuntimeStore(second.StoreId, StoreRealm.Server).StoreRevision;
+            RuntimeSessionManifestSnapshot manifest = null;
+            var sent = new Dictionary<NetStoreRef, ulong>();
+            using var coordinator = new RuntimeProtocolServerCoordinator(fixture.CreateServerContext(CreateBus(), null, null), new RuntimeProtocolServerOutput((_, value) => manifest = value, (_, _, _) => { }, (_, chunk) => sent[chunk.Store] = chunk.StoreRevision, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES));
+            var changed = false;
+            coordinator.BaselineStarted += (_, _, _) =>
+            {
+                if (changed)
+                    return;
+                changed = true;
+                var store = RuntimeStores.GetRuntimeStore(second.StoreId, StoreRealm.Server);
+                store.TakeRootRW();
+                store.FlushToQuiescence();
+            };
+            coordinator.AddConnection(1);
+            Assert.That(coordinator.ReceiveHello(1, fixture.Manifest.Descriptor, 2).Accepted, Is.True);
+            Assert.That(coordinator.ReceiveReady(1, manifest.SessionId).Accepted, Is.True);
+            Assert.That(sent[second], Is.EqualTo(before));
+            Assert.That(RuntimeStores.GetRuntimeStore(second.StoreId, StoreRealm.Server).StoreRevision, Is.GreaterThan(before));
+        }
+
+        [Test]
+        public void ServerCoordinator_SplitsCatchupByActualTransportBudget()
+        {
+            var store = RegisterServerStore("map");
+            var fixture = CreateProtocolFixture(store);
+            var journal = new RuntimeCommandJournal(() => 0d);
+            var scope = new RuntimeCommandJournalScope("map");
+            journal.ConfigureWindow("world", scope, new RuntimeCommandJournalRetentionPolicy(32, 1024 * 1024, 60));
+            var bus = CreateBus(journal);
+            var recovery = CreateRecoveryCheckpoint("world", 0, 0, new byte[] { 1 });
+            for (var index = 0; index < 3; index++)
+            {
+                bus.AppendOutcomeBatch(1, new RuntimeEncodedCommand(COMMAND_TYPE_ID, 1, new byte[100]), scope);
+            }
+            RuntimeSessionManifestSnapshot manifest = null;
+            var batches = new List<RuntimeCommandJournalBatch>();
+            using var coordinator = new RuntimeProtocolServerCoordinator(fixture.CreateServerContext(bus, scope, () => recovery.Boundary), new RuntimeProtocolServerOutput((_, value) => manifest = value, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, journalBatch: (_, batch) => batches.Add(batch), journalBatchFitsTransport: batch => batch.Entries.Count <= 1));
+            coordinator.AddConnection(1);
+            Assert.That(coordinator.ReceiveHello(1, fixture.Manifest.Descriptor, 2).Accepted, Is.True);
+            Assert.That(coordinator.ReceiveReady(1, manifest.SessionId).Accepted, Is.True);
+            Assert.That(batches.Count, Is.EqualTo(3));
+            Assert.That(batches[0].FromCursor, Is.Zero);
+            Assert.That(batches[0].CompletesCatchup, Is.False);
+            Assert.That(batches[1].CompletesCatchup, Is.False);
+            Assert.That(batches[2].ScannedThroughCursor, Is.EqualTo(3));
+            Assert.That(batches[2].CompletesCatchup, Is.True);
+            bus.AppendOutcomeBatch(2, new RuntimeEncodedCommand(COMMAND_TYPE_ID, 1, new byte[100]), scope);
+            Assert.That(batches.Count, Is.EqualTo(4));
+            Assert.That(batches[3].Entries.Count, Is.EqualTo(1));
+        }
+
         private NetStoreRef RegisterServerStore(
             string storeId)
         {

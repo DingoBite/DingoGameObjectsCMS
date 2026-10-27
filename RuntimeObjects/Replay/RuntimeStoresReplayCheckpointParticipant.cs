@@ -32,6 +32,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         public StoreRealm Realm;
         public StoreNetDir NetDirection;
         public ulong CapturedRevision;
+        public long NextObjectId = RuntimeStore.FIRST_USER_OBJECT_ID;
         public bool HasRoot;
         public byte[] RootPatchPayload;
         public readonly List<RuntimeStoresReplayObjectSnapshot> Objects = new();
@@ -196,13 +197,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         IRuntimeReplayCheckpointSchemaFingerprintContributor
     {
         public const uint SECTION_ID = 0x00010000u;
-        public const uint SECTION_VERSION = 2u;
+        public const uint SECTION_VERSION = 3u;
         public const int MAX_STORES = 1024;
         public const int MAX_OBJECTS_PER_STORE = 1_000_000;
         public const int MAX_PATCH_BYTES = 64 * 1024 * 1024;
 
         private readonly World _world;
         private readonly StoreRealm _realm;
+        private readonly StoreRealm _snapshotRealm;
         private readonly GameAssetLibraryLock _assetLock;
         private readonly GameAssetTemplateCache _templates;
         private readonly RuntimeReplayStoreScope _storeScope;
@@ -235,7 +237,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             GameAssetTemplateCache templates,
             RuntimeReplayStoreScope storeScope,
             RuntimeReplayReferenceClosureBinding referenceClosureBinding =
-                null)
+                null,
+            StoreRealm? snapshotRealm = null)
         {
             _world = world != null && world.IsCreated
                 ? world
@@ -243,6 +246,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     "Runtime-store replay checkpoints require a created ECS world.",
                     nameof(world));
             _realm = realm;
+            _snapshotRealm = snapshotRealm ?? realm;
             _assetLock = assetLock
                          ?? throw new ArgumentNullException(nameof(assetLock));
             _templates = templates
@@ -521,6 +525,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     Realm = store.Realm,
                     NetDirection = RuntimeStores.GetNetDir(store.Id),
                     CapturedRevision = store.StoreRevision,
+                    NextObjectId = store.NextObjectId,
                     HasRoot = store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out _),
                     RootPatchPayload = CaptureRootPatch(store, persistentContext),
                 };
@@ -685,10 +690,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     throw new InvalidOperationException(
                         $"Replay checkpoint contains invalid or duplicate store '{store.StoreId}'.");
                 }
-                if (store.Realm != _realm)
+                if (store.Realm != _snapshotRealm)
                 {
                     throw new InvalidOperationException(
-                        $"Replay store '{store.StoreId}' belongs to realm {store.Realm}, expected {_realm}.");
+                        $"Replay store '{store.StoreId}' belongs to realm {store.Realm}, expected {_snapshotRealm}.");
                 }
                 if (store.NetDirection != StoreNetDir.None
                     && store.NetDirection != StoreNetDir.S2C
@@ -703,6 +708,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                         $"Replay store '{store.StoreId}' has {store.Objects.Count} objects; "
                         + $"maximum is {MAX_OBJECTS_PER_STORE}.");
                 }
+                if (store.NextObjectId < RuntimeStore.FIRST_USER_OBJECT_ID)
+                    throw new InvalidOperationException($"Replay store '{store.StoreId}' has an invalid object allocator.");
 
                 ValidateRootPatch(store);
                 ValidateStoreObjects(store, globalGuids);
@@ -746,6 +753,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                                     ?? throw new InvalidOperationException(
                                         $"Replay store '{store.StoreId}' object {i} is null.");
                 if (runtimeObject.ObjectId < RuntimeStore.FIRST_USER_OBJECT_ID
+                    || runtimeObject.ObjectId >= store.NextObjectId
                     || !objectIds.Add(runtimeObject.ObjectId))
                 {
                     throw new InvalidOperationException(
@@ -1009,6 +1017,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                 {
                     var source = snapshot.Stores[i];
                     var staged = stagedById[source.StoreId];
+                    staged.RestoreObjectIdAllocator(source.NextObjectId);
                     RuntimeStores.FinalizeRestoredSnapshot(
                         staged,
                         source.CapturedRevision);
@@ -1064,7 +1073,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                 var source = snapshot.Stores[storeIndex];
                 var staged = RuntimeStores.PrepareRestoreStore(
                     source.StoreId,
-                    source.Realm);
+                    _realm);
                 stagedStores.Add(staged);
                 stagedById.Add(source.StoreId, staged);
                 directions.Add(source.StoreId, source.NetDirection);
@@ -1261,6 +1270,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                 {
                     writer.WriteUInt64(store.CapturedRevision);
                 }
+                writer.WriteInt64(store.NextObjectId);
                 writer.WriteBoolean(store.HasRoot);
                 writer.WriteBytes(store.RootPatchPayload);
                 writer.WriteInt32(store.Objects.Count);
@@ -1309,6 +1319,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     Realm = (StoreRealm)reader.ReadByte(),
                     NetDirection = (StoreNetDir)reader.ReadByte(),
                     CapturedRevision = reader.ReadUInt64(),
+                    NextObjectId = reader.ReadInt64(),
                     HasRoot = reader.ReadBoolean(),
                     RootPatchPayload = reader.ReadBytes(MAX_PATCH_BYTES),
                 };

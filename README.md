@@ -552,6 +552,11 @@ common payload once while retaining per-connection delivery and ACK state.
 
 `RuntimeCommandsBus` is a late-update command queue.
 
+When a replay registry is configured, an unsupported command or failed replay
+encoding is rejected before gameplay execution. Local commands explicitly
+classified outside the configured replay Store scope retain their ordinary
+execution path. Command completion still reports the rejection status.
+
 Mechanics:
 
 - a command is a `GameRuntimeCommand` composed of runtime components
@@ -589,6 +594,8 @@ Capabilities:
 `ModPackage` lazily loads JSON assets by `GameAssetKey` and reconstructs the required `ScriptableObject`.
 
 At session startup the library is captured as an immutable content snapshot. Editing disk files does not mutate an already running gameplay catalog; a new session is required to mount the new revision.
+
+For nonblocking preparation, run `GameAssetModuleContentScanner.ScanDiskBacked(...)` and `snapshot.PrepareDocuments(cancellation)` on a worker. `PrepareDocuments` returns a separately owned snapshot containing parsed GA documents; it never creates Unity objects and leaves physical resources on the disk backend. Dispose both snapshot owners independently. `Retain()` shares verified inventory metadata and prepared documents without reopening files or recalculating hashes. A new `ModPackage(preparedSnapshot)` retains that preparation, including when a `GameAssetRuntimeEnvironment` creates its own packages. Each package obtains independent mutable document copies, so composition cannot modify another owner's prepared input. Materialize runtime assets and the environment on the Unity main thread after the worker result is accepted by its current owner. Ordinary packages that were not explicitly prepared retain their lazy document loading behavior.
 
 ## External authoring and package delivery
 

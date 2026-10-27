@@ -552,7 +552,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
                         }
                     }
 
-                    if (rejectBeforeExecute)
+                    if (rejectBeforeExecute || replayEncodingFailure != null)
                     {
                         _executeFailed.Invoke(
                             cmd,
@@ -574,22 +574,6 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
                     {
                         _beforeExecute.Invoke(cmd);
                         ExecuteCommand(cmd);
-                        if (replayEncodingFailure != null)
-                        {
-                            _afterExecute.Invoke(cmd);
-                            _commandCompleted.Invoke(
-                                new RuntimeCommandExecutionResult(
-                                    executionId,
-                                    applyBeforeTick,
-                                    cmd,
-                                    replayEncodingStatus,
-                                    encodedCommand,
-                                    default,
-                                    replayEncodingFailure,
-                                    replayJournalExcluded));
-                            continue;
-                        }
-
                         var journalEntry = default(RuntimeCommandJournalEntry);
                         if (encodedCommand.IsValid)
                         {

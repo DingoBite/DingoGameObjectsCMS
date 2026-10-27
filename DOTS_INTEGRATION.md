@@ -162,6 +162,13 @@ project topology/materialization hook for dynamic membership before rows are
 prevalidated and applied. Entity-reference buffers and renderer caches are
 normally derived, not serialized.
 
+Factory helpers accept explicit product ids; the SDK does not allocate those
+ids. A dynamic factory must persist its own next-product allocator on its
+persisted native root or other declared authoritative state. Reconstructing it
+as `max(live product ids) + 1` loses deleted identities. The RuntimeStore
+checkpoint independently preserves `NextObjectId`, including allocations for
+GROs that have already been removed.
+
 ## Systems are laws over signatures
 
 An ECS system describes a rule that applies to every matching component
@@ -251,6 +258,25 @@ section recreates persistent factories; the generated section then resolves
 `store + factory + product` addresses, prevalidates the fixed-order rows, and
 applies them. Derived, transient, and presentation state is rebuilt only after
 authoritative values have been restored.
+
+`RuntimeDotsCheckpointParticipant` binds the generated fixed-order row methods
+to an explicit `RuntimeDotsTopologyRegistry`. Register each logical root/product
+with its stable key and exact session definition index; technical baked graph
+children are reconstructed by their product owner. `CaptureDirty` visits only
+explicitly marked products and tombstones. Commit its captured dirty revision
+only after the outcome has been recorded successfully. No live world scan or
+reflection is used to discover changed component values.
+
+Dynamic factory components may implement `IRuntimeDotsFactoryTopologyRestorer`
+to reconstruct a missing product from its saved definition and topology
+metadata. The owner must use the usual owned-product APIs, prepare required
+resources before reconstruction, and persist its product-id allocator state.
+`RuntimeEntityFactoryProductDefinition` preserves the exact prepared definition
+index on owned prefabs and their clones.
+
+The Store participant accepts an explicit `snapshotRealm` independently of its
+target realm, allowing an authoritative Server snapshot to be validated and
+staged in Client. The default requires the same source and target realm.
 
 `ProvideRecoveryCheckpoint()` returns a `RuntimeRecoveryCheckpoint` containing
 both the validated boundary and its exact envelope, but only while the journal

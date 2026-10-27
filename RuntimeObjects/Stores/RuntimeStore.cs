@@ -132,6 +132,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public uint Epoch { get; private set; }
         public uint StoreGeneration { get; private set; }
         public ulong StoreRevision { get; private set; }
+        public long NextObjectId => _lastId;
         public ulong DirtyPublishVersion { get; private set; }
         public ulong TotalFullSortCount { get; private set; }
         public bool Retired { get; private set; }
@@ -167,6 +168,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         internal void FinalizeRestoredSnapshot(ulong storeRevision)
         {
             FinalizeStagedSnapshot(storeRevision);
+        }
+
+        internal void RestoreObjectIdAllocator(long nextObjectId)
+        {
+            if (nextObjectId < FIRST_USER_OBJECT_ID || nextObjectId < _lastId)
+                throw new InvalidOperationException($"RuntimeStore '{Id}' checkpoint allocator precedes its materialized objects.");
+            _lastId = nextObjectId;
         }
 
         private void FinalizeStagedSnapshot(ulong storeRevision)

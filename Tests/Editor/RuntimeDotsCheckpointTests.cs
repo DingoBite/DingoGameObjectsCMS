@@ -648,6 +648,48 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Is.False);
         }
 
+        [Test]
+        public void AuthoritativeSnapshot_CanExplicitlyRestoreIntoClientRealm()
+        {
+            var id = new FixedString32Bytes("map");
+            var authoritative = RuntimeStores.GetOrAddRuntimeStore(id);
+            authoritative.TakeRootRW();
+            authoritative.FlushToQuiescence();
+            using var writer = new RuntimeReplayCheckpointWriter();
+            CreateStoreParticipant("map").Capture(writer);
+            var codecs = new RuntimePatchCodecRegistry("dots-checkpoint-read-only-tests");
+            var target = new RuntimeStoresReplayCheckpointParticipant(_world, StoreRealm.Client, new GameAssetLibraryLock().Seal(), new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance), new RuntimeReplayStoreScope("map"), snapshotRealm: StoreRealm.Server);
+            using var reader = new RuntimeReplayCheckpointReader(writer.ToArray());
+            using var stage = target.PrepareRestoreStage(reader);
+            Assert.That(stage.Stores[0].Realm, Is.EqualTo(StoreRealm.Client));
+            stage.Publish();
+            Assert.That(RuntimeStores.GetRuntimeStore(id, StoreRealm.Server), Is.SameAs(authoritative));
+            Assert.That(RuntimeStores.GetRuntimeStore(id, StoreRealm.Client).TryTakeRO(0, out _), Is.True);
+        }
+
+        [Test]
+        public void StoreCheckpoint_PreservesAllocatorAfterHighestObjectsWereRemoved()
+        {
+            var id = new FixedString32Bytes("map");
+            var authoritative = RuntimeStores.GetOrAddRuntimeStore(id);
+            authoritative.TakeRootRW();
+            var first = authoritative.Create();
+            var last = authoritative.Create();
+            Assert.That(authoritative.Remove(first.InstanceId), Is.True);
+            Assert.That(authoritative.Remove(last.InstanceId), Is.True);
+            authoritative.FlushToQuiescence();
+            var expectedNextId = authoritative.NextObjectId;
+            var participant = CreateStoreParticipant("map");
+            using var writer = new RuntimeReplayCheckpointWriter();
+            participant.Capture(writer);
+            using var reader = new RuntimeReplayCheckpointReader(writer.ToArray());
+            using var stage = participant.PrepareRestoreStage(reader);
+            Assert.That(stage.Stores[0].NextObjectId, Is.EqualTo(expectedNextId));
+            stage.Publish();
+            var restored = RuntimeStores.GetRuntimeStore(id, StoreRealm.Server);
+            Assert.That(restored.Create().InstanceId, Is.EqualTo(expectedNextId));
+        }
+
         private RuntimeDotsCheckpointCoordinator CreateCoordinator(
             RuntimeReplayCheckpointRegistry registry,
             RuntimeCommandJournal journal,

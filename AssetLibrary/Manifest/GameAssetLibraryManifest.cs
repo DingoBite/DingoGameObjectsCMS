@@ -157,6 +157,14 @@ namespace DingoGameObjectsCMS.AssetLibrary
             return Instance.CollectImmutableModPackagesInternal();
         }
 
+        // Bind only this owner's selected packages. This never mutates the global manifest.
+        public static void BindSelectedPackageResolvers(IReadOnlyList<ModPackage> packages)
+        {
+            if (packages == null)
+                throw new ArgumentNullException(nameof(packages));
+            BindMountedDocumentResolvers(new List<ModPackage>(packages));
+        }
+
         public void RebuildRuntimeCache()
         {
             RebuildRuntimeCacheInternal();

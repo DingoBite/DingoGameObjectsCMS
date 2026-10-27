@@ -9,6 +9,8 @@ using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.Serialization;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Modding
 {
@@ -34,8 +36,7 @@ namespace DingoGameObjectsCMS.Modding
 
         public ModPackage(GameAssetModuleContentSnapshot contentSnapshot)
         {
-            ContentSnapshot = contentSnapshot
-                              ?? throw new ArgumentNullException(nameof(contentSnapshot));
+            ContentSnapshot = (contentSnapshot ?? throw new ArgumentNullException(nameof(contentSnapshot))).Retain();
 
             _byKey = new Dictionary<GameAssetKey, ModManifestEntry>(new GameAssetKeyComparer());
             for (var index = 0; index < Assets.Count; index++)
@@ -149,6 +150,25 @@ namespace DingoGameObjectsCMS.Modding
             _composedDocuments.Clear();
         }
 
+        // Only the owner of independently materialized packages calls this after its consumers stop.
+        public void ReleaseRuntimeAssets()
+        {
+            foreach (var asset in _cache.Values)
+            {
+                if (asset == null)
+                    continue;
+                if (Application.isPlaying)
+                    Object.Destroy(asset);
+                else
+                    Object.DestroyImmediate(asset);
+            }
+            _cache.Clear();
+            _documents.Clear();
+            _composedDocuments.Clear();
+            _resolveMountedDocument = null;
+            ContentSnapshot.Dispose();
+        }
+
         public bool TryGetDocument(GameAssetKey key, out JObject document)
         {
             if (_documents.TryGetValue(key, out document))
@@ -223,6 +243,9 @@ namespace DingoGameObjectsCMS.Modding
 
         private JObject ReadDocument(ModManifestEntry entry)
         {
+            if (ContentSnapshot.TryCopyPreparedDocument(entry.RelativeJsonPath, out var prepared))
+                return prepared;
+
             try
             {
                 return JObject.Parse(ContentSnapshot.ReadAllText(entry.RelativeJsonPath));

@@ -21,6 +21,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimeReliableDeltaTransportBudgetCheck ReliableDeltaFitsTransport;
         public readonly RuntimeBaselineChunkPayloadBudget BaselineChunkPayloadBytes;
         public readonly Func<int, RuntimeSessionManifestSnapshot, RuntimeSessionHandshakeResult> ValidateManifest;
+        public readonly Func<RuntimeCommandJournalBatch, bool> JournalBatchFitsTransport;
 
         public RuntimeProtocolServerOutput(
             Action<int, RuntimeSessionManifestSnapshot> manifest,
@@ -33,7 +34,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<int, RtStateStreamFrameData> stateStream = null,
             Action<int, RuntimeCommandJournalBatch> journalBatch = null,
             Action<int, RuntimeCheckpointChunk> checkpointChunk = null,
-            Func<int, RuntimeSessionManifestSnapshot, RuntimeSessionHandshakeResult> validateManifest = null)
+            Func<int, RuntimeSessionManifestSnapshot, RuntimeSessionHandshakeResult> validateManifest = null,
+            Func<RuntimeCommandJournalBatch, bool> journalBatchFitsTransport = null)
         {
             Manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
             Reject = reject ?? throw new ArgumentNullException(nameof(reject));
@@ -46,6 +48,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             JournalBatch = journalBatch;
             CheckpointChunk = checkpointChunk;
             ValidateManifest = validateManifest;
+            JournalBatchFitsTransport = journalBatchFitsTransport ?? (_ => true);
             BaselineChunkPayloadBytes = baselineChunkPayloadBytes
                                         ?? throw new ArgumentNullException(
                                             nameof(baselineChunkPayloadBytes));
@@ -268,6 +271,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             connection.JournalSendCursor =
                 checkpointBoundary?.JournalCursor ?? 0;
 
+            var frozenBaselines = new List<RuntimeActiveBaselineTransfer>(_stores.Count);
             foreach (var pair in new List<KeyValuePair<NetStoreRef, StoreState>>(_stores))
             {
                 if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
@@ -275,7 +279,12 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 var storeState = new ConnectionStoreState(
                     new RuntimeConnectionStoreReplicationState(pair.Key, pair.Value.Store.StoreRevision));
                 connection.Stores.Add(pair.Key, storeState);
-                BeginBaseline(connectionId, connection, pair.Value, storeState);
+                frozenBaselines.Add(PrepareBaseline(connectionId, connection, pair.Value, storeState));
+            }
+            ValidateFrozenBaselines(frozenBaselines);
+            for (var index = 0; index < frozenBaselines.Count; index++)
+            {
+                PublishPreparedBaseline(connectionId, connection, frozenBaselines[index]);
             }
             if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
                 return RuntimeSessionHandshakeResult.Reject(RuntimeProtocolRejectCode.SessionNotReady, "Connection ended while preparing its baseline.");
@@ -571,6 +580,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             connection.RecoveryCheckpoint = recoveryCheckpoint;
             connection.JournalSendCursor =
                 boundary.JournalCursor;
+            var frozenBaselines = new List<RuntimeActiveBaselineTransfer>(_stores.Count);
             foreach (var pair in new List<KeyValuePair<NetStoreRef, StoreState>>(_stores))
             {
                 if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
@@ -583,11 +593,17 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         $"Journal recovery group is missing store '{pair.Key}'.");
                 }
 
-                BeginBaseline(
+                frozenBaselines.Add(PrepareBaseline(
                     connectionId,
                     connection,
                     pair.Value,
-                    connectionStore);
+                    connectionStore));
+            }
+
+            ValidateFrozenBaselines(frozenBaselines);
+            for (var index = 0; index < frozenBaselines.Count; index++)
+            {
+                PublishPreparedBaseline(connectionId, connection, frozenBaselines[index]);
             }
 
             if (recoveryCheckpoint != null)
@@ -1051,8 +1067,15 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             StoreState storeState,
             ConnectionStoreState connectionStore)
         {
+            PublishPreparedBaseline(connectionId, connection, PrepareBaseline(connectionId, connection, storeState, connectionStore));
+        }
+
+        // Freeze every member of a checkpoint cohort before invoking any output
+        // or publication observer. Output callbacks may advance the live host.
+        private RuntimeActiveBaselineTransfer PrepareBaseline(int connectionId, ConnectionState connection, StoreState storeState, ConnectionStoreState connectionStore)
+        {
             if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
-                return;
+                return null;
             SynchronizeObservedRevision(storeState, connectionStore);
             var nextBaselineId = checked(connectionStore.Replication.BaselineId + 1);
             var stagedShadow = new RuntimeConnectionStoreShadow();
@@ -1063,11 +1086,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 stagedShadow,
                 out var membership);
             if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
-                return;
+                return null;
             var encodeMeasure = RuntimeNetworkEncodeMeasure.Begin();
             var payload = _baselineCodec.Encode(baseline);
             if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
-                return;
+                return null;
             _telemetry.RecordEncode(
                 RuntimeNetworkStreamKey.Baseline,
                 encodeMeasure.Complete());
@@ -1077,7 +1100,27 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new InvalidOperationException("Connection baseline state allocated an unexpected baseline id.");
             connectionStore.Shadow.ReplaceWith(stagedShadow);
             _telemetry.ObserveConnectionStore(connectionId, connectionStore.Replication);
-            BaselineStarted?.Invoke(connectionId, storeState.Reference, connectionStore.Replication);
+            return transfer;
+        }
+
+        private void ValidateFrozenBaselines(IReadOnlyList<RuntimeActiveBaselineTransfer> baselines)
+        {
+            for (var index = 0; index < baselines.Count; index++)
+            {
+                var transfer = baselines[index];
+                if (transfer == null)
+                    continue;
+                if (!_stores.TryGetValue(transfer.Store, out var source) || source.Store.StoreRevision != transfer.StoreRevision)
+                    throw new InvalidOperationException("A checkpoint store changed while its baseline cohort was being frozen.");
+            }
+        }
+
+        private void PublishPreparedBaseline(int connectionId, ConnectionState connection, RuntimeActiveBaselineTransfer transfer)
+        {
+            if (transfer == null || _disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
+                return;
+            var connectionStore = connection.Stores[transfer.Store];
+            BaselineStarted?.Invoke(connectionId, transfer.Store, connectionStore.Replication);
             if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
                 return;
             SendBaselineChunks(connectionId, connection, transfer);
@@ -1260,6 +1303,30 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return;
             }
 
+            var pending = new List<RuntimeCommandJournalEntry>();
+            var nextCursor = fromCursor;
+            for (var i = 0; i < entries.Count; i++)
+            {
+                pending.Add(entries[i]);
+                var candidate = new RuntimeCommandJournalBatch(connection.Handshake.SessionId, boundary.GroupId, boundary.CheckpointHash, nextCursor, entries[i].Sequence, pending, false);
+                if (_output.JournalBatchFitsTransport(candidate))
+                    continue;
+                pending.RemoveAt(pending.Count - 1);
+                if (pending.Count == 0)
+                    throw new InvalidOperationException($"Journal entry {entries[i].Sequence} cannot fit the reliable transport budget.");
+                var endCursor = pending[pending.Count - 1].Sequence;
+                SendBoundedJournalBatch(connectionId, connection, boundary, nextCursor, endCursor, pending, false);
+                if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
+                    return;
+                nextCursor = endCursor;
+                pending.Clear();
+                pending.Add(entries[i]);
+            }
+            SendBoundedJournalBatch(connectionId, connection, boundary, nextCursor, scannedThroughCursor, pending, completesCatchup);
+        }
+
+        private void SendBoundedJournalBatch(int connectionId, ConnectionState connection, in RuntimeCheckpointBoundary boundary, ulong fromCursor, ulong scannedThroughCursor, IReadOnlyList<RuntimeCommandJournalEntry> entries, bool completesCatchup)
+        {
             var batch = new RuntimeCommandJournalBatch(
                 connection.Handshake.SessionId,
                 boundary.GroupId,
@@ -1268,6 +1335,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 scannedThroughCursor,
                 entries,
                 completesCatchup);
+            if (!_output.JournalBatchFitsTransport(batch))
+                throw new InvalidOperationException("Journal batch cannot fit the reliable transport budget.");
             _output.JournalBatch(connectionId, batch);
             if (!_disposed && !_sessionInvalidated && IsCurrentConnection(connectionId, connection))
                 connection.JournalSendCursor = scannedThroughCursor;
