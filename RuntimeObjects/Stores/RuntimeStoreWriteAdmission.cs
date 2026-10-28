@@ -87,6 +87,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 throw new RuntimeStoreWriteBusyException($"Store '{Id}' object {objectId} is publishing a temporal cohort.");
         }
 
+        public void RequireTemporalStructureWrite(long objectId, uint? componentTypeId = null)
+        {
+            if (_temporalOwnership?.CheckStructureWrite(objectId, componentTypeId) == RuntimeStoreWriteResult.Busy)
+                throw new RuntimeStoreWriteBusyException($"Store '{Id}' object {objectId} has temporal lifecycle ownership.");
+        }
+
         public void RequireComponentWrite(long objectId, uint componentTypeId)
         {
             if (_temporalOwnership?.CheckWrite(objectId, componentTypeId) == RuntimeStoreWriteResult.Busy)
@@ -116,7 +122,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         private void RequireSubtreeWrite(long rootId)
         {
-            if (_temporalOwnership?.HasClosedWrites != true)
+            if (_temporalOwnership?.HasClosedWrites != true && _temporalOwnership?.HasStructuralClaims != true)
                 return;
             var pending = new List<long> { rootId };
             var visited = new HashSet<long>();
@@ -128,6 +134,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 if (!visited.Add(current))
                     continue;
                 RequireObjectWrite(current);
+                RequireTemporalStructureWrite(current);
                 if (!_childrenByParent.TryGetValue(current, out var children))
                     continue;
                 foreach (var child in children)

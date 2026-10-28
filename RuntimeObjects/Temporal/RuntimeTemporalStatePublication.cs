@@ -1,12 +1,15 @@
 using System;
+using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using DingoGameObjectsCMS.RuntimeObjects.Stores;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 {
     public partial class RuntimeTemporalState
     {
         private RuntimeTemporalPublication _plan;
+        private RuntimeTemporalStructurePublication _structuralRecovery;
         private ulong[] _writeVersions;
         private bool _disposeRequested;
         private readonly SafeMulticast<RuntimeTemporalHeadStamp> _publicationCompleted = new();
@@ -41,7 +44,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             }
             foreach (var binding in _bindings)
             {
-                if (binding.RuntimeObject.ComponentsChanges.ContainsKey(binding.Handle.ComponentTypeId) || binding.RuntimeObject.StructureChanges.ContainsKey(binding.Handle.ComponentTypeId))
+                if (binding.RuntimeObject != null && (binding.RuntimeObject.ComponentsChanges.ContainsKey(binding.Handle.ComponentTypeId) || binding.RuntimeObject.StructureChanges.ContainsKey(binding.Handle.ComponentTypeId)))
                     return RuntimeTemporalHistoryResult.Busy;
             }
             return Prepare(candidate, context, false, out plan);
@@ -119,6 +122,33 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         }
 
         public void NotifyPublicationCompleted() => _publicationCompleted.Invoke(Head);
+
+        public RuntimeTemporalStructurePublication StructuralRecovery => _structuralRecovery;
+
+        public void RetainStructuralRecovery(RuntimeTemporalStructurePublication structure)
+        {
+            if (_structuralRecovery != null && !ReferenceEquals(_structuralRecovery, structure))
+                throw new InvalidOperationException("An unresolved structural recovery cannot be replaced.");
+            _structuralRecovery = structure;
+        }
+
+        public void ReleaseStructuralRecovery()
+        {
+            var recovery = _structuralRecovery;
+            _structuralRecovery = null;
+            recovery?.Dispose();
+        }
+
+        private void DisposeStructuralRecovery()
+        {
+            if (_structuralRecovery == null)
+                return;
+            if (_stores.Length == 0 || _stores[0].Ownership.Retired)
+                _structuralRecovery.Dispose();
+            else
+                _stores[0].Ownership.RetainRecoveryResource(Registration, _structuralRecovery);
+            _structuralRecovery = null;
+        }
 
         public void FinishPublication(RuntimeTemporalPublication plan, bool recoveryFailed, Exception failure)
         {
@@ -202,7 +232,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             foreach (var selection in _stores)
             {
                 var exactSelection = selection;
-                selection.Ownership.RegisterAuthoritativeSource(Registration, (id, typeId) => CopyConfirmedForSource(exactSelection, id, typeId));
+                selection.Ownership.RegisterAuthoritativeSource(Registration, (id, typeId) => CopyConfirmedForSource(exactSelection, id, typeId), () => Confirmed.Version);
+                selection.Ownership.RegisterAuthoritativeStructureSource(Registration, () => CopyConfirmedStructure(exactSelection));
             }
         }
 
@@ -211,6 +242,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             foreach (var store in _stores)
             {
                 store.Ownership.UnregisterAuthoritativeSource(Registration);
+                store.Ownership.UnregisterAuthoritativeStructureSource(Registration);
             }
         }
 
@@ -226,12 +258,51 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 var binding = _bindings[i];
                 if (!ReferenceEquals(binding.Selection, selection) || binding.Handle.ObjectId != objectId || binding.Handle.ComponentTypeId != typeId)
                     continue;
-                var value = _confirmed.SnapshotAt(i).Copy();
+                var value = SourceComponent(_confirmed, i).Values?.Copy();
                 if (_disposed || !expected.Equals(Confirmed) || ValidateCurrent() != RuntimeTemporalHistoryResult.Success)
                     throw new InvalidOperationException("Authoritative read lost its exact temporal baseline or binding.");
                 return value;
             }
             throw new InvalidOperationException("The authoritative component is outside its registered temporal scope.");
+        }
+
+        private RuntimeStoreAuthoritativeObject[] CopyConfirmedStructure(RuntimeTemporalStoreSelection selection)
+        {
+            var records = new List<RuntimeStoreAuthoritativeObject>();
+            for (var i = 0; i < ObjectCount; i++)
+            {
+                var binding = ObjectBindingAt(i);
+                if (!binding.OwnsStructure || !ReferenceEquals(binding.Selection, selection))
+                    continue;
+                if (_disposed || _confirmed == null || ValidateCurrent() != RuntimeTemporalHistoryResult.Success)
+                    throw new InvalidOperationException("Temporal authoritative membership requires an accepted confirmed baseline and current binding.");
+                var expected = Confirmed;
+                var captured = SourceObject(_confirmed, i);
+                GameRuntimeObject value = null;
+                if (captured.IsPresent)
+                {
+                    value = new GameRuntimeObject { InstanceId = binding.Handle.ObjectId, StoreId = selection.Store.Id, Realm = selection.Store.Realm, Key = captured.Key, AssetGUID = captured.AssetGUID, SourceAssetKey = captured.SourceAssetKey };
+                    value.SetGuidRequired(captured.Guid);
+                    if (captured.Origin.InstanceGuid.isValid)
+                        value.SetOrigin(captured.Origin);
+                    if (captured.AssetIdentity.IsValid)
+                        value.SetRuntimeGameAssetIdentity(captured.AssetIdentity);
+                    for (var c = 0; c < ComponentCount; c++)
+                    {
+                        var component = BindingAt(c);
+                        if (!ReferenceEquals(component.Selection, selection) || component.Handle.ObjectId != binding.Handle.ObjectId)
+                            continue;
+                        var source = SourceComponent(_confirmed, c);
+                        if (source.IsPresent)
+                            value.AddOrReplaceById(component.Handle.ComponentTypeId, source.Values.Copy());
+                    }
+                    value.ClearDirty();
+                }
+                if (_disposed || !expected.Equals(Confirmed) || ValidateCurrent() != RuntimeTemporalHistoryResult.Success)
+                    throw new InvalidOperationException("Authoritative membership lost its exact confirmed baseline.");
+                records.Add(new RuntimeStoreAuthoritativeObject(binding.Handle.ObjectId, value, captured.ParentId, captured.SiblingIndex));
+            }
+            return records.ToArray();
         }
     }
 }

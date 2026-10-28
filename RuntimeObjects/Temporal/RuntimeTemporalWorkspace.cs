@@ -16,6 +16,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private RuntimeTemporalCapturedStore[] _dependencies;
         private GameRuntimeComponent[] _drafts;
         private long[] _draftBytes;
+        private sbyte[] _presenceEdits;
+        private ulong[] _incarnations;
+        private RuntimeTemporalCapturedObject?[] _objectDrafts;
         private long _metadataBytes;
         private long _candidateBytes;
         private long _transientBytes;
@@ -48,10 +51,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             if (_initialized || State != RuntimeTemporalWorkspaceState.Editing)
                 return RuntimeTemporalHistoryResult.StaleOperation;
             var count = _owner.ComponentCount;
-            if (_source != null && _source.ComponentCount != count)
-                return Fail(RuntimeTemporalHistoryResult.IncompleteState);
             var candidateBytes = Kind == RuntimeTemporalWorkspaceKind.Prediction ? RuntimeTemporalCandidate.CANDIDATE_BYTES : 0;
-            var bytes = checked(WORKSPACE_BYTES + count * DRAFT_SLOT_BYTES + _dependencies.Length * RuntimeTemporalHistory.STORE_BYTES + candidateBytes);
+            var bytes = checked(WORKSPACE_BYTES + count * (DRAFT_SLOT_BYTES + 16) + _owner.ObjectCount * RuntimeTemporalHistory.OBJECT_RECORD_BYTES + _dependencies.Length * RuntimeTemporalHistory.STORE_BYTES + candidateBytes);
             if (!_budget.TryReserve(bytes))
                 return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
             _metadataBytes = bytes;
@@ -60,6 +61,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             {
                 _drafts = new GameRuntimeComponent[count];
                 _draftBytes = new long[count];
+                _presenceEdits = new sbyte[count];
+                _incarnations = new ulong[count];
+                _objectDrafts = new RuntimeTemporalCapturedObject?[_owner.ObjectCount];
+                for (var i = 0; i < count; i++)
+                {
+                    _incarnations[i] = _owner.SourceComponent(_source, i).Incarnation;
+                }
                 _dependencies = (RuntimeTemporalCapturedStore[])_dependencies.Clone();
                 _initialized = true;
                 return RuntimeTemporalHistoryResult.Success;
@@ -119,6 +127,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     return result;
                 if (value == null || value.GetType() != typeof(T))
                     return Fail(RuntimeTemporalHistoryResult.SchemaMismatch);
+                var previous = _owner.SourceComponent(_source, index);
+                if ((_presenceEdits[index] == -1 || previous.Handle.Equals(component) && !previous.IsPresent) && _owner.FindObjectIndex(component) < 0)
+                    return Fail(RuntimeTemporalHistoryResult.IncompleteState);
                 var codec = _owner.BindingAt(index).Codec;
                 var bytes = codec.EstimateSchemaValueBytes(value);
                 result = CheckOwner();
@@ -137,7 +148,164 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 if (!ResizeTransient(bytes, ownedBytes))
                     return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
                 ReplaceDraft(index, copy, ownedBytes);
+                if (_incarnations[index] == 0 || _presenceEdits[index] == -1)
+                    _incarnations[index] = previous.Handle.Equals(component) ? _owner.BindingAt(index).AllocateIncarnation() : _owner.BindingAt(index).Incarnation;
+                _presenceEdits[index] = 1;
                 return RuntimeTemporalHistoryResult.Success;
+            }
+            catch
+            {
+                Fail(RuntimeTemporalHistoryResult.StaleOperation);
+                throw;
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
+        public RuntimeTemporalHistoryResult Remove(RuntimeTemporalComponentHandle component)
+        {
+            var result = Enter();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            try
+            {
+                var index = _owner.FindIndex(component);
+                if (index < 0)
+                    return Fail(RuntimeTemporalHistoryResult.StaleBinding);
+                if (_owner.FindObjectIndex(component) < 0)
+                    return Fail(RuntimeTemporalHistoryResult.IncompleteState);
+                RemoveDraft(index);
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
+        /// <summary>Assigns an exact historical incarnation and topology without creating a new logical lifetime.</summary>
+        public RuntimeTemporalHistoryResult SetObject(RuntimeTemporalObjectHandle handle, RuntimeTemporalCapturedObject definition)
+        {
+            var result = Enter();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            try
+            {
+                var index = _owner.FindObjectIndex(handle);
+                if (index < 0 || !definition.Handle.Equals(handle))
+                    return Fail(RuntimeTemporalHistoryResult.StaleBinding);
+                if (definition.IsPresent && definition.Incarnation == 0 || !definition.IsPresent && definition.Incarnation != 0)
+                    return Fail(RuntimeTemporalHistoryResult.SchemaMismatch);
+                var binding = _owner.ObjectBindingAt(index);
+                if (!binding.OwnsStructure)
+                {
+                    var source = _objectDrafts[index] ?? _owner.SourceObject(_source, index);
+                    if (!source.Handle.Equals(handle))
+                        source = binding.Capture();
+                    if (definition.IsPresent != source.IsPresent || definition.Incarnation != source.Incarnation || definition.ParentId != source.ParentId || definition.SiblingIndex != source.SiblingIndex || definition.IsRoot != source.IsRoot || definition.Guid != source.Guid)
+                        return Fail(RuntimeTemporalHistoryResult.IncompleteState);
+                }
+                _objectDrafts[index] = definition;
+                if (!definition.IsPresent)
+                    RemoveObjectComponents(index);
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
+        /// <summary>Creates a new logical incarnation. Restore uses SetObject or RestoreStructure instead.</summary>
+        public RuntimeTemporalHistoryResult Spawn(RuntimeTemporalObjectHandle handle, RuntimeTemporalCapturedObject definition)
+        {
+            var result = Enter();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            try
+            {
+                var index = _owner.FindObjectIndex(handle);
+                if (index < 0 || !definition.Handle.Equals(handle))
+                    return Fail(RuntimeTemporalHistoryResult.StaleBinding);
+                var binding = _owner.ObjectBindingAt(index);
+                if (!binding.OwnsStructure)
+                    return Fail(RuntimeTemporalHistoryResult.IncompleteState);
+                var previous = _objectDrafts[index] ?? _owner.SourceObject(_source, index);
+                if (previous.IsPresent)
+                    return Fail(RuntimeTemporalHistoryResult.WriterConflict);
+                _objectDrafts[index] = definition.WithPresence(true, binding.AllocateIncarnation());
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
+        public RuntimeTemporalHistoryResult Despawn(RuntimeTemporalObjectHandle handle)
+        {
+            var result = Enter();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            try
+            {
+                var index = _owner.FindObjectIndex(handle);
+                if (index < 0)
+                    return Fail(RuntimeTemporalHistoryResult.StaleBinding);
+                if (!_owner.ObjectBindingAt(index).OwnsStructure)
+                    return Fail(RuntimeTemporalHistoryResult.IncompleteState);
+                var previous = _objectDrafts[index] ?? _owner.SourceObject(_source, index);
+                if (!previous.Handle.Equals(handle))
+                    return Fail(RuntimeTemporalHistoryResult.IncompleteState);
+                _objectDrafts[index] = previous.WithPresence(false, 0);
+                RemoveObjectComponents(index);
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
+        /// <summary>Imports owned schema values and explicit presence from one exact registered history root.</summary>
+        public RuntimeTemporalHistoryResult RestoreStructure(RuntimeTemporalReadLease source)
+        {
+            var result = Enter();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            try
+            {
+                if (source == null || source.IsReleased || !_owner.OwnsCapture(source.Capture))
+                    return Fail(RuntimeTemporalHistoryResult.StaleBinding);
+                for (var i = 0; i < _drafts.Length; i++)
+                {
+                    var row = _owner.SourceComponent(source, i);
+                    if (!row.IsPresent)
+                    {
+                        RemoveDraft(i);
+                        continue;
+                    }
+                    var bytes = row.Values.EstimatedBytes;
+                    if (!ReserveTransient(bytes))
+                        return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
+                    var copy = row.Values.Copy();
+                    result = CheckOwner();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
+                    var ownedBytes = _owner.BindingAt(i).Codec.EstimateSchemaValueBytes(copy);
+                    if (!ResizeTransient(bytes, ownedBytes))
+                        return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
+                    ReplaceDraft(i, copy, ownedBytes);
+                    _presenceEdits[i] = 1;
+                    _incarnations[i] = row.Incarnation;
+                }
+                for (var i = 0; i < _objectDrafts.Length; i++)
+                {
+                    _objectDrafts[i] = _owner.SourceObject(source, i);
+                }
+                return CheckOwner();
             }
             catch
             {
@@ -213,7 +381,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 {
                     var source = SourceAt(index);
                     if (source == null)
+                    {
+                        if (_owner.SourceComponent(_source, index).Handle.Equals(component))
+                            return RuntimeTemporalHistoryResult.Success;
                         return Fail(RuntimeTemporalHistoryResult.IncompleteState);
+                    }
                     copy = source.Copy();
                 }
                 result = CheckOwner();
@@ -351,7 +523,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 
         private RuntimeComponentValueSnapshot SourceAt(int index)
         {
-            return _source?.SnapshotAt(index);
+            return _presenceEdits[index] == -1 ? null : _owner.SourceComponent(_source, index).Values;
         }
 
         private RuntimeTemporalHistoryResult EnsureDraft(int index)
@@ -428,12 +600,38 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             _transientBytes -= bytes;
         }
 
+        private void RemoveDraft(int index)
+        {
+            _budget.Release(_draftBytes[index]);
+            _draftBytes[index] = 0;
+            _drafts[index] = null;
+            _presenceEdits[index] = -1;
+            _incarnations[index] = 0;
+        }
+
+        private void RemoveObjectComponents(int objectIndex)
+        {
+            var binding = _owner.ObjectBindingAt(objectIndex);
+            for (var i = 0; i < _drafts.Length; i++)
+            {
+                var component = _owner.BindingAt(i);
+                if (ReferenceEquals(component.Selection, binding.Selection) && component.Handle.ObjectId == binding.Handle.ObjectId)
+                    RemoveDraft(i);
+            }
+        }
+
         private RuntimeTemporalHistoryResult BuildFrame(out RuntimeTemporalHistoryEntry frame)
         {
             frame = null;
             var values = new RuntimeTemporalCapturedComponent[_drafts.Length];
             for (var index = 0; index < values.Length; index++)
             {
+                var sourceRow = _owner.SourceComponent(_source, index);
+                if (_presenceEdits[index] == -1 || _drafts[index] == null && sourceRow.Handle.Equals(_owner.BindingAt(index).Handle) && !sourceRow.IsPresent)
+                {
+                    values[index] = RuntimeTemporalCapturedComponent.Absent(_owner.BindingAt(index).Handle);
+                    continue;
+                }
                 RuntimeComponentValueSnapshot snapshot;
                 if (_drafts[index] == null)
                 {
@@ -460,9 +658,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     if (!ResizeTransient(bytes, ownedBytes))
                         return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
                 }
-                values[index] = new RuntimeTemporalCapturedComponent(_owner.BindingAt(index).Handle, snapshot);
+                values[index] = new RuntimeTemporalCapturedComponent(_owner.BindingAt(index).Handle, snapshot, _incarnations[index]);
             }
-            var result = _owner.TryCreateFrame(Boundary, values, _dependencies, out frame);
+            var objects = new RuntimeTemporalCapturedObject[_objectDrafts.Length];
+            for (var i = 0; i < objects.Length; i++)
+            {
+                objects[i] = _objectDrafts[i] ?? _owner.SourceObject(_source, i);
+            }
+            var result = _owner.TryCreateFrame(Boundary, values, _dependencies, out frame, objects);
             if (result != RuntimeTemporalHistoryResult.Success)
                 return Fail(result);
             return CheckOwner();
@@ -493,6 +696,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 }
             }
             _draftBytes = null;
+            _presenceEdits = null;
+            _incarnations = null;
+            _objectDrafts = null;
             _budget.Release(_transientBytes);
             _transientBytes = 0;
             _budget.Release(_metadataBytes);

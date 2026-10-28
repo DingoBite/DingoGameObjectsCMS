@@ -1,5 +1,9 @@
 using System;
+using System.Collections.Generic;
+using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using UnityEngine;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 {
@@ -13,6 +17,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public const long FRAME_BYTES = 384;
         private readonly object _identity = new();
         private RuntimeTemporalComponentBinding[] _bindings;
+        private RuntimeTemporalObjectBinding[] _objects;
         private RuntimeTemporalStoreSelection[] _stores;
         private RuntimeTemporalHistoryEntry _head;
         private RuntimeTemporalHistoryEntry _confirmed;
@@ -31,16 +36,18 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalConfirmedHandle Confirmed { get; private set; }
         public ulong OperationId { get; private set; }
         public int ComponentCount => _bindings.Length;
+        public int ObjectCount => _objects.Length;
         public bool IsDisposed => _disposed;
         public bool HasOpenOperation => !_initialized || _write != null || _candidate != null || _plan != null || Status != RuntimeTemporalStateStatus.Ready;
 
         /// <summary>SDK composition primitive. Normal owners use registration.TryCreateState.</summary>
-        public RuntimeTemporalState(RuntimeTemporalHistory registration, RuntimePatchCodecRegistry codecs, RuntimeTemporalHistoryBudget budget, RuntimeTemporalComponentBinding[] bindings, RuntimeTemporalStoreSelection[] stores)
+        public RuntimeTemporalState(RuntimeTemporalHistory registration, RuntimePatchCodecRegistry codecs, RuntimeTemporalHistoryBudget budget, RuntimeTemporalComponentBinding[] bindings, RuntimeTemporalStoreSelection[] stores, RuntimeTemporalObjectBinding[] objects = null)
         {
             Registration = registration;
             Codecs = codecs;
             Budget = budget;
             _bindings = (RuntimeTemporalComponentBinding[])bindings.Clone();
+            _objects = objects == null ? Array.Empty<RuntimeTemporalObjectBinding>() : (RuntimeTemporalObjectBinding[])objects.Clone();
             _stores = (RuntimeTemporalStoreSelection[])stores.Clone();
         }
 
@@ -49,15 +56,20 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             if (_initializationAttempted || _disposed)
                 return RuntimeTemporalHistoryResult.StaleOwner;
             _initializationAttempted = true;
-            var bytes = checked(OWNER_BYTES + _bindings.Length * 128L + _stores.Length * 128L);
+            var bytes = checked(OWNER_BYTES + _bindings.Length * 128L + _stores.Length * 128L + _objects.Length * 128L);
             if (!Budget.TryReserve(bytes))
                 return RuntimeTemporalHistoryResult.BudgetExceeded;
             _metadataBytes = bytes;
             var components = new RuntimeTemporalCapturedComponent[_bindings.Length];
             var stores = new RuntimeTemporalCapturedStore[_stores.Length];
+            var objects = new RuntimeTemporalCapturedObject[_objects.Length];
             for (var i = 0; i < components.Length; i++)
             {
-                components[i] = new RuntimeTemporalCapturedComponent(_bindings[i].Handle, initialHead.SnapshotAt(i));
+                components[i] = SourceComponent(initialHead, i);
+            }
+            for (var i = 0; i < objects.Length; i++)
+            {
+                objects[i] = SourceObject(initialHead, i);
             }
             for (var i = 0; i < stores.Length; i++)
             {
@@ -69,7 +81,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 _writeVersions[i] = _bindings[i].Selection.Ownership.GetWriteVersion(_bindings[i].Handle.ObjectId, _bindings[i].Handle.ComponentTypeId);
             }
             var boundary = initialHead.Capture.Boundary;
-            var result = TryCreateFrame(boundary, components, stores, out var frame);
+            var result = TryCreateFrame(boundary, components, stores, out var frame, objects);
             if (result != RuntimeTemporalHistoryResult.Success)
                 return result;
             _head = frame;
@@ -80,6 +92,136 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         }
 
         public RuntimeTemporalComponentBinding BindingAt(int index) => _bindings[index];
+        public bool OwnsCapture(RuntimeTemporalCaptureHandle capture) => capture.HistoryGeneration == Registration.HistoryGeneration && (capture.BelongsTo(_identity) || Registration.OwnsCapture(capture));
+        public RuntimeTemporalObjectBinding ObjectBindingAt(int index) => _objects[index];
+
+        public int FindObjectIndex(RuntimeTemporalObjectHandle handle)
+        {
+            for (var i = 0; i < _objects.Length; i++)
+            {
+                if (_objects[i].Handle.Equals(handle))
+                    return i;
+            }
+            return -1;
+        }
+
+        public int FindObjectIndex(RuntimeTemporalComponentHandle component)
+        {
+            var index = FindIndex(component);
+            if (index < 0)
+                return -1;
+            var binding = _bindings[index];
+            for (var i = 0; i < _objects.Length; i++)
+            {
+                if (ReferenceEquals(_objects[i].Selection, binding.Selection) && _objects[i].Handle.ObjectId == component.ObjectId)
+                    return i;
+            }
+            return -1;
+        }
+
+        public RuntimeTemporalCapturedComponent SourceComponent(RuntimeTemporalHistoryEntry source, int index)
+        {
+            var binding = _bindings[index];
+            if (source == null)
+                return binding.InitiallyPresent ? default : RuntimeTemporalCapturedComponent.Absent(binding.Handle);
+            for (var i = 0; i < source.ComponentCount; i++)
+            {
+                var record = source.ComponentAt(i);
+                if (record.Handle.Equals(binding.Handle))
+                    return record;
+            }
+            return RuntimeTemporalCapturedComponent.Absent(binding.Handle);
+        }
+
+        public RuntimeTemporalCapturedComponent SourceComponent(RuntimeTemporalReadLease source, int index)
+        {
+            var binding = _bindings[index];
+            for (var i = 0; i < source.ComponentCount; i++)
+            {
+                var record = source.ComponentAt(i);
+                if (record.Handle.Equals(binding.Handle))
+                    return record;
+            }
+            return RuntimeTemporalCapturedComponent.Absent(binding.Handle);
+        }
+
+        public RuntimeTemporalCapturedObject SourceObject(RuntimeTemporalHistoryEntry source, int index)
+        {
+            var binding = _objects[index];
+            if (source == null)
+                return binding.InitiallyPresent ? default : RuntimeTemporalCapturedObject.Absent(binding.Handle);
+            for (var i = 0; i < source.ObjectCount; i++)
+            {
+                var record = source.TakeObject(i);
+                if (record.Handle.Equals(binding.Handle))
+                    return record;
+            }
+            return RuntimeTemporalCapturedObject.Absent(binding.Handle);
+        }
+
+        public RuntimeTemporalCapturedObject SourceObject(RuntimeTemporalReadLease source, int index)
+        {
+            var binding = _objects[index];
+            for (var i = 0; i < source.ObjectCount; i++)
+            {
+                var record = source.TakeObject(i);
+                if (record.Handle.Equals(binding.Handle))
+                    return record;
+            }
+            return RuntimeTemporalCapturedObject.Absent(binding.Handle);
+        }
+
+        public RuntimeTemporalHistoryResult TryReserve<T>(RuntimeStore store, long objectId, out RuntimeTemporalComponentHandle component) where T : GameRuntimeComponent => Registration.TryReserve<T>(store, objectId, out component);
+        public RuntimeTemporalHistoryResult TryOwnObject(RuntimeStore store, long objectId, RuntimeTemporalLifecycleOwner owner, out RuntimeTemporalObjectHandle handle) => Registration.TryOwnObject(store, objectId, owner, out handle);
+        public RuntimeTemporalHistoryResult TryBindLifecycle(RuntimeStore store, long objectId, RuntimeTemporalLifecycleOwner owner, out RuntimeTemporalObjectHandle handle) => Registration.TryBindLifecycle(store, objectId, owner, out handle);
+
+        public RuntimeTemporalHistoryResult AdoptComponentBinding(RuntimeTemporalComponentBinding binding)
+        {
+            var result = ValidateCurrent();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            if (HasOpenOperation)
+                return RuntimeTemporalHistoryResult.Busy;
+            if (!Budget.TryReserve(128))
+                return RuntimeTemporalHistoryResult.BudgetExceeded;
+            Array.Resize(ref _bindings, _bindings.Length + 1);
+            _bindings[^1] = binding;
+            Array.Resize(ref _writeVersions, _bindings.Length);
+            _writeVersions[^1] = binding.Selection.Ownership.GetWriteVersion(binding.Handle.ObjectId, binding.Handle.ComponentTypeId);
+            _metadataBytes += 128;
+            return RuntimeTemporalHistoryResult.Success;
+        }
+
+        public RuntimeTemporalHistoryResult AdoptObjectBinding(RuntimeTemporalObjectBinding binding)
+        {
+            var result = ValidateCurrent();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            if (HasOpenOperation)
+                return RuntimeTemporalHistoryResult.Busy;
+            if (!Budget.TryReserve(128))
+                return RuntimeTemporalHistoryResult.BudgetExceeded;
+            Array.Resize(ref _objects, _objects.Length + 1);
+            _objects[^1] = binding;
+            _metadataBytes += 128;
+            return RuntimeTemporalHistoryResult.Success;
+        }
+
+        public void RefreshLiveBindings(RuntimeTemporalReadLease target)
+        {
+            for (var i = 0; i < _objects.Length; i++)
+            {
+                var binding = _objects[i];
+                binding.Selection.Store.TryTakeRO(binding.Handle.ObjectId, out var value);
+                binding.RefreshLive(value, SourceObject(target, i).Incarnation);
+            }
+            for (var i = 0; i < _bindings.Length; i++)
+            {
+                var binding = _bindings[i];
+                binding.Selection.Store.TryTakeRO(binding.Handle.ObjectId, out var value);
+                binding.RefreshLive(value, value?.GetById(binding.Handle.ComponentTypeId), SourceComponent(target, i).Incarnation);
+            }
+        }
 
         public int FindIndex(RuntimeTemporalComponentHandle handle)
         {
@@ -176,13 +318,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         }
 
         /// <summary>SDK immutable root admission. Unchanged immutable snapshots may be shared but are charged per root.</summary>
-        public RuntimeTemporalHistoryResult TryCreateFrame(ulong boundary, RuntimeTemporalCapturedComponent[] values, RuntimeTemporalCapturedStore[] stores, out RuntimeTemporalHistoryEntry frame)
+        public RuntimeTemporalHistoryResult TryCreateFrame(ulong boundary, RuntimeTemporalCapturedComponent[] values, RuntimeTemporalCapturedStore[] stores, out RuntimeTemporalHistoryEntry frame, RuntimeTemporalCapturedObject[] objects = null)
         {
             frame = null;
             var result = ValidateCurrent();
             if (result != RuntimeTemporalHistoryResult.Success)
                 return result;
-            if (values.Length != _bindings.Length || stores.Length != _stores.Length)
+            objects ??= Array.Empty<RuntimeTemporalCapturedObject>();
+            if (values.Length != _bindings.Length || stores.Length != _stores.Length || objects.Length != _objects.Length)
                 return RuntimeTemporalHistoryResult.IncompleteState;
             for (var i = 0; i < stores.Length; i++)
             {
@@ -193,11 +336,19 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             }
             if (_lastFrameId == ulong.MaxValue)
                 throw new InvalidOperationException("Temporal frame identity range is exhausted.");
-            var bytes = checked(FRAME_BYTES + values.Length * RuntimeTemporalHistory.COMPONENT_RECORD_BYTES + stores.Length * RuntimeTemporalHistory.STORE_BYTES);
+            var bytes = checked(FRAME_BYTES + values.Length * RuntimeTemporalHistory.COMPONENT_RECORD_BYTES + stores.Length * RuntimeTemporalHistory.STORE_BYTES + objects.Length * RuntimeTemporalHistory.OBJECT_RECORD_BYTES);
             for (var i = 0; i < values.Length; i++)
             {
                 var snapshot = values[i].Values;
-                if (!values[i].Handle.Equals(_bindings[i].Handle) || snapshot == null || !snapshot.IsOwnedBy(Codecs) || snapshot.ComponentTypeId != _bindings[i].Handle.ComponentTypeId)
+                if (!values[i].Handle.Equals(_bindings[i].Handle))
+                    return RuntimeTemporalHistoryResult.SchemaMismatch;
+                if (snapshot == null)
+                {
+                    if (values[i].Incarnation != 0)
+                        return RuntimeTemporalHistoryResult.SchemaMismatch;
+                    continue;
+                }
+                if (values[i].Incarnation == 0 || !snapshot.IsOwnedBy(Codecs) || snapshot.ComponentTypeId != _bindings[i].Handle.ComponentTypeId)
                     return RuntimeTemporalHistoryResult.SchemaMismatch;
                 var estimate = snapshot.EstimatedBytes;
                 result = ValidateCurrent();
@@ -205,20 +356,157 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     return result;
                 bytes = checked(bytes + estimate);
             }
-            if (!Budget.TryReserve(bytes))
-                return RuntimeTemporalHistoryResult.BudgetExceeded;
+            result = ValidateStructure(values, objects);
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            var resources = new List<RuntimeTemporalResourceLease>();
+            var reserved = false;
             try
             {
+                for (var i = 0; i < objects.Length; i++)
+                {
+                    if (!objects[i].IsPresent)
+                        continue;
+                    var resource = _objects[i].LifecycleOwner.Retain(objects[i], RuntimeTemporalFrameResourceComponents.Select(values, objects[i]));
+                    if (resource != null)
+                        resources.Add(resource);
+                    result = ValidateCurrent();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
+                    if (resource == null)
+                        continue;
+                    var cost = resource.EstimatedBytes;
+                    if (cost < 0)
+                        throw new InvalidOperationException("A temporal resource lease reported a negative memory cost.");
+                    bytes = checked(bytes + cost + 64);
+                    result = ValidateCurrent();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
+                }
+                if (!Budget.TryReserve(bytes))
+                    return RuntimeTemporalHistoryResult.BudgetExceeded;
+                reserved = true;
                 var capture = new RuntimeTemporalCaptureHandle(_identity, _lastFrameId + 1, boundary, Registration.HistoryGeneration);
-                frame = RuntimeTemporalHistoryEntry.CreatePrepared(Budget, bytes, capture, stores, values);
+                frame = RuntimeTemporalHistoryEntry.CreatePrepared(Budget, bytes, capture, stores, values, objects, resources.ToArray());
+                resources.Clear();
+                reserved = false;
                 _lastFrameId++;
                 return RuntimeTemporalHistoryResult.Success;
             }
-            catch
+            finally
             {
-                Budget.Release(bytes);
-                throw;
+                if (reserved)
+                    Budget.Release(bytes);
+                RuntimeTemporalResourceLeaseCleanup.Release(resources);
             }
+        }
+
+        private RuntimeTemporalHistoryResult ValidateStructure(RuntimeTemporalCapturedComponent[] values, RuntimeTemporalCapturedObject[] objects)
+        {
+            for (var i = 0; i < objects.Length; i++)
+            {
+                var row = objects[i];
+                var binding = _objects[i];
+                if (!row.Handle.Equals(binding.Handle) || row.IsPresent && row.Incarnation == 0 || !row.IsPresent && row.Incarnation != 0)
+                    return RuntimeTemporalHistoryResult.SchemaMismatch;
+                if (!binding.OwnsStructure)
+                {
+                    var live = binding.Capture();
+                    if (!RuntimeTemporalStructurePublication.SameObject(row, live))
+                        return RuntimeTemporalHistoryResult.IncompleteState;
+                }
+                for (var c = 0; c < values.Length; c++)
+                {
+                    if (ReferenceEquals(_bindings[c].Selection, binding.Selection) && _bindings[c].Handle.ObjectId == binding.Handle.ObjectId && values[c].IsPresent && !row.IsPresent)
+                        return RuntimeTemporalHistoryResult.IncompleteState;
+                }
+                if (row.IsPresent)
+                {
+                    for (var parent = 0; parent < objects.Length; parent++)
+                    {
+                        if (ReferenceEquals(_objects[parent].Selection, binding.Selection) && objects[parent].Handle.ObjectId == row.ParentId && !objects[parent].IsPresent)
+                            return RuntimeTemporalHistoryResult.IncompleteState;
+                    }
+                    continue;
+                }
+                if (!binding.OwnsStructure || !binding.Selection.Store.TryTakeChildren(binding.Handle.ObjectId, out var children))
+                    continue;
+                foreach (var childId in children)
+                {
+                    var owned = false;
+                    for (var child = 0; child < objects.Length; child++)
+                    {
+                        if (!ReferenceEquals(_objects[child].Selection, binding.Selection) || objects[child].Handle.ObjectId != childId || !_objects[child].OwnsStructure)
+                            continue;
+                        owned = !objects[child].IsPresent || objects[child].ParentId != binding.Handle.ObjectId;
+                    }
+                    if (!owned)
+                        return RuntimeTemporalHistoryResult.IncompleteState;
+                }
+            }
+            return ValidateTopology(objects);
+        }
+
+        private RuntimeTemporalHistoryResult ValidateTopology(RuntimeTemporalCapturedObject[] objects)
+        {
+            if (objects.Length == 0)
+                return RuntimeTemporalHistoryResult.Success;
+            foreach (var selection in _stores)
+            {
+                var rows = new Dictionary<long, RuntimeTemporalCapturedObject>();
+                foreach (var pair in selection.Store.All.V)
+                {
+                    var parentId = RuntimeStoreStructureChange.NO_PARENT_ID;
+                    if (selection.Store.TryTakeParentRO(pair.Key, out var parent))
+                        parentId = parent.InstanceId;
+                    rows.Add(pair.Key, new RuntimeTemporalCapturedObject(default, pair.Value, 1, parentId, RuntimeStoreStructureChange.NO_INDEX, selection.Store.Parents.V.ContainsKey(pair.Key)));
+                }
+                for (var i = 0; i < objects.Length; i++)
+                {
+                    if (!ReferenceEquals(_objects[i].Selection, selection))
+                        continue;
+                    var row = objects[i];
+                    if (row.IsPresent)
+                        rows[row.Handle.ObjectId] = row;
+                    else
+                        rows.Remove(row.Handle.ObjectId);
+                }
+                var guids = new HashSet<Hash128>();
+                foreach (var pair in rows)
+                {
+                    var row = pair.Value;
+                    if (!row.Guid.isValid || !guids.Add(row.Guid) || row.ParentId < RuntimeStoreStructureChange.NO_PARENT_ID || row.ParentId >= 0 && (row.IsRoot || !rows.ContainsKey(row.ParentId)))
+                        return RuntimeTemporalHistoryResult.IncompleteState;
+                    var ancestors = new HashSet<long> { pair.Key };
+                    var parentId = row.ParentId;
+                    while (parentId >= 0)
+                    {
+                        if (!ancestors.Add(parentId) || !rows.TryGetValue(parentId, out var parent))
+                            return RuntimeTemporalHistoryResult.IncompleteState;
+                        parentId = parent.ParentId;
+                    }
+                }
+                for (var i = 0; i < objects.Length; i++)
+                {
+                    var row = objects[i];
+                    if (!ReferenceEquals(_objects[i].Selection, selection) || !row.IsPresent || row.ParentId < 0)
+                        continue;
+                    var count = 0;
+                    foreach (var sibling in rows.Values)
+                    {
+                        if (sibling.ParentId == row.ParentId)
+                            count++;
+                    }
+                    if (row.SiblingIndex < 0 || row.SiblingIndex >= count)
+                        return RuntimeTemporalHistoryResult.IncompleteState;
+                    for (var next = i + 1; next < objects.Length; next++)
+                    {
+                        if (ReferenceEquals(_objects[next].Selection, selection) && objects[next].IsPresent && objects[next].ParentId == row.ParentId && objects[next].SiblingIndex == row.SiblingIndex)
+                            return RuntimeTemporalHistoryResult.IncompleteState;
+                    }
+                }
+            }
+            return RuntimeTemporalHistoryResult.Success;
         }
 
         /// <summary>Transfers the admitted frame only on success; a failure leaves cleanup with its workspace.</summary>
@@ -279,6 +567,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             _disposed = true;
             _plan?.Dispose();
             DetachAuthoritativeSources();
+            DisposeStructuralRecovery();
             _write?.Dispose();
             _candidate?.Dispose();
             _write = null;
@@ -293,6 +582,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             Registration = null;
             Codecs = null;
             _bindings = Array.Empty<RuntimeTemporalComponentBinding>();
+            _objects = Array.Empty<RuntimeTemporalObjectBinding>();
             _stores = Array.Empty<RuntimeTemporalStoreSelection>();
             _writeVersions = Array.Empty<ulong>();
             _publicationCompleted.Clear();
@@ -305,6 +595,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             if (_disposed || !Registration.ValidateState(this))
                 return RuntimeTemporalHistoryResult.StaleOwner;
             foreach (var binding in _bindings)
+            {
+                if (!binding.IsCurrent)
+                    return RuntimeTemporalHistoryResult.StaleBinding;
+            }
+            foreach (var binding in _objects)
             {
                 if (!binding.IsCurrent)
                     return RuntimeTemporalHistoryResult.StaleBinding;

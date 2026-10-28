@@ -31,12 +31,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private readonly Dictionary<long, RuntimeProjectedStoreNode> _nodesById;
 
         public readonly IReadOnlyList<RuntimeProjectedStoreNode> Nodes;
+        public readonly RuntimeStoreAuthoritativeReadView Authority;
 
         public int Count => Nodes.Count;
 
-        public RuntimeProjectedStoreSnapshot(IReadOnlyList<RuntimeProjectedStoreNode> nodes)
+        public RuntimeProjectedStoreSnapshot(IReadOnlyList<RuntimeProjectedStoreNode> nodes, RuntimeStoreAuthoritativeReadView authority = null)
         {
             Nodes = nodes ?? throw new ArgumentNullException(nameof(nodes));
+            Authority = authority;
             _nodesById = new Dictionary<long, RuntimeProjectedStoreNode>(nodes.Count);
             for (var i = 0; i < nodes.Count; i++)
             {
@@ -65,15 +67,15 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
             var nodes = new List<RuntimeProjectedStoreNode>();
             var order = 0L;
-            var roots = new List<long>(store.Parents.V.Keys);
-            roots.Sort();
+            var authority = store.TakeAuthoritativeReadView();
+            var roots = authority.RootIds;
             var rootSibling = 0;
             for (var i = 0; i < roots.Count; i++)
             {
                 var objectId = roots[i];
                 if (objectId == RuntimeStore.STORE_ROOT_OBJECT_ID)
                 {
-                    if (!store.TryTakeChildren(objectId, out var children))
+                    if (!authority.TryTakeChildren(objectId, out var children))
                         continue;
                     var childSibling = 0;
                     for (var childIndex = 0; childIndex < children.Count; childIndex++)
@@ -81,7 +83,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         var childId = children[childIndex];
                         if (!visibility(connectionId, store, childId))
                             continue;
-                        AppendVisibleSubtree(store, connectionId, visibility, childId, RuntimeStore.STORE_ROOT_OBJECT_ID, childSibling++, depth: 1, nodes, ref order);
+                        AppendVisibleSubtree(store, authority, connectionId, visibility, childId, RuntimeStore.STORE_ROOT_OBJECT_ID, childSibling++, depth: 1, nodes, ref order);
                     }
                     continue;
                 }
@@ -90,6 +92,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
                 AppendVisibleSubtree(
                     store,
+                    authority,
                     connectionId,
                     visibility,
                     objectId,
@@ -100,11 +103,12 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     ref order);
             }
 
-            return new RuntimeProjectedStoreSnapshot(Array.AsReadOnly(nodes.ToArray()));
+            return new RuntimeProjectedStoreSnapshot(Array.AsReadOnly(nodes.ToArray()), authority);
         }
 
         private static void AppendVisibleSubtree(
             RuntimeStore store,
+            RuntimeStoreAuthoritativeReadView authority,
             int connectionId,
             RuntimeObjectVisibility visibility,
             long objectId,
@@ -114,11 +118,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             List<RuntimeProjectedStoreNode> output,
             ref long order)
         {
-            if (!store.TryTakeRO(objectId, out _))
+            if (!authority.ContainsObject(objectId))
                 throw new InvalidOperationException($"RuntimeStore '{store.Id}' hierarchy references missing object {objectId}.");
 
             output.Add(new RuntimeProjectedStoreNode(objectId, parentObjectId, siblingIndex, depth, order++));
-            if (!store.TryTakeChildren(objectId, out var children) || children == null)
+            if (!authority.TryTakeChildren(objectId, out var children) || children == null)
                 return;
 
             var projectedSibling = 0;
@@ -130,6 +134,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
                 AppendVisibleSubtree(
                     store,
+                    authority,
                     connectionId,
                     visibility,
                     childId,
@@ -250,9 +255,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             };
             var refs = new NetObjectRef[projectedTopology.Nodes.Count];
             shadow.Clear();
-            store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root);
-            if (root != null)
-                root = store.TakeAuthoritativeReadObject(root);
+            projectedTopology.Authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root);
             projected.RootPatch = root == null ? new RuntimeObjectPatch(_context.PatchCodecs.SchemaHash) : RuntimeStoreBaselineBuilder.BuildNetworkRootPatch(root, _context.PatchCodecs, networkContext, _context.ReplicationPolicies);
             shadow.Set(RuntimeStore.STORE_ROOT_OBJECT_ID, new RuntimeConnectionObjectShadow
             {
@@ -262,10 +265,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             for (var i = 0; i < projectedTopology.Nodes.Count; i++)
             {
                 var node = projectedTopology.Nodes[i];
-                if (!store.TryTakeRO(node.ObjectId, out var runtimeObject))
+                if (!projectedTopology.Authority.TryTakeRO(node.ObjectId, out var runtimeObject))
                     throw new InvalidOperationException($"Projected object {node.ObjectId} disappeared while building the baseline.");
-
-                runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
                 var origin = runtimeObject.Origin;
                 if (!origin.InstanceGuid.isValid || origin.InstanceGuid != runtimeObject.GUID)
@@ -364,9 +365,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             {
                 if (!shadow.TryGet(RuntimeStore.STORE_ROOT_OBJECT_ID, out var rootShadow))
                     throw new InvalidOperationException($"Store root is missing from connection {connectionId} shadow.");
-                if (!store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
+                if (!topology.Authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
                     throw new InvalidOperationException($"Store root {store.Id} disappeared during revision {revision.StoreRevision}.");
-                root = store.TakeAuthoritativeReadObject(root);
                 var currentReliable = SnapshotReliableComponents(root);
                 var patch = patchEngine.BuildPatch(rootShadow.ReliableComponents, currentReliable);
                 if (SnapshotUnreliableComponentPresence(root).Count != 0)
@@ -385,10 +385,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             for (var i = 0; i < topology.Nodes.Count; i++)
             {
                 var node = topology.Nodes[i];
-                if (!store.TryTakeRO(node.ObjectId, out var runtimeObject))
+                if (!topology.Authority.TryTakeRO(node.ObjectId, out var runtimeObject))
                     throw new InvalidOperationException($"Projected object {node.ObjectId} disappeared while building revision {revision.StoreRevision}.");
-
-                runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
                 if (!shadow.TryGet(node.ObjectId, out var existing))
                 {
@@ -544,13 +542,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             for (var i = 0; i < topology.Nodes.Count; i++)
             {
                 var node = topology.Nodes[i];
-                if (!store.TryTakeRO(node.ObjectId, out var runtimeObject))
+                if (!topology.Authority.TryTakeRO(node.ObjectId, out var runtimeObject))
                 {
                     throw new InvalidOperationException(
                         $"Projected object {node.ObjectId} disappeared while refreshing connection {connectionId} interest.");
                 }
-
-                runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
                 if (!shadow.TryGet(node.ObjectId, out var existing))
                 {
@@ -635,6 +631,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private RuntimeNetworkPatchCodecContext CreateRestrictedNetworkContext(int connectionId, RuntimeStore projectedStore, RuntimeProjectedStoreSnapshot projectedTopology, List<(RuntimeStore Store, RuntimeProjectedStoreSnapshot Topology)> projectionCohort)
         {
             var allowed = new HashSet<NetObjectRef>();
+            var authorities = new Dictionary<NetStoreRef, RuntimeStoreAuthoritativeReadView>();
             var stores = _context.GetManifestStores();
             for (var i = 0; i < stores.Count; i++)
             {
@@ -649,6 +646,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                             .IsObjectVisibleForReliableProjection);
                 // Validate against the same visibility snapshot used to constrain reference encoding.
                 projectionCohort?.Add((store, snapshot));
+                authorities.Add(storeReference, snapshot.Authority);
                 for (var nodeIndex = 0; nodeIndex < snapshot.Nodes.Count; nodeIndex++)
                 {
                     allowed.Add(new NetObjectRef(storeReference, snapshot.Nodes[nodeIndex].ObjectId));
@@ -660,7 +658,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 {
                     if (!RuntimeStores.TryGetRuntimeStore(value.StoreId, StoreRealm.Server, out var targetStore)
                         || !targetStore.IsRuntimeInstanceActive(value)
-                        || !targetStore.TryTakeRO(value.Id, out _))
+                        || !authorities.TryGetValue(new NetStoreRef(targetStore.Id, targetStore.StoreGeneration), out var authority)
+                        || !authority.ContainsObject(value.Id))
                     {
                         throw new InvalidOperationException(
                             $"Runtime reference '{value.StoreId}/{value.Id}' epoch {value.Epoch} is not active in the authoritative realm.");
@@ -757,15 +756,15 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeObjectPatchEngine patchEngine)
         {
             var empty = new Dictionary<uint, GameRuntimeComponent>();
-            if (store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
-                patchEngine.BuildPatch(empty, SnapshotReliableComponents(store.TakeAuthoritativeReadObject(root)));
+            if (topology.Authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
+                patchEngine.BuildPatch(empty, SnapshotReliableComponents(root));
             for (var i = 0; i < topology.Nodes.Count; i++)
             {
                 var objectId = topology.Nodes[i].ObjectId;
-                if (!store.TryTakeRO(objectId, out var runtimeObject))
+                if (!topology.Authority.TryTakeRO(objectId, out var runtimeObject))
                     throw new InvalidOperationException($"Projected object {objectId} disappeared during reference validation.");
 
-                patchEngine.BuildPatch(empty, SnapshotReliableComponents(store.TakeAuthoritativeReadObject(runtimeObject)));
+                patchEngine.BuildPatch(empty, SnapshotReliableComponents(runtimeObject));
             }
         }
 

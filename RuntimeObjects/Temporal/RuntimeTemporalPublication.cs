@@ -20,6 +20,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private RuntimePreparedComponentValue[] _install;
         private RuntimePreparedComponentValue[] _undo;
         private RuntimeStoreLocalPublication[] _notifications;
+        private RuntimeTemporalStructurePublication _structure;
         private bool[] _attempted;
         private long _bytes;
         private bool _cancelled;
@@ -50,7 +51,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         {
             if (_finished || _executing || _metadataReserved || _prepareStarted || _owner == null)
                 return RuntimeTemporalHistoryResult.StaleOperation;
-            var bytes = checked(PLAN_BYTES + _owner.ComponentCount * 256L + _owner.StoreCount * 256L);
+            var bytes = checked(PLAN_BYTES + _owner.ComponentCount * 256L + _owner.StoreCount * 256L + _owner.ObjectCount * 256L);
             if (!_budget.TryReserve(bytes))
                 return RuntimeTemporalHistoryResult.BudgetExceeded;
             _bytes = bytes;
@@ -78,6 +79,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     if (result != RuntimeTemporalHistoryResult.Success)
                         return result;
                 }
+                if (!_recovery && _owner.ObjectCount != 0)
+                {
+                    _structure = new RuntimeTemporalStructurePublication(_owner, _before, _after);
+                    result = _structure.Prepare(Check);
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
+                }
                 var count = _owner.ComponentCount;
                 _install = new RuntimePreparedComponentValue[count];
                 _undo = new RuntimePreparedComponentValue[count];
@@ -91,10 +99,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 for (var i = 0; i < count; i++)
                 {
                     var binding = _owner.BindingAt(i);
-                    var baseline = _before.SnapshotAt(i);
-                    var target = _recovery ? baseline : _after.SnapshotAt(i);
-                    var changed = _recovery;
-                    if (!_recovery)
+                    var baseline = RuntimeTemporalStructurePublication.ComponentAt(_before, binding.Handle).Values;
+                    var target = _recovery ? baseline : RuntimeTemporalStructurePublication.ComponentAt(_after, binding.Handle).Values;
+                    var targetComponent = _recovery ? _owner.StructuralRecovery?.BeforeAt(i) ?? binding.Component : _structure?.TargetAt(i) ?? binding.Component;
+                    var presenceChanged = _structure?.ChangesComponent(i) == true;
+                    var changed = _recovery || presenceChanged;
+                    if (!_recovery && !presenceChanged && baseline != null && target != null)
                     {
                         var comparisonStart = _bytes;
                         result = CopyForComparison(baseline, binding.Codec, out var previous);
@@ -109,26 +119,34 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                             return result;
                         Release(_bytes - comparisonStart);
                     }
+                    if (!changed && baseline == null && target == null)
+                        continue;
                     if (!changed)
                         continue;
-                    result = PrepareValue(target, binding.Component, out _install[i]);
-                    if (result != RuntimeTemporalHistoryResult.Success)
-                        return result;
-                    if (!_recovery)
+                    if (target != null)
                     {
-                        result = PrepareValue(baseline, binding.Component, out _undo[i]);
+                        result = PrepareValue(target, targetComponent, out _install[i]);
                         if (result != RuntimeTemporalHistoryResult.Success)
                             return result;
+                    }
+                    if (!_recovery)
+                    {
+                        if (baseline != null && binding.Component != null)
+                        {
+                            result = PrepareValue(baseline, binding.Component, out _undo[i]);
+                            if (result != RuntimeTemporalHistoryResult.Success)
+                                return result;
+                        }
                         for (var storeIndex = 0; storeIndex < changes.Length; storeIndex++)
                         {
-                            if (ReferenceEquals(_owner.StoreAt(storeIndex), binding.Selection))
+                            if (target != null && ReferenceEquals(_owner.StoreAt(storeIndex), binding.Selection))
                                 changes[storeIndex].Add(new ObjectComponentDirty(binding.Handle.ObjectId, new ComponentDirty(binding.Handle.ComponentTypeId)));
                         }
                     }
                 }
                 for (var i = 0; i < changes.Length; i++)
                 {
-                    _notifications[i] = new RuntimeStoreLocalPublication(_owner.StoreAt(i).Store, changes[i].ToArray());
+                    _notifications[i] = _structure == null ? new RuntimeStoreLocalPublication(_owner.StoreAt(i).Store, changes[i].ToArray()) : _structure.PrepareNotification(_owner.StoreAt(i).Store, changes[i].ToArray());
                 }
                 result = Check();
                 _prepared = result == RuntimeTemporalHistoryResult.Success;
@@ -161,6 +179,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 if (result != RuntimeTemporalHistoryResult.Success)
                     return Abort(result);
                 State = RuntimeTemporalPublicationState.Applying;
+                if (_recovery)
+                    _owner.StructuralRecovery?.Undo();
+                else if (_structure != null)
+                {
+                    result = _structure.ApplyStores(Check);
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return Abort(result);
+                }
                 for (var i = 0; i < _install.Length; i++)
                 {
                     if (_install[i] == null)
@@ -168,6 +194,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     _attempted[i] = true;
                     _install[i].Apply();
                     result = Check();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return Abort(result);
+                }
+                if (!_recovery && _structure != null)
+                {
+                    result = _structure.ApplyParticipants(Check);
                     if (result != RuntimeTemporalHistoryResult.Success)
                         return Abort(result);
                 }
@@ -200,13 +232,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     }
                     if (_owner.CanRestorePublication(this))
                         _owner.NotifyPublicationCompleted();
+                    _failure = _structure?.Complete();
                 }
                 else
                 {
                     _committed = true;
                     State = RuntimeTemporalPublicationState.Committed;
+                    _owner.ReleaseStructuralRecovery();
                 }
-                _failure = null;
+                if (_recovery)
+                    _failure = null;
                 return RuntimeTemporalHistoryResult.Success;
             }
             catch (Exception exception)
@@ -264,6 +299,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             if (_recovery)
             {
                 State = RuntimeTemporalPublicationState.RecoveryFailed;
+                if (_owner.StructuralRecovery != null)
+                    return RuntimeTemporalHistoryResult.RecoveryFailed;
                 if (_attempted != null)
                 {
                     foreach (var attempted in _attempted)
@@ -273,6 +310,31 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     }
                 }
                 return result;
+            }
+            if (_structure != null && _structure.WasApplied)
+            {
+                if (!_owner.CanRestorePublication(this))
+                {
+                    State = RuntimeTemporalPublicationState.Aborted;
+                    return RuntimeTemporalHistoryResult.StaleOwner;
+                }
+                try
+                {
+                    _structure.Undo();
+                }
+                catch (Exception exception)
+                {
+                    _failure = exception;
+                    if (!_owner.CanRestorePublication(this))
+                    {
+                        State = RuntimeTemporalPublicationState.Aborted;
+                        return RuntimeTemporalHistoryResult.StaleOwner;
+                    }
+                    _owner.RetainStructuralRecovery(_structure);
+                    _structure = null;
+                    State = RuntimeTemporalPublicationState.RecoveryFailed;
+                    return RuntimeTemporalHistoryResult.RecoveryFailed;
+                }
             }
             var touched = false;
             for (var i = _attempted == null ? -1 : _attempted.Length - 1; i >= 0; i--)
@@ -287,7 +349,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 }
                 try
                 {
-                    _undo[i].Apply();
+                    _undo[i]?.Apply();
                 }
                 catch (Exception exception)
                 {
@@ -401,6 +463,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             _undo = null;
             _notifications = null;
             _attempted = null;
+            _structure?.Dispose();
+            _structure = null;
             if (State == RuntimeTemporalPublicationState.Aborted || State == RuntimeTemporalPublicationState.RecoveryFailed)
                 _candidate?.Dispose();
             _candidate = null;

@@ -2,8 +2,8 @@
 
 `RuntimeTemporalHistory` owns a registration, a bounded index of completed
 captures and immutable read leases. It composes with independent confirmed
-ingest, private workspaces and guarded value-only Store publication. Restoration
-of structural presence remains separate.
+ingest, private workspaces and guarded Store publication. Explicit structural
+owners extend these roots with [presence and lifecycle](TEMPORAL_STRUCTURE.md).
 
 [Confirmed roots and workspaces](TEMPORAL_STATE.md) compose this registration
 without installing intermediate values in live Stores. A final immutable
@@ -135,3 +135,7 @@ capture returns `Busy`; reset during capture is rejected. Slot retirement or
 disposal during a custom codec call closes authority and invalidates staging.
 The internal storage factories and budget reservation methods are SDK owner
 primitives; ordinary consumers use history handles and read leases.
+
+Explicit presence, object/component incarnations, prepared domain lifecycle and
+confirmed membership exports are described in [temporal structure](TEMPORAL_STRUCTURE.md).
+Value-only enrolments do not acquire structural lifecycle ownership implicitly.

@@ -109,9 +109,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (buildRootPatch == null)
                 throw new ArgumentNullException(nameof(buildRootPatch));
 
-            store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root);
-            if (root != null)
-                root = store.TakeAuthoritativeReadObject(root);
+            var authority = store.TakeAuthoritativeReadView();
+            authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root);
             var result = new RuntimeStoreBaselinePayload
             {
                 Store = new NetStoreRef(store.Id, store.StoreGeneration),
@@ -120,22 +119,23 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 RootPatch = buildRootPatch(root),
             };
 
-            var roots = new List<long>(store.Parents.V.Keys);
-            roots.Sort();
+            var roots = authority.RootIds;
             var parentlessSiblingIndex = 0;
             for (var i = 0; i < roots.Count; i++)
             {
                 var rootId = roots[i];
                 if (rootId != RuntimeStore.STORE_ROOT_OBJECT_ID)
                 {
-                    AppendSubtree(store, assetCatalog, buildOverrides, result.Spawns, rootId, RuntimeStoreStructureChange.NO_PARENT_ID, parentlessSiblingIndex++);
+                    AppendSubtree(store, authority, assetCatalog, buildOverrides, result.Spawns, rootId, RuntimeStoreStructureChange.NO_PARENT_ID, parentlessSiblingIndex++);
                     continue;
                 }
 
-                if (!store.TryTakeChildren(rootId, out var children) || children == null)
+                if (!authority.TryTakeChildren(rootId, out var children) || children == null)
                     continue;
                 for (var childIndex = 0; childIndex < children.Count; childIndex++)
-                    AppendSubtree(store, assetCatalog, buildOverrides, result.Spawns, children[childIndex], RuntimeStore.STORE_ROOT_OBJECT_ID, childIndex);
+                {
+                    AppendSubtree(store, authority, assetCatalog, buildOverrides, result.Spawns, children[childIndex], RuntimeStore.STORE_ROOT_OBJECT_ID, childIndex);
+                }
             }
 
             RuntimeStoreBaselineCodec.Validate(result);
@@ -144,6 +144,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private static void AppendSubtree(
             RuntimeStore store,
+            RuntimeStoreAuthoritativeReadView authority,
             RuntimeSessionAssetCatalog assetCatalog,
             Func<GameRuntimeObject, RuntimeObjectPatch> buildOverrides,
             List<RuntimeStoreBaselineSpawn> output,
@@ -153,10 +154,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (objectId == RuntimeStore.STORE_ROOT_OBJECT_ID)
                 throw new InvalidOperationException("Store root must never be emitted in a network baseline.");
-            if (!store.TryTakeRO(objectId, out var runtimeObject) || runtimeObject == null)
+            if (!authority.TryTakeRO(objectId, out var runtimeObject) || runtimeObject == null)
                 throw new InvalidOperationException($"RuntimeStore '{store.Id}' hierarchy references missing object {objectId}.");
-
-            runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
             var origin = runtimeObject.Origin;
             if (!origin.InstanceGuid.isValid || origin.InstanceGuid != runtimeObject.GUID)
@@ -175,10 +174,12 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                             ?? throw new InvalidOperationException($"Override builder returned null for runtime object {objectId}."),
             });
 
-            if (!store.TryTakeChildren(objectId, out var children) || children == null)
+            if (!authority.TryTakeChildren(objectId, out var children) || children == null)
                 return;
             for (var i = 0; i < children.Count; i++)
-                AppendSubtree(store, assetCatalog, buildOverrides, output, children[i], objectId, i);
+            {
+                AppendSubtree(store, authority, assetCatalog, buildOverrides, output, children[i], objectId, i);
+            }
         }
     }
 }

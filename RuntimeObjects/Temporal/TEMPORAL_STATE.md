@@ -3,10 +3,11 @@
 `RuntimeTemporalState` is composed by `RuntimeTemporalHistory.TryCreateState`
 from an exact available completed capture. The capture must still match the
 enrolled bindings and live Store publication metadata. One state owner may be
-attached to a registration. Enrolment changes return `Busy` while it is attached;
-reset, Store retirement, slot replacement and history disposal close it.
-The value-only [Store publication owner](TEMPORAL_PUBLICATION.md) installs sealed
-candidates into the existing live GRCs; structural presence restore is separate.
+attached to a registration. Existing live enrolment changes return `Busy` while
+it is attached; explicit absent-slot reservation is permitted while idle.
+Reset, Store retirement, slot replacement and history disposal close it.
+The [Store publication owner](TEMPORAL_PUBLICATION.md) installs sealed candidates;
+[explicit lifecycle owners](TEMPORAL_STRUCTURE.md) prepare structural transitions.
 
 The initial immutable head records the live capture, with local head version 1.
 Its confirmed anchor is unknown (`default`): observing live values cannot prove

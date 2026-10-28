@@ -1,6 +1,7 @@
 using System;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using Unity.Collections;
+using UnityEngine;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 {
@@ -9,25 +10,42 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
     {
         private RuntimeStore _store;
         private NativeArray<ObjectComponentDirty> _changes;
+        private NativeArray<RuntimeStructureDirty> _structure;
+        private NativeArray<ObjectStructDirty> _componentStructure;
         private bool _advanced;
         private bool _notified;
         private RuntimeStoreTemporalOwnership _ownership;
         private readonly uint _epoch;
         private readonly uint _generation;
 
-        public int Count => _changes.IsCreated ? _changes.Length : 0;
+        public int Count => (_changes.IsCreated ? _changes.Length : 0) + (_structure.IsCreated ? _structure.Length : 0) + (_componentStructure.IsCreated ? _componentStructure.Length : 0);
         public bool IsCurrent => _store != null && !_ownership.Retired && !_store.Retired && _store.Epoch == _epoch && _store.StoreGeneration == _generation;
         public bool CanAdvance => IsCurrent && !_advanced && (Count == 0 || _store.DirtyPublishVersion != ulong.MaxValue);
 
-        public RuntimeStoreLocalPublication(RuntimeStore store, ObjectComponentDirty[] changes)
+        public RuntimeStoreLocalPublication(RuntimeStore store, ObjectComponentDirty[] changes, RuntimeStoreStructureChange[] structureChanges = null, ObjectStructDirty[] componentStructureChanges = null)
         {
             _store = store ?? throw new ArgumentNullException(nameof(store));
             _ownership = store.TemporalOwnership;
             _epoch = store.Epoch;
             _generation = store.StoreGeneration;
-            if (changes.Length != 0 && store.DirtyPublishVersion == ulong.MaxValue)
+            if ((changes.Length != 0 || structureChanges?.Length > 0 || componentStructureChanges?.Length > 0) && store.DirtyPublishVersion == ulong.MaxValue)
                 throw new InvalidOperationException("Temporal local publication exhausted the dirty version range.");
-            _changes = new NativeArray<ObjectComponentDirty>(changes, Allocator.Persistent);
+            try
+            {
+                _changes = new NativeArray<ObjectComponentDirty>(changes, Allocator.Persistent);
+                var structure = new RuntimeStructureDirty[structureChanges?.Length ?? 0];
+                for (var i = 0; i < structure.Length; i++)
+                {
+                    structure[i] = structureChanges[i].ToRuntimeStructureDirty();
+                }
+                _structure = new NativeArray<RuntimeStructureDirty>(structure, Allocator.Persistent);
+                _componentStructure = new NativeArray<ObjectStructDirty>(componentStructureChanges ?? Array.Empty<ObjectStructDirty>(), Allocator.Persistent);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Advance()
@@ -47,7 +65,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (!IsCurrent)
                 return;
             if (Count != 0)
-                _store.NotifyLocalPublication(_changes);
+                _store.NotifyLocalPublication(_structure, _componentStructure, _changes);
         }
 
         public void Dispose()
@@ -56,6 +74,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             _ownership = null;
             if (_changes.IsCreated)
                 _changes.Dispose();
+            if (_structure.IsCreated)
+                _structure.Dispose();
+            if (_componentStructure.IsCreated)
+                _componentStructure.Dispose();
         }
     }
 
@@ -71,14 +93,60 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void NotifyLocalPublication(NativeArray<ObjectComponentDirty> changes)
         {
+            NotifyLocalPublication(default, default, changes);
+        }
+
+        public void NotifyLocalPublication(NativeArray<RuntimeStructureDirty> structure, NativeArray<ObjectStructDirty> componentStructure, NativeArray<ObjectComponentDirty> changes)
+        {
             var ownership = _temporalOwnership;
             var epoch = Epoch;
             var generation = StoreGeneration;
             var version = DirtyPublishVersion;
-            _componentChangesDispatcher.Invoke(changes);
-            if (Retired || !ReferenceEquals(_temporalOwnership, ownership) || ownership?.Retired == true || Epoch != epoch || StoreGeneration != generation)
+            var kinds = RuntimeStoreDirtyKinds.Presentation;
+            if (structure.IsCreated && structure.Length != 0)
+            {
+                kinds |= RuntimeStoreDirtyKinds.Structure;
+                try
+                {
+                    _all.V = _all.V;
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogException(exception);
+                }
+                if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                    return;
+                try
+                {
+                    _parents.V = _parents.V;
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogException(exception);
+                }
+                if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                    return;
+                _structureChangesDispatcher.Invoke(structure);
+                if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                    return;
+            }
+            if (componentStructure.IsCreated && componentStructure.Length != 0)
+            {
+                kinds |= RuntimeStoreDirtyKinds.ComponentStructure;
+                _componentStructureChangesDispatcher.Invoke(componentStructure);
+                if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                    return;
+            }
+            if (changes.IsCreated && changes.Length != 0)
+            {
+                kinds |= RuntimeStoreDirtyKinds.ComponentData;
+                _componentChangesDispatcher.Invoke(changes);
+            }
+            if (!IsLocalPublicationCurrent(ownership, epoch, generation))
                 return;
-            _dirtyPublishCompletedDispatcher.Invoke(new RuntimeStoreDirtyPublish(generation, version, RuntimeStoreDirtyKinds.ComponentData | RuntimeStoreDirtyKinds.Presentation));
+            _dirtyPublishCompletedDispatcher.Invoke(new RuntimeStoreDirtyPublish(generation, version, kinds));
         }
+
+        private bool IsLocalPublicationCurrent(RuntimeStoreTemporalOwnership ownership, uint epoch, uint generation) => !Retired && ReferenceEquals(_temporalOwnership, ownership) && ownership?.Retired != true && Epoch == epoch && StoreGeneration == generation;
     }
 }

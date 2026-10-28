@@ -55,6 +55,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public void SetOrigin(RuntimeObjectOrigin origin)
         {
+            _runtimeStore?.RequireTemporalStructureWrite(InstanceId);
             if (!origin.InstanceGuid.isValid)
                 throw new ArgumentException("Runtime object origin requires a valid instance GUID.", nameof(origin));
             if (!origin.Asset.AssetGuid.isValid)
@@ -66,6 +67,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
         public void SetRuntimeGameAssetIdentity(
             in RuntimeGameAssetIdentity identity)
         {
+            _runtimeStore?.RequireTemporalStructureWrite(InstanceId);
             if (!identity.IsValid)
             {
                 throw new ArgumentException(
@@ -159,6 +161,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
         public Entity CreateEntity()
         {
             _runtimeStore?.RequireObjectWrite(InstanceId);
+            _runtimeStore?.RequireTemporalStructureWrite(InstanceId);
             using var mutation = _runtimeStore?.BeginStructuralMutation();
             if (_hasEntityProjection)
             {
@@ -220,6 +223,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             Entity entity)
         {
             store?.RequireObjectWrite(InstanceId);
+            store?.RequireTemporalStructureWrite(InstanceId);
             using var mutation = store?.BeginStructuralMutation();
             if (store == null)
                 throw new ArgumentNullException(nameof(store));
@@ -278,6 +282,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             if (component == null)
                 return;
             _runtimeStore?.RequireComponentWrite(InstanceId, typeId);
+            _runtimeStore?.RequireTemporalStructureWrite(InstanceId, typeId);
             using var mutation = _runtimeStore?.BeginStructuralMutation();
 
             var keyType = component.GetType();
@@ -377,6 +382,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
         public bool RemoveByTypeId(uint typeId)
         {
             _runtimeStore?.RequireComponentWrite(InstanceId, typeId);
+            _runtimeStore?.RequireTemporalStructureWrite(InstanceId, typeId);
             using var mutation = _runtimeStore?.BeginStructuralMutation();
             EnsureCache();
 
@@ -412,6 +418,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             if (_isDestroyed)
                 return;
             _runtimeStore?.RequireObjectWrite(InstanceId);
+            _runtimeStore?.RequireTemporalStructureWrite(InstanceId);
             using var mutation = _runtimeStore?.BeginStructuralMutation();
 
             var shouldSyncEntity = TryTakeEditingEcb(out var ecb);
@@ -523,6 +530,64 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             projection.ClearDirty();
             return projection;
         }
+
+        public GameRuntimeObject CreateReadProjection(IReadOnlyDictionary<uint, GameRuntimeComponent> components)
+        {
+            if (components == null)
+                throw new ArgumentNullException(nameof(components));
+            var projection = new GameRuntimeObject
+            {
+                Key = Key,
+                AssetGUID = AssetGUID,
+                SourceAssetKey = SourceAssetKey,
+                InstanceId = InstanceId,
+                StoreId = StoreId,
+                Realm = Realm,
+                _origin = _origin,
+                _runtimeGameAssetIdentity = _runtimeGameAssetIdentity,
+            };
+            projection.SetGuidRequired(GUID);
+            foreach (var pair in components)
+            {
+                if (pair.Value != null)
+                    projection.AddOrReplaceById(pair.Key, pair.Value);
+            }
+            projection.ClearDirty();
+            return projection;
+        }
+
+        public RuntimeStoreTemporalComponentSet PrepareTemporalComponents(IReadOnlyDictionary<uint, GameRuntimeComponent> replacements)
+        {
+            EnsureCache();
+            return new RuntimeStoreTemporalComponentSet(this, _components, _componentsByType, _componentsById, replacements);
+        }
+
+        public void InstallTemporalComponents(object owner, RuntimeStoreTemporalComponentSet prepared, bool undo)
+        {
+            if (!ReferenceEquals(prepared.Target, this) || _runtimeStore == null || !_runtimeStore.TemporalOwnership.IsPublishing(owner))
+                throw new InvalidOperationException("Temporal component installation requires its exact closed Store owner.");
+            _components = undo ? prepared.BeforeComponents : prepared.AfterComponents;
+            _componentsByType = undo ? prepared.BeforeByType : prepared.AfterByType;
+            _componentsById = undo ? prepared.BeforeById : prepared.AfterById;
+            _cacheHasRuntimeIds = true;
+            _isDestroyed = false;
+        }
+
+        public bool MatchesTemporalComponents(RuntimeStoreTemporalComponentSet prepared, bool after)
+        {
+            EnsureCache();
+            var expected = after ? prepared.AfterById : prepared.BeforeSnapshot;
+            if (_componentsById.Count != expected.Count)
+                return false;
+            foreach (var pair in expected)
+            {
+                if (!_componentsById.TryGetValue(pair.Key, out var current) || !ReferenceEquals(current, pair.Value))
+                    return false;
+            }
+            return true;
+        }
+
+        public Entity TakeTemporalEntity() => _entity;
 
         private void MarkComponentStructDirty<T>(CompStructOpKind kind)
         {

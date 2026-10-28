@@ -25,7 +25,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 {
                     if (!RuntimeStores.TryGetRuntimeStore(value.StoreId, realm, out var store)
                         || !store.IsRuntimeInstanceActive(value)
-                        || !store.TryTakeRO(value.Id, out _))
+                        || !(realm == StoreRealm.Server ? store.IsAuthoritativeObjectPresent(value.Id) : store.TryTakeRO(value.Id, out _)))
                     {
                         throw new InvalidOperationException(
                             $"Runtime reference '{value.StoreId}/{value.Id}' epoch {value.Epoch} is not active in realm {realm}.");
@@ -36,7 +36,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 value =>
                 {
                     if (!RuntimeStores.TryGetRuntimeStore(value.Store.StoreId, value.Store.StoreGeneration, realm, out var store)
-                        || !store.TryTakeRO(value.ObjectId, out _))
+                        || !(realm == StoreRealm.Server ? store.IsAuthoritativeObjectPresent(value.ObjectId) : store.TryTakeRO(value.ObjectId, out _)))
                     {
                         throw new InvalidOperationException($"Network object reference '{value}' is not active in realm {realm}.");
                     }

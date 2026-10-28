@@ -407,12 +407,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         private GameRuntimeObject CreateDetached()
         {
             RequireObjectWrite(_lastId);
+            RequireTemporalStructureWrite(_lastId);
             return CreateDetached(_lastId++);
         }
 
         private GameRuntimeObject CreateDetached(long id)
         {
             RequireObjectWrite(id);
+            RequireTemporalStructureWrite(id);
             using var mutation = BeginStructuralMutation();
             if (id < 0)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' cannot create a runtime object with negative id {id}.");
@@ -622,6 +624,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             Func<GameRuntimeObject> materialize)
         {
             RequireObjectWrite(objectId);
+            RequireTemporalStructureWrite(objectId);
             if (parentId.HasValue)
                 RequireStructuralWrite(parentId.Value);
             using var mutation = BeginStructuralMutation();
@@ -749,6 +752,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (value == null || value.InstanceId < 0)
                 return false;
             RequireObjectWrite(value.InstanceId);
+            RequireTemporalStructureWrite(value.InstanceId);
             using var mutation = BeginStructuralMutation();
 
             if (value.InstanceId != STORE_ROOT_OBJECT_ID

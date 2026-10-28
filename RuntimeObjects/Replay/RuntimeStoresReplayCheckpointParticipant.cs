@@ -513,12 +513,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     $"Replay checkpoint has {stores.Length} stores; maximum is {MAX_STORES}.");
             }
 
-            var persistentContext = _captureStage != null
-                ? _captureStage.PersistentContext
-                : RuntimePersistentPatchCodecContext.ForActiveRealm(_realm);
+            var authorities = new Dictionary<RuntimeStore, RuntimeStoreAuthoritativeReadView>();
+            foreach (var store in stores)
+            {
+                authorities.Add(store, store.TakeAuthoritativeReadView());
+            }
+            var persistentContext = _captureStage != null ? _captureStage.PersistentContext : CreateAuthoritativeCaptureContext(authorities);
             for (var i = 0; i < stores.Length; i++)
             {
                 var store = stores[i];
+                var authority = authorities[store];
                 var storeSnapshot = new RuntimeStoresReplayStoreSnapshot
                 {
                     StoreId = store.Id,
@@ -526,11 +530,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     NetDirection = RuntimeStores.GetNetDir(store.Id),
                     CapturedRevision = store.StoreRevision,
                     NextObjectId = store.NextObjectId,
-                    HasRoot = store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out _),
-                    RootPatchPayload = CaptureRootPatch(store, persistentContext),
+                    HasRoot = authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out _),
+                    RootPatchPayload = CaptureRootPatch(store, authority, persistentContext),
                 };
                 CaptureStoreObjects(
                     store,
+                    authority,
                     storeSnapshot,
                     persistentContext);
                 snapshot.Stores.Add(storeSnapshot);
@@ -541,37 +546,38 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
 
         private void CaptureStoreObjects(
             RuntimeStore store,
+            RuntimeStoreAuthoritativeReadView authority,
             RuntimeStoresReplayStoreSnapshot target,
             RuntimePersistentPatchCodecContext persistentContext)
         {
-            var roots = store.Parents.V.Values
-                .Where(runtimeObject => runtimeObject != null && runtimeObject.InstanceId != RuntimeStore.STORE_ROOT_OBJECT_ID)
-                .OrderBy(runtimeObject => runtimeObject.InstanceId)
-                .ToArray();
+            var roots = authority.RootIds.Where(objectId => objectId != RuntimeStore.STORE_ROOT_OBJECT_ID).ToArray();
             for (var i = 0; i < roots.Length; i++)
             {
+                if (!authority.TryTakeRO(roots[i], out var root))
+                    throw new InvalidOperationException($"RuntimeStore '{store.Id}' authoritative hierarchy references missing object {roots[i]}.");
                 CaptureObjectSubtree(
                     store,
-                    roots[i],
+                    authority,
+                    root,
                     RuntimeStoreStructureChange.NO_PARENT_ID,
                     i,
                     target,
                     persistentContext);
             }
 
-            if (store.TryTakeChildren(RuntimeStore.STORE_ROOT_OBJECT_ID, out var rootChildren))
+            if (authority.TryTakeChildren(RuntimeStore.STORE_ROOT_OBJECT_ID, out var rootChildren))
             {
                 for (var i = 0; i < rootChildren.Count; i++)
                 {
-                    if (!store.TryTakeRO(rootChildren[i], out var child) || child == null)
+                    if (!authority.TryTakeRO(rootChildren[i], out var child) || child == null)
                     {
                         throw new InvalidOperationException($"RuntimeStore '{store.Id}' root references missing child {rootChildren[i]}.");
                     }
-                    CaptureObjectSubtree(store, child, RuntimeStore.STORE_ROOT_OBJECT_ID, i, target, persistentContext);
+                    CaptureObjectSubtree(store, authority, child, RuntimeStore.STORE_ROOT_OBJECT_ID, i, target, persistentContext);
                 }
             }
 
-            var expectedCount = store.All.V.Count - (store.All.V.ContainsKey(RuntimeStore.STORE_ROOT_OBJECT_ID) ? 1 : 0);
+            var expectedCount = authority.Count - (authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out _) ? 1 : 0);
             if (target.Objects.Count != expectedCount)
             {
                 throw new InvalidOperationException(
@@ -580,12 +586,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             }
         }
 
-        private byte[] CaptureRootPatch(RuntimeStore store, RuntimePersistentPatchCodecContext persistentContext)
+        private byte[] CaptureRootPatch(RuntimeStore store, RuntimeStoreAuthoritativeReadView authority, RuntimePersistentPatchCodecContext persistentContext)
         {
             var components = new Dictionary<uint, GameRuntimeComponent>();
-            if (store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
+            if (authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
             {
-                root = store.TakeAuthoritativeReadObject(root);
                 foreach (var component in root.Components)
                 {
                     if (component == null || !RuntimeComponentTypeRegistry.TryGetId(component.GetType(), out var typeId) || !components.TryAdd(typeId, component))
@@ -606,13 +611,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
 
         private void CaptureObjectSubtree(
             RuntimeStore store,
+            RuntimeStoreAuthoritativeReadView authority,
             GameRuntimeObject runtimeObject,
             long parentObjectId,
             int siblingIndex,
             RuntimeStoresReplayStoreSnapshot target,
             RuntimePersistentPatchCodecContext persistentContext)
         {
-            runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
             if (target.Objects.Count >= MAX_OBJECTS_PER_STORE)
             {
                 throw new InvalidOperationException(
@@ -638,7 +643,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                 PatchPayload = _patchCodec.Encode(patch),
             });
 
-            if (!store.TryTakeChildren(
+            if (!authority.TryTakeChildren(
                     runtimeObject.InstanceId,
                     out var children))
             {
@@ -648,7 +653,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             for (var i = 0; i < children.Count; i++)
             {
                 var childId = children[i];
-                if (!store.TryTakeRO(childId, out var child)
+                if (!authority.TryTakeRO(childId, out var child)
                     || child == null)
                 {
                     throw new InvalidOperationException(
@@ -657,12 +662,34 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
 
                 CaptureObjectSubtree(
                     store,
+                    authority,
                     child,
                     runtimeObject.InstanceId,
                     i,
                     target,
                     persistentContext);
             }
+        }
+
+        private RuntimePersistentPatchCodecContext CreateAuthoritativeCaptureContext(Dictionary<RuntimeStore, RuntimeStoreAuthoritativeReadView> authorities)
+        {
+            RuntimeStoreAuthoritativeReadView Read(RuntimeStore store)
+            {
+                if (!authorities.TryGetValue(store, out var authority))
+                    authorities.Add(store, authority = store.TakeAuthoritativeReadView());
+                return authority;
+            }
+            return new RuntimePersistentPatchCodecContext(value =>
+            {
+                if (!RuntimeStores.TryGetRuntimeStore(value.StoreId, _realm, out var store) || !store.IsRuntimeInstanceActive(value) || !Read(store).TryTakeObjectGuid(value.Id, out var objectGuid) || !objectGuid.isValid)
+                    throw new InvalidOperationException($"Runtime reference '{value.StoreId}/{value.Id}' epoch {value.Epoch} is absent from authoritative checkpoint membership.");
+                return new RuntimePatchObjectReference(value.StoreId, objectGuid);
+            }, reference =>
+            {
+                if (!RuntimeStores.TryGetRuntimeStore(reference.StoreId, _realm, out var store) || !Read(store).TryGetObjectId(reference.ObjectGuid, out var objectId))
+                    throw new InvalidOperationException($"Persistent runtime reference '{reference.StoreId}/{reference.ObjectGuid}' is absent from authoritative checkpoint membership.");
+                return new RuntimeInstance { StoreId = store.Id, Id = objectId, Epoch = store.Epoch };
+            });
         }
 
         private void ValidateSnapshot(RuntimeStoresReplaySnapshot snapshot)

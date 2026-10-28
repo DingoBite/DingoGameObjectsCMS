@@ -4,8 +4,10 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Replay;
@@ -220,6 +222,249 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_root.TakeRO<RuntimeSnapshotFixture_GRC>().Count, Is.EqualTo(10));
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ConfirmedComponentPresenceOverridesOppositeLivePresenceWithoutChangingOrdinaryComponents(bool confirmedPresent)
+        {
+            if (confirmedPresent)
+            {
+                Assert.That(_root.RemoveByTypeId(_selectedType), Is.True);
+                _store.FlushToQuiescence();
+            }
+            var ordinary = _root.TakeRO<RuntimeSnapshotReadonlyFixture_GRC>();
+            var owner = new object();
+            var ownership = _store.TemporalOwnership;
+            ownership.Register(owner, () => { });
+            Assert.That(ownership.TryClaimPresence(owner, _root.InstanceId, _selectedType), Is.True);
+            ownership.RegisterAuthoritativeSource(owner, (objectId, typeId) => confirmedPresent ? Value(100) : null);
+            var revision = _store.StoreRevision;
+            var version = _store.DirtyPublishVersion;
+
+            var projected = _store.TakeAuthoritativeReadObject(_root);
+            var selected = _store.TakeAuthoritativeRO<RuntimeSnapshotFixture_GRC>(_root.InstanceId);
+            var baseline = CreateProjection().BuildBaseline(_store, 1, 1, new RuntimeConnectionStoreShadow(), out _);
+            var values = ReadPatch(null, baseline.RootPatch);
+
+            Assert.That(projected.TakeRO<RuntimeSnapshotFixture_GRC>() != null, Is.EqualTo(confirmedPresent));
+            Assert.That(selected != null, Is.EqualTo(confirmedPresent));
+            Assert.That(values.ContainsKey(_selectedType), Is.EqualTo(confirmedPresent));
+            if (confirmedPresent)
+                Assert.That(selected.Count, Is.EqualTo(100));
+            Assert.That(projected.TakeRO<RuntimeSnapshotReadonlyFixture_GRC>(), Is.SameAs(ordinary));
+            Assert.That(_root.TakeRO<RuntimeSnapshotFixture_GRC>() != null, Is.EqualTo(!confirmedPresent));
+            Assert.That(_store.StoreRevision, Is.EqualTo(revision));
+            Assert.That(_store.DirtyPublishVersion, Is.EqualTo(version));
+            ownership.UnregisterAuthoritativeSource(owner);
+            Assert.Throws<InvalidOperationException>(() => _store.TakeAuthoritativeReadObject(_root));
+            ownership.Unregister(owner);
+        }
+
+        [Test]
+        public void ConfirmedStructureSuppliesMissingLiveObjectAndSuppressesPredictedObjectBeforeVisibilityAndReferenceEncoding()
+        {
+            var confirmed = _store.Create();
+            var confirmedId = confirmed.InstanceId;
+            var confirmedMetadata = confirmed.CreateReadProjection(new Dictionary<uint, GameRuntimeComponent> { [_selectedType] = Value(100) });
+            Assert.That(_store.Remove(confirmedId), Is.True);
+            var predicted = _store.Create();
+            predicted.AddOrReplaceById(_selectedType, Value(999));
+            var ordinary = _store.Create();
+            Assert.That(_store.AttachChild(_root.InstanceId, predicted.InstanceId), Is.True);
+            Assert.That(_store.AttachChild(_root.InstanceId, ordinary.InstanceId), Is.True);
+            _store.FlushToQuiescence();
+            var owner = new object();
+            var ownership = _store.TemporalOwnership;
+            ownership.Register(owner, () => { });
+            Assert.That(ownership.TryClaimStructure(owner, confirmedId), Is.True);
+            Assert.That(ownership.TryClaimStructure(owner, predicted.InstanceId), Is.True);
+            var sourceCalls = 0;
+            ownership.RegisterAuthoritativeStructureSource(owner, () =>
+            {
+                sourceCalls++;
+                return new[]
+                {
+                    new RuntimeStoreAuthoritativeObject(confirmedId, confirmedMetadata.CreateReadProjection(new Dictionary<uint, GameRuntimeComponent> { [_selectedType] = Value(100) }), _root.InstanceId, 1),
+                    new RuntimeStoreAuthoritativeObject(predicted.InstanceId, null, _root.InstanceId, 0),
+                };
+            });
+            var visibleIds = new List<long>();
+
+            var topology = RuntimeProjectedStoreSnapshotBuilder.Build(_store, 1, (connectionId, store, objectId) =>
+            {
+                visibleIds.Add(objectId);
+                return objectId != ordinary.InstanceId;
+            });
+
+            Assert.That(sourceCalls, Is.EqualTo(1));
+            Assert.That(topology.Count, Is.EqualTo(1));
+            Assert.That(topology.TryGet(confirmedId, out var node), Is.True);
+            Assert.That(node.ParentObjectId, Is.EqualTo(_root.InstanceId));
+            Assert.That(node.SiblingIndex, Is.Zero);
+            Assert.That(visibleIds.Contains(predicted.InstanceId), Is.False);
+            Assert.That(topology.Authority.TryTakeRO(confirmedId, out var confirmedRead), Is.True);
+            Assert.That(confirmedRead.TakeRO<RuntimeSnapshotFixture_GRC>().Count, Is.EqualTo(100));
+            Assert.That(topology.Authority.TryTakeRO(predicted.InstanceId, out _), Is.False);
+            Assert.That(topology.Authority.TryTakeRO(ordinary.InstanceId, out var ordinaryRead), Is.True);
+            Assert.That(ordinaryRead, Is.SameAs(ordinary));
+            Assert.That(_store.TryTakeRO(confirmedId, out _), Is.False);
+            Assert.That(_store.TryTakeRO(predicted.InstanceId, out _), Is.True);
+            var network = RuntimeNetworkPatchCodecContext.ForActiveRealm(_store.Realm);
+            var confirmedReference = new RuntimeInstance { StoreId = _store.Id, Id = confirmedId, Epoch = _store.Epoch };
+            Assert.That(network.RuntimeInstancesEqual(confirmedReference, confirmedReference), Is.True);
+            var predictedReference = predicted.RuntimeInstance;
+            Assert.Throws<InvalidOperationException>(() => network.RuntimeInstancesEqual(predictedReference, predictedReference));
+            ownership.UnregisterAuthoritativeStructureSource(owner);
+            Assert.Throws<InvalidOperationException>(() => _store.TakeAuthoritativeReadView());
+            ownership.Unregister(owner);
+        }
+
+        [Test]
+        public void HiddenPairOwnerWithoutConfirmedValuesDoesNotBlockVisibleBaselineOrUnrelatedRead()
+        {
+            var hidden = _store.Create();
+            hidden.AddOrReplaceById(_selectedType, Value(999));
+            _store.FlushToQuiescence();
+            var owner = new object();
+            var ownership = _store.TemporalOwnership;
+            ownership.Register(owner, () => { });
+            Assert.That(ownership.TryClaim(owner, hidden.InstanceId, _selectedType), Is.True);
+            var sourceCalls = 0;
+            ownership.RegisterAuthoritativeSource(owner, (objectId, typeId) =>
+            {
+                sourceCalls++;
+                throw new InvalidOperationException("Injected unavailable hidden confirmed baseline.");
+            });
+
+            var topology = RuntimeProjectedStoreSnapshotBuilder.Build(_store, 1, (connectionId, store, objectId) => objectId != hidden.InstanceId);
+            var baseline = CreateProjection((connectionId, store, objectId) => objectId != hidden.InstanceId).BuildBaseline(_store, 1, 1, new RuntimeConnectionStoreShadow(), out _);
+
+            Assert.That(topology.Count, Is.Zero);
+            Assert.That(baseline.Spawns, Is.Empty);
+            Assert.That(_store.TakeAuthoritativeReadObject(_root), Is.SameAs(_root));
+            Assert.That(sourceCalls, Is.Zero);
+            Assert.Throws<InvalidOperationException>(() => topology.Authority.TryTakeRO(hidden.InstanceId, out _));
+            Assert.That(sourceCalls, Is.EqualTo(1));
+            ownership.Unregister(owner);
+        }
+
+        [Test]
+        public void AuthoritativeViewCachesValuesAndRejectsConfirmedVersionChangesBeforeMaterialization()
+        {
+            var owner = new object();
+            var ownership = _store.TemporalOwnership;
+            ownership.Register(owner, () => { });
+            Assert.That(ownership.TryClaim(owner, _root.InstanceId, _selectedType), Is.True);
+            var confirmedVersion = 1UL;
+            var sourceCalls = 0;
+            ownership.RegisterAuthoritativeSource(owner, (objectId, typeId) =>
+            {
+                sourceCalls++;
+                return Value(100);
+            }, () => confirmedVersion);
+            var first = _store.TakeAuthoritativeReadView();
+            var stale = _store.TakeAuthoritativeReadView();
+
+            Assert.That(first.TryTakeRO(_root.InstanceId, out var value), Is.True);
+            Assert.That(first.TryTakeRO(_root.InstanceId, out var repeated), Is.True);
+            Assert.That(repeated, Is.SameAs(value));
+            Assert.That(sourceCalls, Is.EqualTo(1));
+            confirmedVersion++;
+            Assert.Throws<InvalidOperationException>(() => stale.TryTakeRO(_root.InstanceId, out _));
+            Assert.That(sourceCalls, Is.EqualTo(1));
+            ownership.Unregister(owner);
+        }
+
+        [Test]
+        public void RepeatedStructuralUndoFailureReturnsRecoveryFailedUntilH0CanBeRestored()
+        {
+            var lifecycle = new RuntimeTemporalReadLifecycleProbe { FailApply = true, UndoFailures = 2 };
+            var budget = CreateLifecycleState(lifecycle);
+            var head = _state.Head;
+            var original = _root.TakeRO<RuntimeSnapshotFixture_GRC>();
+            using var candidate = RemoveCandidate();
+            AssertSuccess(_state.PreparePublication(candidate, RuntimePersistentPatchCodecContext.ForActiveRealm(_store.Realm), out var prepared));
+            using var plan = prepared;
+
+            Assert.That(plan.Commit(), Is.EqualTo(RuntimeTemporalHistoryResult.RecoveryFailed));
+            var retainedBytes = budget.RetainedBytes;
+            var retainedReaders = budget.ActiveReadLeases;
+            Assert.That(_state.Recover(RuntimePersistentPatchCodecContext.ForActiveRealm(_store.Realm)), Is.EqualTo(RuntimeTemporalHistoryResult.RecoveryFailed));
+
+            Assert.That(_state.Status, Is.EqualTo(RuntimeTemporalStateStatus.RecoveryFailed));
+            Assert.That(_state.Head, Is.EqualTo(head));
+            Assert.That(_state.StructuralRecovery, Is.Not.Null);
+            Assert.That(budget.RetainedBytes, Is.EqualTo(retainedBytes));
+            Assert.That(budget.ActiveReadLeases, Is.EqualTo(retainedReaders));
+            Assert.That(lifecycle.NativeBalance, Is.EqualTo(1));
+            Assert.That(lifecycle.DisposeCalls, Is.Zero);
+            AssertSuccess(_state.Recover(RuntimePersistentPatchCodecContext.ForActiveRealm(_store.Realm)));
+            Assert.That(_state.Status, Is.EqualTo(RuntimeTemporalStateStatus.Ready));
+            Assert.That(_state.StructuralRecovery, Is.Null);
+            Assert.That(_root.TakeRO<RuntimeSnapshotFixture_GRC>(), Is.SameAs(original));
+            Assert.That(original.Count, Is.EqualTo(10));
+            Assert.That(_store.TakeAuthoritativeRO<RuntimeSnapshotFixture_GRC>(_root.InstanceId).Count, Is.EqualTo(100));
+            Assert.That(lifecycle.NativeBalance, Is.Zero);
+            Assert.That(lifecycle.DisposeCalls, Is.EqualTo(1));
+            Assert.That(budget.ActiveReadLeases, Is.Zero);
+        }
+
+        [Test]
+        public void ThrowingPreparedLifecycleDisposeCannotLeaveCommittedPublicationOrBudgetOpen()
+        {
+            var lifecycle = new RuntimeTemporalReadLifecycleProbe { FailDispose = true };
+            var budget = CreateLifecycleState(lifecycle);
+            using var candidate = RemoveCandidate();
+            AssertSuccess(_state.PreparePublication(candidate, RuntimePersistentPatchCodecContext.ForActiveRealm(_store.Realm), out var prepared));
+            using var plan = prepared;
+            LogAssert.Expect(LogType.Exception, new Regex("Injected prepared lifecycle disposal failure"));
+
+            AssertSuccess(plan.Commit());
+
+            Assert.That(plan.State, Is.EqualTo(RuntimeTemporalPublicationState.Committed));
+            Assert.That(_state.Status, Is.EqualTo(RuntimeTemporalStateStatus.Ready));
+            Assert.That(_store.TemporalOwnership.IsPublishing(_history), Is.False);
+            Assert.That(_store.TemporalOwnership.HasClosedWrites, Is.False);
+            Assert.That(_root.TakeRO<RuntimeSnapshotFixture_GRC>(), Is.Null);
+            Assert.That(lifecycle.DisposeCalls, Is.EqualTo(1));
+            Assert.That(budget.ActiveReadLeases, Is.Zero);
+            _state.Dispose();
+            _history.Dispose();
+            Assert.That(budget.RetainedBytes, Is.Zero);
+        }
+
+        private RuntimeTemporalHistoryBudget CreateLifecycleState(RuntimeTemporalReadLifecycleProbe lifecycle)
+        {
+            var budget = new RuntimeTemporalHistoryBudget(1_000_000, 64);
+            _history = new RuntimeTemporalHistory(_codecs, budget, 4, 4, new RuntimeTemporalStoreSelection(_store, typeof(RuntimeSnapshotFixture_GRC)));
+            AssertSuccess(_history.TryEnrol<RuntimeSnapshotFixture_GRC>(_store, _root.InstanceId, out _selected));
+            AssertSuccess(_history.TryBindLifecycle(_store, _root.InstanceId, lifecycle, out _));
+            AssertSuccess(_history.CaptureCompleted(1, out var captured));
+            AssertSuccess(_history.TryCreateState(captured, out _state));
+            AssertSuccess(_history.TryRead(captured, out var initial));
+            using (initial)
+            {
+                AssertSuccess(_state.BeginConfirmed(default, 2, new[] { new RuntimeTemporalStoreRevision(_store, _store.StoreRevision) }, out var workspace));
+                using (workspace)
+                {
+                    AssertSuccess(workspace.RestoreStructure(initial));
+                    AssertSuccess(workspace.Set(_selected, Value(100)));
+                    AssertSuccess(workspace.CommitConfirmed(out _));
+                }
+            }
+            return budget;
+        }
+
+        private RuntimeTemporalCandidate RemoveCandidate()
+        {
+            AssertSuccess(_state.BeginPrediction(_state.Confirmed, 3, out var workspace));
+            using (workspace)
+            {
+                AssertSuccess(workspace.Remove(_selected));
+                AssertSuccess(workspace.Seal(out var candidate));
+                return candidate;
+            }
+        }
+
         private void CreateState()
         {
             _history = new RuntimeTemporalHistory(_codecs, new RuntimeTemporalHistoryBudget(1_000_000, 64), 4, 4, new RuntimeTemporalStoreSelection(_store, typeof(RuntimeSnapshotFixture_GRC)));
@@ -238,7 +483,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
         }
 
-        private RuntimeServerStoreProjection CreateProjection()
+        private RuntimeServerStoreProjection CreateProjection(RuntimeObjectVisibility visibility = null)
         {
             var policies = new RuntimeReplicationPolicyRegistry();
             policies.Register(_selectedType, RuntimeReplicationPolicy.BaselineAndReliableOverrides);
@@ -250,12 +495,73 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var streams = RuntimeStateStreamProfileRegistry.CreateEmptySealed();
             var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = nameof(RuntimeTemporalAuthoritativeReadTests), RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), ResourceCatalogHash = "resources", StateStreamCatalogHash = streams.CatalogHash };
             var manifest = new RuntimeSessionManifestTemplate(descriptor, catalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = _store.Id, StoreGeneration = _store.StoreGeneration } });
-            return new RuntimeServerStoreProjection(new RuntimeProtocolContext(manifest, catalog, assetLock, templates, _codecs, policies, _world, streams));
+            return new RuntimeServerStoreProjection(new RuntimeProtocolContext(manifest, catalog, assetLock, templates, _codecs, policies, _world, streams, isObjectVisible: visibility));
         }
 
         private Dictionary<uint, GameRuntimeComponent> ReadPatch(IReadOnlyDictionary<uint, GameRuntimeComponent> baseline, RuntimeObjectPatch patch) => new RuntimeObjectPatchEngine(_codecs, RuntimeTemplatePatchCodecContext.Instance).ApplyPatch(baseline, patch);
         private RuntimeSnapshotFixture_GRC Value(int count) => new() { Count = count, Numbers = new List<int> { count + 1 }, Patch = new RuntimeObjectPatch(_codecs.SchemaHash) };
         private static void AssertSuccess(RuntimeTemporalHistoryResult result) => Assert.That(result, Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+    }
+
+    public class RuntimeTemporalReadLifecycleProbe : RuntimeTemporalLifecycleOwner
+    {
+        public bool FailApply;
+        public bool FailDispose;
+        public int UndoFailures;
+        public int NativeBalance;
+        public int DisposeCalls;
+        public override RuntimeTemporalPreparedLifecycle Prepare(RuntimeTemporalLifecycleRequest request) => new RuntimeTemporalReadPreparedProbe(this, request);
+    }
+
+    public class RuntimeTemporalReadPreparedProbe : RuntimeTemporalPreparedLifecycle
+    {
+        private readonly RuntimeTemporalReadLifecycleProbe _owner;
+        private readonly RuntimeTemporalLifecycleRequest _request;
+        private bool _applied;
+        private bool _disposed;
+        public override GameRuntimeObject TargetObject => _request.CurrentObject;
+        public override long EstimatedBytes => 128;
+
+        public RuntimeTemporalReadPreparedProbe(RuntimeTemporalReadLifecycleProbe owner, RuntimeTemporalLifecycleRequest request)
+        {
+            _owner = owner;
+            _request = request;
+        }
+
+        public override GameRuntimeComponent Component(uint typeId) => null;
+
+        public override void Apply()
+        {
+            _applied = true;
+            _owner.NativeBalance++;
+            if (_owner.FailApply)
+                throw new InvalidOperationException("Injected partial native application failure.");
+        }
+
+        public override void Undo()
+        {
+            if (_owner.UndoFailures > 0)
+            {
+                _owner.UndoFailures--;
+                throw new InvalidOperationException("Injected repeated native undo failure.");
+            }
+            if (!_applied)
+                return;
+            _applied = false;
+            _owner.NativeBalance--;
+        }
+
+        public override void Complete() { }
+
+        public override void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _owner.DisposeCalls++;
+            if (_owner.FailDispose)
+                throw new InvalidOperationException("Injected prepared lifecycle disposal failure.");
+        }
     }
 }
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using UnityEngine;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 {
@@ -9,12 +10,17 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
     {
         public readonly RuntimeTemporalComponentHandle Handle;
         public readonly RuntimeComponentValueSnapshot Values;
+        public readonly ulong Incarnation;
+        public bool IsPresent => Values != null;
 
-        public RuntimeTemporalCapturedComponent(RuntimeTemporalComponentHandle handle, RuntimeComponentValueSnapshot values)
+        public RuntimeTemporalCapturedComponent(RuntimeTemporalComponentHandle handle, RuntimeComponentValueSnapshot values, ulong incarnation = 1)
         {
             Handle = handle;
             Values = values;
+            Incarnation = values == null ? 0 : incarnation;
         }
+
+        public static RuntimeTemporalCapturedComponent Absent(RuntimeTemporalComponentHandle handle) => new(handle, null, 0);
     }
 
     /// <summary>Private arrays stay owned by the entry. A retained entry has no live Store/GRO/GRC references.</summary>
@@ -24,24 +30,29 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private readonly long _bytes;
         private RuntimeTemporalCapturedStore[] _stores;
         private RuntimeTemporalCapturedComponent[] _components;
+        private RuntimeTemporalCapturedObject[] _objects;
+        private RuntimeTemporalResourceLease[] _resources;
         private bool _indexed = true;
         private int _readers;
 
         public readonly RuntimeTemporalCaptureHandle Capture;
         public int StoreCount => RequireStores().Length;
         public int ComponentCount => RequireComponents().Length;
+        public int ObjectCount => RequireObjects().Length;
 
-        private RuntimeTemporalHistoryEntry(RuntimeTemporalHistoryBudget budget, long bytes, RuntimeTemporalCaptureHandle capture, RuntimeTemporalCapturedStore[] stores, RuntimeTemporalCapturedComponent[] components)
+        private RuntimeTemporalHistoryEntry(RuntimeTemporalHistoryBudget budget, long bytes, RuntimeTemporalCaptureHandle capture, RuntimeTemporalCapturedStore[] stores, RuntimeTemporalCapturedComponent[] components, RuntimeTemporalCapturedObject[] objects, RuntimeTemporalResourceLease[] resources)
         {
             _budget = budget;
             _bytes = bytes;
             Capture = capture;
             _stores = (RuntimeTemporalCapturedStore[])stores.Clone();
             _components = (RuntimeTemporalCapturedComponent[])components.Clone();
+            _objects = objects == null ? Array.Empty<RuntimeTemporalCapturedObject>() : (RuntimeTemporalCapturedObject[])objects.Clone();
+            _resources = resources == null ? Array.Empty<RuntimeTemporalResourceLease>() : (RuntimeTemporalResourceLease[])resources.Clone();
         }
 
         /// <summary>Backend factory; the history owner has already reserved bytes for this complete staged graph.</summary>
-        public static RuntimeTemporalHistoryEntry CreatePrepared(RuntimeTemporalHistoryBudget budget, long bytes, RuntimeTemporalCaptureHandle capture, RuntimeTemporalCapturedStore[] stores, RuntimeTemporalCapturedComponent[] components) => new(budget, bytes, capture, stores, components);
+        public static RuntimeTemporalHistoryEntry CreatePrepared(RuntimeTemporalHistoryBudget budget, long bytes, RuntimeTemporalCaptureHandle capture, RuntimeTemporalCapturedStore[] stores, RuntimeTemporalCapturedComponent[] components, RuntimeTemporalCapturedObject[] objects = null, RuntimeTemporalResourceLease[] resources = null) => new(budget, bytes, capture, stores, components, objects, resources);
 
         public RuntimeTemporalHistoryResult TryAcquire(out RuntimeTemporalReadLease lease)
         {
@@ -100,15 +111,22 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         {
             _stores = null;
             _components = null;
+            _objects = null;
+            var resources = _resources;
+            _resources = null;
             _budget.Release(_bytes);
+            RuntimeTemporalResourceLeaseCleanup.Release(resources);
         }
 
         private RuntimeTemporalCapturedStore[] RequireStores() => _stores ?? throw new ObjectDisposedException(nameof(RuntimeTemporalHistoryEntry));
         private RuntimeTemporalCapturedComponent[] RequireComponents() => _components ?? throw new ObjectDisposedException(nameof(RuntimeTemporalHistoryEntry));
+        private RuntimeTemporalCapturedObject[] RequireObjects() => _objects ?? throw new ObjectDisposedException(nameof(RuntimeTemporalHistoryEntry));
 
         public RuntimeTemporalCapturedStore TakeStore(int index) => RequireStores()[index];
         public RuntimeTemporalComponentHandle TakeComponent(int index) => RequireComponents()[index].Handle;
-        public GameRuntimeComponent CopyComponent(int index) => RequireComponents()[index].Values.Copy();
+        public GameRuntimeComponent CopyComponent(int index) => RequireComponents()[index].Values?.Copy();
+        public RuntimeTemporalCapturedComponent ComponentAt(int index) => RequireComponents()[index];
+        public RuntimeTemporalCapturedObject TakeObject(int index) => RequireObjects()[index];
 
         /// <summary>SDK frame composition primitive. The snapshot is immutable; retaining it requires its own accounting.</summary>
         public RuntimeComponentValueSnapshot SnapshotAt(int index) => RequireComponents()[index].Values;
@@ -118,7 +136,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             foreach (var captured in RequireComponents())
             {
                 if (captured.Handle.Equals(component))
-                    return captured.Values.Copy<T>();
+                    return captured.Values?.Copy<T>();
             }
             throw new KeyNotFoundException("The component enrolment is absent from this captured boundary.");
         }
@@ -133,6 +151,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalCaptureHandle Capture => RequireEntry().Capture;
         public int StoreCount => RequireEntry().StoreCount;
         public int ComponentCount => RequireEntry().ComponentCount;
+        public int ObjectCount => RequireEntry().ObjectCount;
 
         private RuntimeTemporalReadLease(RuntimeTemporalHistoryEntry entry, Action release)
         {
@@ -163,9 +182,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalCapturedStore TakeStore(int index) => RequireEntry().TakeStore(index);
         public RuntimeTemporalComponentHandle TakeComponent(int index) => RequireEntry().TakeComponent(index);
         public GameRuntimeComponent CopyComponent(int index) => RequireEntry().CopyComponent(index);
+        public RuntimeTemporalCapturedComponent ComponentAt(int index) => RequireEntry().ComponentAt(index);
+        public RuntimeTemporalCapturedObject TakeObject(int index) => RequireEntry().TakeObject(index);
         /// <summary>SDK immutable frame composition; normal readers consume independently owned Copy results.</summary>
         public RuntimeComponentValueSnapshot SnapshotAt(int index) => RequireEntry().SnapshotAt(index);
         public T Copy<T>(RuntimeTemporalComponentHandle component) where T : GameRuntimeComponent => RequireEntry().Copy<T>(component);
+        public RuntimeTemporalHistoryResult TryRetain(out RuntimeTemporalReadLease lease) => RequireEntry().TryAcquire(out lease);
 
         public void Dispose()
         {
@@ -181,6 +203,42 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private RuntimeTemporalHistoryEntry RequireEntry()
         {
             return _entry ?? throw new ObjectDisposedException(nameof(RuntimeTemporalReadLease));
+        }
+    }
+
+    public static class RuntimeTemporalResourceLeaseCleanup
+    {
+        public static void Release(IEnumerable<RuntimeTemporalResourceLease> resources)
+        {
+            if (resources == null)
+                return;
+            foreach (var resource in resources)
+            {
+                try
+                {
+                    resource?.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogException(exception);
+                }
+            }
+        }
+    }
+
+    public static class RuntimeTemporalFrameResourceComponents
+    {
+        public static IReadOnlyList<RuntimeTemporalCapturedComponent> Select(RuntimeTemporalCapturedComponent[] values, RuntimeTemporalCapturedObject definition)
+        {
+            var selected = new List<RuntimeTemporalCapturedComponent>();
+            foreach (var value in values)
+            {
+                var handle = value.Handle;
+                var owner = definition.Handle;
+                if (handle.StoreId.Equals(owner.StoreId) && handle.Realm == owner.Realm && handle.Epoch == owner.Epoch && handle.StoreGeneration == owner.StoreGeneration && handle.ObjectId == owner.ObjectId)
+                    selected.Add(value);
+            }
+            return selected.AsReadOnly();
         }
     }
 }

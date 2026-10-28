@@ -7,11 +7,12 @@ bindings. They compose [schema values](../Overrides/SCHEMA_VALUES.md),
 [confirmed roots/workspaces](TEMPORAL_STATE.md). The same schema is used throughout;
 there is no second writable Store or parallel snapshot DTO.
 
-This is value-only installation of current incarnations. It preserves GRC
-identity and excluded runtime fields, but does not preserve nested collection
-identity. Presence, hierarchy, spawn/despawn and resource reconstruction are not
-historical in this stage. The domain owner supplies boundaries; no clock,
-physics simulation, transport receipt or gameplay replay is added.
+Value-only installation of surviving incarnations preserves GRC identity and
+excluded runtime fields, but does not preserve nested collection identity.
+[Explicit structural owners](TEMPORAL_STRUCTURE.md) additionally prepare presence,
+hierarchy, spawn/despawn and resource participation. The domain owner supplies
+boundaries; no clock, physics simulation, transport receipt or gameplay replay
+is added.
 
 ## Normal publication
 
@@ -180,8 +181,8 @@ Views continue to read the published live head. Consumers requiring authority us
 `store.TakeAuthoritativeRO<T>(objectId)` or
 `store.TakeAuthoritativeReadObject(currentObject)`. Selected values are independent
 copies from the exact accepted confirmed root; unselected values retain their
-ordinary source. The object projection is unbound and preserves current IDs,
-GUID/Origin and topology without entity/lifecycle initialization. Ordinary Stores
+ordinary source. The object projection is unbound and uses confirmed membership,
+GUID/Origin and topology for explicitly owned structure without entity/lifecycle initialization. Ordinary Stores
 without a temporal source retain their usual read identity. Missing ordinary
 objects/components return null in the typed helper; retired Stores, unknown
 confirmed baselines, stale selected bindings and unavailable required sources
@@ -189,8 +190,9 @@ fail explicitly with no speculative fallback.
 
 SDK baseline, reliable delta, interest enter/reference validation and cold
 checkpoint component capture use this authoritative source. Store metadata and
-journal revisions are not replaced with a prediction stamp. Topology and component
-presence remain live until structural history is implemented. Unreliable encoders
+journal revisions are not replaced with a prediction stamp. Explicit structural
+history also supplies confirmed topology and component presence; see
+[temporal structure](TEMPORAL_STRUCTURE.md). Unreliable encoders
 accept opaque `TSample`/packed frames: their producers must explicitly read an
 authoritative source. CMS adds no automatic component-to-sample mapping and cannot
 rewrite arbitrary packed domain data. Gameplay confirmed readers require explicit
@@ -204,7 +206,8 @@ failure during preparation precedes live installation. Custom callbacks may
 allocate temporary objects beyond the model; the budget is not a GC/RSS or exact
 temporary-peak meter. Operations are serialized on the owner thread.
 
-This layer does not restore structural presence, choose physics ticks, replay
-ordinary outcomes, adapt gameplay readers, acknowledge native simulation, or
-select network sample policy. Those owners must compose their own accepted
-contracts with the explicit publication and authoritative-source boundaries.
+Explicit lifecycle owners can extend publication with structural presence;
+value-only owners retain their narrower scope. This layer does not choose physics
+ticks, replay ordinary outcomes, adapt gameplay readers, acknowledge native
+simulation, or select network sample policy. Those owners must compose their
+accepted contracts with the publication and authoritative-source boundaries.
