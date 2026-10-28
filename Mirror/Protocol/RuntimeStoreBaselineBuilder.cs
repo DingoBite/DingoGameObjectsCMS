@@ -110,6 +110,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new ArgumentNullException(nameof(buildRootPatch));
 
             store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root);
+            if (root != null)
+                root = store.TakeAuthoritativeReadObject(root);
             var result = new RuntimeStoreBaselinePayload
             {
                 Store = new NetStoreRef(store.Id, store.StoreGeneration),
@@ -153,6 +155,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new InvalidOperationException("Store root must never be emitted in a network baseline.");
             if (!store.TryTakeRO(objectId, out var runtimeObject) || runtimeObject == null)
                 throw new InvalidOperationException($"RuntimeStore '{store.Id}' hierarchy references missing object {objectId}.");
+
+            runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
             var origin = runtimeObject.Origin;
             if (!origin.InstanceGuid.isValid || origin.InstanceGuid != runtimeObject.GUID)

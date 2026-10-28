@@ -7,6 +7,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 {
     public enum RuntimeTemporalWorkspaceKind : byte { ConfirmedIngest, Prediction }
     public enum RuntimeTemporalWorkspaceState : byte { Editing, Sealed, Committed, Aborted, Failed }
+    public enum RuntimeTemporalStateStatus : byte { Ready, Preparing, Publishing, RecoveryFailed, Disposed }
+    public enum RuntimeTemporalPublicationState : byte { Prepared, Applying, Committed, Aborted, RecoveryFailed, Released }
 
     /// <summary>Local identity of an explicitly accepted authoritative root; never a wire revision or a capture handle.</summary>
     public readonly struct RuntimeTemporalConfirmedHandle : IEquatable<RuntimeTemporalConfirmedHandle>

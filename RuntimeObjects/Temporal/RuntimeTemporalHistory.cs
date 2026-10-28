@@ -176,6 +176,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             capture = default;
             if (!IsCurrent())
                 return RuntimeTemporalHistoryResult.StaleOwner;
+            if (HasRecoveryFailure())
+                return RuntimeTemporalHistoryResult.RecoveryFailed;
             if (_captureInProgress || (_temporalState != null && _temporalState.HasOpenOperation))
                 return RuntimeTemporalHistoryResult.Busy;
             if (_lastCaptureId == ulong.MaxValue)
@@ -331,6 +333,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             return true;
         }
 
+        private bool HasRecoveryFailure()
+        {
+            foreach (var selection in _stores)
+            {
+                if (selection.Ownership.IsRecoveryFailed(this))
+                    return true;
+            }
+            return false;
+        }
+
         private void RetireFromStore()
         {
             if (State == RuntimeTemporalHistoryState.Active)
@@ -359,6 +371,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             state = null;
             if (!IsCurrent())
                 return RuntimeTemporalHistoryResult.StaleOwner;
+            if (HasRecoveryFailure())
+                return RuntimeTemporalHistoryResult.RecoveryFailed;
             if (_captureInProgress)
                 return RuntimeTemporalHistoryResult.Busy;
             if (_temporalState != null)

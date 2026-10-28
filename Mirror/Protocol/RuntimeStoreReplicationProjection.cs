@@ -251,6 +251,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             var refs = new NetObjectRef[projectedTopology.Nodes.Count];
             shadow.Clear();
             store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root);
+            if (root != null)
+                root = store.TakeAuthoritativeReadObject(root);
             projected.RootPatch = root == null ? new RuntimeObjectPatch(_context.PatchCodecs.SchemaHash) : RuntimeStoreBaselineBuilder.BuildNetworkRootPatch(root, _context.PatchCodecs, networkContext, _context.ReplicationPolicies);
             shadow.Set(RuntimeStore.STORE_ROOT_OBJECT_ID, new RuntimeConnectionObjectShadow
             {
@@ -262,6 +264,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 var node = projectedTopology.Nodes[i];
                 if (!store.TryTakeRO(node.ObjectId, out var runtimeObject))
                     throw new InvalidOperationException($"Projected object {node.ObjectId} disappeared while building the baseline.");
+
+                runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
                 var origin = runtimeObject.Origin;
                 if (!origin.InstanceGuid.isValid || origin.InstanceGuid != runtimeObject.GUID)
@@ -362,6 +366,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     throw new InvalidOperationException($"Store root is missing from connection {connectionId} shadow.");
                 if (!store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
                     throw new InvalidOperationException($"Store root {store.Id} disappeared during revision {revision.StoreRevision}.");
+                root = store.TakeAuthoritativeReadObject(root);
                 var currentReliable = SnapshotReliableComponents(root);
                 var patch = patchEngine.BuildPatch(rootShadow.ReliableComponents, currentReliable);
                 if (SnapshotUnreliableComponentPresence(root).Count != 0)
@@ -382,6 +387,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 var node = topology.Nodes[i];
                 if (!store.TryTakeRO(node.ObjectId, out var runtimeObject))
                     throw new InvalidOperationException($"Projected object {node.ObjectId} disappeared while building revision {revision.StoreRevision}.");
+
+                runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
                 if (!shadow.TryGet(node.ObjectId, out var existing))
                 {
@@ -542,6 +549,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     throw new InvalidOperationException(
                         $"Projected object {node.ObjectId} disappeared while refreshing connection {connectionId} interest.");
                 }
+
+                runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
 
                 if (!shadow.TryGet(node.ObjectId, out var existing))
                 {
@@ -749,14 +758,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             var empty = new Dictionary<uint, GameRuntimeComponent>();
             if (store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
-                patchEngine.BuildPatch(empty, SnapshotReliableComponents(root));
+                patchEngine.BuildPatch(empty, SnapshotReliableComponents(store.TakeAuthoritativeReadObject(root)));
             for (var i = 0; i < topology.Nodes.Count; i++)
             {
                 var objectId = topology.Nodes[i].ObjectId;
                 if (!store.TryTakeRO(objectId, out var runtimeObject))
                     throw new InvalidOperationException($"Projected object {objectId} disappeared during reference validation.");
 
-                patchEngine.BuildPatch(empty, SnapshotReliableComponents(runtimeObject));
+                patchEngine.BuildPatch(empty, SnapshotReliableComponents(store.TakeAuthoritativeReadObject(runtimeObject)));
             }
         }
 

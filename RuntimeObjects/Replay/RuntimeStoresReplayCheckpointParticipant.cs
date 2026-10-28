@@ -585,6 +585,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             var components = new Dictionary<uint, GameRuntimeComponent>();
             if (store.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root))
             {
+                root = store.TakeAuthoritativeReadObject(root);
                 foreach (var component in root.Components)
                 {
                     if (component == null || !RuntimeComponentTypeRegistry.TryGetId(component.GetType(), out var typeId) || !components.TryAdd(typeId, component))
@@ -611,6 +612,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             RuntimeStoresReplayStoreSnapshot target,
             RuntimePersistentPatchCodecContext persistentContext)
         {
+            runtimeObject = store.TakeAuthoritativeReadObject(runtimeObject);
             if (target.Objects.Count >= MAX_OBJECTS_PER_STORE)
             {
                 throw new InvalidOperationException(

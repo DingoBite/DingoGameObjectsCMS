@@ -24,6 +24,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         IncompleteState,
         SchemaMismatch,
         StaleOperation,
+        InstallFailed,
+        RecoveryFailed,
     }
 
     public readonly struct RuntimeTemporalCaptureHandle : IEquatable<RuntimeTemporalCaptureHandle>

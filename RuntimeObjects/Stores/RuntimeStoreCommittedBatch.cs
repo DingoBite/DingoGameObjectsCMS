@@ -20,12 +20,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public uint StoreGeneration { get; }
         public ulong Version { get; }
         public RuntimeStoreDirtyKinds Kinds { get; }
+        public bool HasAuthoritativeMutation { get; }
 
-        public RuntimeStoreDirtyPublish(uint storeGeneration, ulong version, RuntimeStoreDirtyKinds kinds)
+        public RuntimeStoreDirtyPublish(uint storeGeneration, ulong version, RuntimeStoreDirtyKinds kinds, bool hasAuthoritativeMutation = false)
         {
             StoreGeneration = storeGeneration;
             Version = version;
             Kinds = kinds;
+            HasAuthoritativeMutation = hasAuthoritativeMutation;
         }
     }
 

@@ -5,16 +5,15 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 {
     /// <summary>
     /// Selected schema roots and a single closed operation. Confirmed acceptance never installs a live
-    /// GRC or publishes a head. The Store publication owner consumes sealed candidates in the next stage.
+    /// GRC or publishes a head. Prepared publication installs sealed candidates at a guarded cohort boundary.
     /// </summary>
-    public class RuntimeTemporalState : IDisposable
+    public partial class RuntimeTemporalState : IDisposable
     {
         public const long OWNER_BYTES = 512;
         public const long FRAME_BYTES = 384;
         private readonly object _identity = new();
         private RuntimeTemporalComponentBinding[] _bindings;
         private RuntimeTemporalStoreSelection[] _stores;
-        private RuntimeTemporalCapturedStore[] _publication = Array.Empty<RuntimeTemporalCapturedStore>();
         private RuntimeTemporalHistoryEntry _head;
         private RuntimeTemporalHistoryEntry _confirmed;
         private RuntimeTemporalWorkspace _write;
@@ -33,7 +32,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public ulong OperationId { get; private set; }
         public int ComponentCount => _bindings.Length;
         public bool IsDisposed => _disposed;
-        public bool HasOpenOperation => !_initialized || _write != null || _candidate != null;
+        public bool HasOpenOperation => !_initialized || _write != null || _candidate != null || _plan != null || Status != RuntimeTemporalStateStatus.Ready;
 
         /// <summary>SDK composition primitive. Normal owners use registration.TryCreateState.</summary>
         public RuntimeTemporalState(RuntimeTemporalHistory registration, RuntimePatchCodecRegistry codecs, RuntimeTemporalHistoryBudget budget, RuntimeTemporalComponentBinding[] bindings, RuntimeTemporalStoreSelection[] stores)
@@ -64,7 +63,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             {
                 stores[i] = initialHead.TakeStore(i);
             }
-            _publication = (RuntimeTemporalCapturedStore[])stores.Clone();
+            _writeVersions = new ulong[_bindings.Length];
+            for (var i = 0; i < _bindings.Length; i++)
+            {
+                _writeVersions[i] = _bindings[i].Selection.Ownership.GetWriteVersion(_bindings[i].Handle.ObjectId, _bindings[i].Handle.ComponentTypeId);
+            }
             var boundary = initialHead.Capture.Boundary;
             var result = TryCreateFrame(boundary, components, stores, out var frame);
             if (result != RuntimeTemporalHistoryResult.Success)
@@ -72,6 +75,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             _head = frame;
             Head = new RuntimeTemporalHeadStamp(_identity, 1, boundary, default);
             _initialized = true;
+            AttachAuthoritativeSources();
             return RuntimeTemporalHistoryResult.Success;
         }
 
@@ -90,6 +94,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalHistoryResult TryReadHead(RuntimeTemporalHeadStamp expected, out RuntimeTemporalReadLease lease)
         {
             lease = null;
+            if (Status == RuntimeTemporalStateStatus.RecoveryFailed)
+                return RuntimeTemporalHistoryResult.RecoveryFailed;
             var result = ValidateCurrent();
             if (result != RuntimeTemporalHistoryResult.Success)
                 return result;
@@ -268,7 +274,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         {
             if (_disposed)
                 return;
+            if (DeferDisposal())
+                return;
             _disposed = true;
+            _plan?.Dispose();
+            DetachAuthoritativeSources();
             _write?.Dispose();
             _candidate?.Dispose();
             _write = null;
@@ -284,7 +294,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             Codecs = null;
             _bindings = Array.Empty<RuntimeTemporalComponentBinding>();
             _stores = Array.Empty<RuntimeTemporalStoreSelection>();
-            _publication = Array.Empty<RuntimeTemporalCapturedStore>();
+            _writeVersions = Array.Empty<ulong>();
+            _publicationCompleted.Clear();
+            Status = RuntimeTemporalStateStatus.Disposed;
             registration?.DetachState(this);
         }
 
@@ -297,9 +309,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 if (!binding.IsCurrent)
                     return RuntimeTemporalHistoryResult.StaleBinding;
             }
-            for (var i = 0; i < _publication.Length; i++)
+            for (var i = 0; i < _bindings.Length; i++)
             {
-                if (!_publication[i].Matches(_stores[i].Store) || _stores[i].Store.IsFlushInProgress)
+                var binding = _bindings[i];
+                if (_writeVersions != null && _writeVersions[i] != binding.Selection.Ownership.GetWriteVersion(binding.Handle.ObjectId, binding.Handle.ComponentTypeId))
                     return RuntimeTemporalHistoryResult.StaleBinding;
             }
             return RuntimeTemporalHistoryResult.Success;
@@ -310,7 +323,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             var result = ValidateCurrent();
             if (result != RuntimeTemporalHistoryResult.Success)
                 return result;
-            if (!_initialized || _write != null || _candidate != null)
+            if (Status == RuntimeTemporalStateStatus.RecoveryFailed)
+                return RuntimeTemporalHistoryResult.RecoveryFailed;
+            if (!_initialized || _write != null || _candidate != null || _plan != null || Status != RuntimeTemporalStateStatus.Ready)
                 return RuntimeTemporalHistoryResult.Busy;
             return expected.Equals(Confirmed) ? RuntimeTemporalHistoryResult.Success : RuntimeTemporalHistoryResult.BaselineMismatch;
         }

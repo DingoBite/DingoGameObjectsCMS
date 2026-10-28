@@ -2,7 +2,7 @@ using System;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 {
-    /// <summary>An immutable prediction result awaiting the future Store publication owner.</summary>
+    /// <summary>An immutable prediction result awaiting prepared Store publication.</summary>
     public class RuntimeTemporalCandidate : IDisposable
     {
         public const long CANDIDATE_BYTES = 256;
@@ -67,6 +67,20 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     owner?.ReleaseCandidate(this);
                 }
             }
+        }
+
+        /// <summary>SDK publication transfer; the receiving owner keeps this indexed root alive as its published head.</summary>
+        public RuntimeTemporalHistoryEntry TransferFrame(RuntimeTemporalState owner)
+        {
+            if (_frame == null || !ReferenceEquals(_owner, owner))
+                throw new InvalidOperationException("A candidate can transfer its frame to its exact owner once.");
+            var frame = _frame;
+            _frame = null;
+            _owner = null;
+            _budget.Release(_metadataBytes);
+            _metadataBytes = 0;
+            owner.ReleaseCandidate(this);
+            return frame;
         }
     }
 }

@@ -35,7 +35,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         }
     }
 
-    public class RuntimeStore : AppModelBase
+    public partial class RuntimeStore : AppModelBase
     {
         private IReadOnlyDictionary<FixedString32Bytes, RuntimeStore> _projectionStores;
 
@@ -183,6 +183,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         private void FinalizeStagedSnapshot(ulong storeRevision)
         {
+            RequireStoreWrite();
+            using var mutation = BeginStructuralMutation();
             if (Retired || StoreGeneration == 0 || Epoch == 0)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' must adopt a live slot before snapshot finalization.");
             if (_flushInProgress)
@@ -213,6 +215,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public int FlushToQuiescence(int maxPasses = 64)
         {
+            RequireStoreWrite();
             if (maxPasses <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxPasses));
             if (_flushInProgress)
@@ -401,10 +404,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         
         private uint NextOrder() => ++_order;
 
-        private GameRuntimeObject CreateDetached() => CreateDetached(_lastId++);
+        private GameRuntimeObject CreateDetached()
+        {
+            RequireObjectWrite(_lastId);
+            return CreateDetached(_lastId++);
+        }
 
         private GameRuntimeObject CreateDetached(long id)
         {
+            RequireObjectWrite(id);
+            using var mutation = BeginStructuralMutation();
             if (id < 0)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' cannot create a runtime object with negative id {id}.");
 
@@ -496,6 +505,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public GameRuntimeObject Create()
         {
+            RequireObjectWrite(_lastId);
+            using var mutation = BeginStructuralMutation();
             EnsureOriginlessCreationAllowed("create");
             var obj = CreateDetached();
             AddToRoot(obj.InstanceId);
@@ -504,6 +515,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public GameRuntimeObject CreateChild(long parentId, int insertIndex = -1)
         {
+            RequireStructuralWrite(parentId);
+            using var mutation = BeginStructuralMutation();
             EnsureOriginlessCreationAllowed("create child");
             var child = CreateDetached();
             AttachChild(parentId, child.InstanceId, insertIndex);
@@ -608,6 +621,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             int insertIndex,
             Func<GameRuntimeObject> materialize)
         {
+            RequireObjectWrite(objectId);
+            if (parentId.HasValue)
+                RequireStructuralWrite(parentId.Value);
+            using var mutation = BeginStructuralMutation();
             if (Retired)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' cannot spawn into a retired generation.");
             if (objectId < FIRST_USER_OBJECT_ID)
@@ -667,6 +684,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             long rootId,
             IReadOnlyDictionary<FixedString32Bytes, RuntimeStore> projectionStores)
         {
+            RequireSubtreeWrite(rootId);
             var previous = _projectionStores;
             _projectionStores = projectionStores
                                 ?? throw new ArgumentNullException(nameof(projectionStores));
@@ -682,6 +700,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public Entity CreateEntitySubtree(long rootId)
         {
+            RequireSubtreeWrite(rootId);
+            using var mutation = BeginStructuralMutation();
             if (!_all.V.ContainsKey(rootId))
                 throw new InvalidOperationException($"RuntimeStore '{Id}' cannot project missing subtree root {rootId}.");
 
@@ -728,6 +748,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         {
             if (value == null || value.InstanceId < 0)
                 return false;
+            RequireObjectWrite(value.InstanceId);
+            using var mutation = BeginStructuralMutation();
 
             if (value.InstanceId != STORE_ROOT_OBJECT_ID
                 && RequiresExactGameAssetOrigin
@@ -832,6 +854,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public bool TryTakeRW(long id, out GameRuntimeObject gameRuntimeObject)
         {
+            RequireObjectWrite(id);
             if (!_all.V.TryGetValue(id, out gameRuntimeObject))
                 return false;
 
@@ -895,6 +918,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         {
             if (Realm != StoreRealm.Client || !IsRuntimeInstanceActive(runtimeInstance))
                 return false;
+            RequireComponentWrite(runtimeInstance.Id, compTypeId);
 
             if (!_all.V.TryGetValue(runtimeInstance.Id, out var obj)
                 || !obj.TryGetById(compTypeId, out _))
@@ -933,12 +957,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 return false;
 
             obj.SetDirtyById(compTypeId);
-            SetObjectTouched(runtimeInstance.Id);
+            MarkTouchedUpToRoot(runtimeInstance.Id);
             return true;
         }
 
         public void SetDirty(long id, uint compTypeId)
         {
+            RequireComponentWrite(id, compTypeId);
             if (Retired)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' epoch {Epoch} is retired.");
 
@@ -949,7 +974,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 throw new InvalidOperationException($"RuntimeStore '{Id}' cannot mark dirty component type id {compTypeId} for object {id}.");
 
             obj.SetDirtyById(compTypeId);
-            SetObjectTouched(id);
+            MarkTouchedUpToRoot(id);
         }
 
         public bool Remove(long id) => Remove(id, RemoveMode.Subtree, out _);
@@ -967,6 +992,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 entity = Entity.Null;
                 return false;
             }
+            RequireStructuralWrite(id);
+            using var mutation = BeginStructuralMutation();
 
             var wasPublished = IsPublished(id);
             var objectGuid = TakeObjectGuid(id);
@@ -1250,6 +1277,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 return false;
             }
 
+            RequireObjectWrite(parentId);
             MarkTouchedUpToRoot(parentId);
             return true;
         }
@@ -1290,6 +1318,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
             if (!_all.V.TryGetValue(parentId, out var parent) || !_all.V.TryGetValue(childId, out var child))
                 return false;
+            RequireStructuralWrite(childId);
+            RequireSubtreeWrite(parentId);
+            using var mutation = BeginStructuralMutation();
 
             EnsureExactGameAssetOrigin(parent, "attach child to");
             EnsureExactGameAssetOrigin(child, "attach");
@@ -1349,6 +1380,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
             if (!_all.V.TryGetValue(childId, out var child))
                 return false;
+            RequireStructuralWrite(childId);
+            using var mutation = BeginStructuralMutation();
 
             EnsureExactGameAssetOrigin(child, "detach");
 
@@ -1365,6 +1398,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         {
             if (childId == STORE_ROOT_OBJECT_ID)
                 return false;
+            RequireStructuralWrite(childId);
+            RequireSubtreeWrite(parentId);
+            using var mutation = BeginStructuralMutation();
 
             if (!_childrenByParent.TryGetValue(parentId, out var list))
                 return false;
@@ -1411,6 +1447,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void BeginNetApply(ulong authoritativeRevision)
         {
+            RequireStoreWrite();
             if (_netApplyScopeActive)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' already has an active network apply scope.");
             if (authoritativeRevision <= StoreRevision)
@@ -1425,6 +1462,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void BeginNetProjectionApply(ulong authoritativeRevision)
         {
+            RequireStoreWrite();
             if (_netApplyScopeActive)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' already has an active network apply scope.");
             if (authoritativeRevision < StoreRevision)
@@ -1443,6 +1481,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void CommitNetApply()
         {
+            RequireStoreWrite();
             if (!_netApplyScopeActive)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' has no active network apply scope.");
             StoreRevision = _netApplyTargetRevision;
@@ -1459,6 +1498,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void AbortNetApply()
         {
+            RequireStoreWrite();
             _suppressReplicationThisFlush = false;
             _netApplyTargetRevision = 0;
             _netApplyRevisionCommitted = false;
@@ -1555,6 +1595,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         private void AddToRoot(long id, long oldParentId = RuntimeStoreStructureChange.NO_PARENT_ID, int oldIndex = RuntimeStoreStructureChange.NO_INDEX, bool wasPublishedBefore = false)
         {
+            RequireStructuralWrite(id);
+            using var mutation = BeginStructuralMutation();
             if (!_all.V.TryGetValue(id, out var obj))
                 return;
 
@@ -1596,7 +1638,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             }
         }
 
-        public void SetObjectTouched(long id) => MarkTouchedUpToRoot(id);
+        public void SetObjectTouched(long id)
+        {
+            RequireObjectWrite(id);
+            MarkTouchedUpToRoot(id);
+        }
 
         public void FlushEntityHierarchy(EntityManager entityManager)
         {
@@ -1767,6 +1813,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         private void Flush()
         {
+            if (_temporalOwnership?.HasClosedWrites == true)
+                return;
             using var profilerScope = FLUSH_AND_COLLECTION_MARKER.Auto();
             var profileStructuralBurst = _structureChanges.Count > 0;
             if (profileStructuralBurst)
@@ -1970,7 +2018,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                         throw new InvalidOperationException($"RuntimeStore '{Id}' generation {StoreGeneration} exhausted its dirty publish version range.");
 
                     DirtyPublishVersion++;
-                    _dirtyPublishCompletedDispatcher.Invoke(new RuntimeStoreDirtyPublish(StoreGeneration, DirtyPublishVersion, dirtyKinds));
+                    _dirtyPublishCompletedDispatcher.Invoke(new RuntimeStoreDirtyPublish(StoreGeneration, DirtyPublishVersion, dirtyKinds, hasMutationBatch));
                 }
 
                 if (emitStructure.IsCreated)

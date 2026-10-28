@@ -5,6 +5,8 @@ from an exact available completed capture. The capture must still match the
 enrolled bindings and live Store publication metadata. One state owner may be
 attached to a registration. Enrolment changes return `Busy` while it is attached;
 reset, Store retirement, slot replacement and history disposal close it.
+The value-only [Store publication owner](TEMPORAL_PUBLICATION.md) installs sealed
+candidates into the existing live GRCs; structural presence restore is separate.
 
 The initial immutable head records the live capture, with local head version 1.
 Its confirmed anchor is unknown (`default`): observing live values cannot prove
@@ -76,8 +78,11 @@ Domain consumers remain responsible for excluding these side effects from replay
 `Seal(out candidate)` freezes prediction into an independent immutable frame.
 It records `OperationId`, target boundary, the exact confirmed `Anchor`, and the
 `ExpectedHead` from admission. It does not install or publish that candidate.
-Live Store admission, native acknowledgements, coherent installation and final
-head publication belong to the subsequent Store publication stage.
+Call `state.PreparePublication(candidate, patchContext, out plan)` and, after
+successful preparation, `plan.Commit()` to perform guarded in-place installation
+and a coherent local publication. A domain/native completion participant, when
+supplied, is synchronous and must obey the critical-section contract described
+in [Temporal publication](TEMPORAL_PUBLICATION.md).
 
 The sealed candidate owns its frame until disposal. Its read leases retain values
 after the candidate or registration closes. Disposing the old workspace after
@@ -91,15 +96,29 @@ that left the owner's lookup is unavailable for a new read, while leases already
 issued for it remain valid. There is no fallback to the latest baseline or another
 branch. Copies made by a reader belong to that reader's allocation budget.
 
-The current primitive additionally checks the original live publication fence.
-Ordinary Store publication or binding replacement during a closed operation
-invalidates further work, rather than overwriting those independent changes.
-This is not yet the guarded Store write/publication integration of the next stage.
+After state initialization the owner checks exact selected component write
+versions and binding/Store-slot identities. A supported write to an enrolled
+component makes an existing operation `StaleBinding`; a flush of an independent
+unselected component in the same Store does not invalidate that state. Broad
+object access is not automatically a write to every selected component. Dirty
+selected work that already existed at initialization prevents preparation with
+`Busy` until its owner performs the ordinary flush; publication never drains
+that work internally. Raw reference writes remain cooperative and must follow
+the explicit Store admission contract.
+
+The immutable confirmed root is also the explicit source for selected
+authoritative reads and SDK network/checkpoint exports. Initial unknown
+authority, retired sources and invalidated selected bindings fail explicitly;
+the live predicted head is not a fallback. Ordinary Store topology and component
+presence remain live in this value-only stage. See the source and lifecycle
+limits in [Temporal publication](TEMPORAL_PUBLICATION.md).
 
 ## Declared budget
 
 The shared history budget accounts state metadata, root values, draft storage,
-freeze staging, candidate metadata and outstanding read leases. Old roots/pins
+freeze staging, candidate metadata and outstanding read leases. Publication
+additionally reserves prepared install/undo values and notification storage.
+Old roots/pins
 remain charged while a complete replacement is prepared. Root sharing is charged
 conservatively per root. No required history is evicted to fund an operation.
 
@@ -107,7 +126,10 @@ A source estimate reserves a first draft or freeze copy before cloning; the owne
 estimate adjusts its charge afterwards. Mutation growth is checked after the
 callback. A user callback can temporarily allocate beyond the declared budget;
 this model does not measure or bound actual GC/RSS or transient allocation peaks.
-Failure still precedes any live installation. See [history accounting](TEMPORAL_HISTORY.md).
+Workspace failures still precede any live installation; failures during later
+publication use its separate H0 undo/recovery contract. See
+[history accounting](TEMPORAL_HISTORY.md) and
+[publication recovery](TEMPORAL_PUBLICATION.md).
 
 All operations and readers are serialized on their owner thread. Parallel readers
 or jobs must be coordinated by the domain owner; these classes provide ownership

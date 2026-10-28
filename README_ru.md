@@ -527,6 +527,10 @@ Unity Editor generators остаются только для checked-in compiled
 - фреймворк сознательно добавляет свой runtime-слой поверх ECS, а не заменяет его
 - high-level код должен идти через `RuntimeExecutionContext` / `RS`, а low-level infrastructure всё ещё может работать с explicit realm
 - generated serialization schemas нужно держать актуальными и checked-in
+- owned schema captures и prepared установка в прежний GRC описаны в [Schema values](RuntimeObjects/Overrides/SCHEMA_VALUES.md)
+- selected-component history, immutable leases и модель бюджета описаны в [Temporal history](RuntimeObjects/Temporal/TEMPORAL_HISTORY.md)
+- независимый confirmed слой, private workspace и immutable candidates описаны в [Temporal state](RuntimeObjects/Temporal/TEMPORAL_STATE.md)
+- value-only Store publication, write admission, local cohort notifications, recovery и confirmed export описаны в [Temporal publication](RuntimeObjects/Temporal/TEMPORAL_PUBLICATION.md); structural presence restore остаётся отдельным этапом
 - persistent storage service не входит в поставку
 - Mirror-слой опционален, но при его использовании нужно соблюдать контракт snapshot/delta
 - versioning помогает с shape evolution, но migration policy всё равно должна быть продумана на уровне проекта

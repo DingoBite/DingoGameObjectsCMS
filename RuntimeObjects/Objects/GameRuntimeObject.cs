@@ -117,6 +117,21 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             return _componentsById.TryGetValue(typeId, out component);
         }
 
+        public bool TryGetComponentTypeId(Type componentType, out uint componentTypeId)
+        {
+            EnsureCache();
+            foreach (var pair in _componentsById)
+            {
+                if (pair.Value != null && pair.Value.GetType() == componentType)
+                {
+                    componentTypeId = pair.Key;
+                    return true;
+                }
+            }
+            componentTypeId = 0;
+            return false;
+        }
+
         public bool Has<T>() where T : GameRuntimeComponent
         {
             EnsureCache();
@@ -131,6 +146,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public T TakeRW<T>() where T : GameRuntimeComponent
         {
+            _runtimeStore?.RequireComponentWrite<T>(InstanceId);
             EnsureCache();
             if (!_componentsByType.TryGetValue(typeof(T), out var c) || c == null)
                 return null;
@@ -142,6 +158,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public Entity CreateEntity()
         {
+            _runtimeStore?.RequireObjectWrite(InstanceId);
+            using var mutation = _runtimeStore?.BeginStructuralMutation();
             if (_hasEntityProjection)
             {
                 if (_entity == Entity.Null)
@@ -201,6 +219,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             EntityCommandBuffer ecb,
             Entity entity)
         {
+            store?.RequireObjectWrite(InstanceId);
+            using var mutation = store?.BeginStructuralMutation();
             if (store == null)
                 throw new ArgumentNullException(nameof(store));
             if (entity == Entity.Null)
@@ -257,6 +277,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
         {
             if (component == null)
                 return;
+            _runtimeStore?.RequireComponentWrite(InstanceId, typeId);
+            using var mutation = _runtimeStore?.BeginStructuralMutation();
 
             var keyType = component.GetType();
             EnsureCache();
@@ -354,6 +376,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public bool RemoveByTypeId(uint typeId)
         {
+            _runtimeStore?.RequireComponentWrite(InstanceId, typeId);
+            using var mutation = _runtimeStore?.BeginStructuralMutation();
             EnsureCache();
 
             if (!_componentsById.TryGetValue(typeId, out var c) || c == null)
@@ -387,6 +411,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
         {
             if (_isDestroyed)
                 return;
+            _runtimeStore?.RequireObjectWrite(InstanceId);
+            using var mutation = _runtimeStore?.BeginStructuralMutation();
 
             var shouldSyncEntity = TryTakeEditingEcb(out var ecb);
             Destroy(ecb, shouldSyncEntity);
@@ -428,6 +454,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public void SetDirtyById(uint compTypeId)
         {
+            _runtimeStore?.RequireComponentWrite(InstanceId, compTypeId);
             EnsureCache();
             if (!_componentsById.ContainsKey(compTypeId))
                 throw new InvalidOperationException($"GameRuntimeObject {InstanceId} in store '{StoreId}' does not contain component type id {compTypeId}.");
@@ -446,21 +473,55 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public void ClearDirty()
         {
+            _runtimeStore?.RequireObjectWrite(InstanceId);
             _componentsChanges.Clear();
             _structureChanges.Clear();
         }
 
-        private void MarkComponentDirty<T>()
+        private void MarkComponentDirty<T>() where T : GameRuntimeComponent
         {
             if (!DirtyTraits<T>.Data)
+            {
+                _runtimeStore?.RecordComponentWrite<T>(InstanceId);
                 return;
+            }
             var compTypeId = typeof(T).GetId();
             MarkComponentDirty(compTypeId);
         }
 
         private void MarkComponentDirty(uint compTypeId)
         {
+            _runtimeStore?.RecordComponentWrite(InstanceId, compTypeId);
             _componentsChanges[compTypeId] = new ComponentDirty(compTypeId);
+        }
+
+        /// <summary>Encoder-only unbound projection. Resolved values are read data and never installed into this live object.</summary>
+        public GameRuntimeObject CreateReadProjection(Func<uint, GameRuntimeComponent, GameRuntimeComponent> resolve)
+        {
+            if (resolve == null)
+                throw new ArgumentNullException(nameof(resolve));
+            EnsureCache();
+            var projection = new GameRuntimeObject
+            {
+                Key = Key,
+                AssetGUID = AssetGUID,
+                SourceAssetKey = SourceAssetKey,
+                InstanceId = InstanceId,
+                StoreId = StoreId,
+                Realm = Realm,
+                _origin = _origin,
+                _runtimeGameAssetIdentity = _runtimeGameAssetIdentity,
+            };
+            projection.SetGuidRequired(GUID);
+            foreach (var pair in _componentsById)
+            {
+                var component = resolve(pair.Key, pair.Value);
+                if (component == null || component.GetType() != pair.Value.GetType())
+                    throw new InvalidOperationException($"Read projection has no matching component for type id {pair.Key}.");
+                projection.AddOrReplaceById(pair.Key, component);
+            }
+            projection.ClearDirty();
+            return projection;
         }
 
         private void MarkComponentStructDirty<T>(CompStructOpKind kind)

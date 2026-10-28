@@ -765,9 +765,10 @@ Notes:
 - the framework intentionally adds its own runtime layer on top of ECS instead of replacing ECS;
 - high-level code is expected to go through `RuntimeExecutionContext` / `RS`, while low-level infrastructure may still work with explicit realms;
 - generated serialization schemas must stay up to date and checked in;
-- owned schema captures and prepared in-place installation are documented in [Schema values](RuntimeObjects/Overrides/SCHEMA_VALUES.md); transactional Store restore is separate work;
+- owned schema captures and prepared in-place installation are documented in [Schema values](RuntimeObjects/Overrides/SCHEMA_VALUES.md);
 - selected-component completed history, immutable leases and declared memory budgeting are documented in [Temporal history](RuntimeObjects/Temporal/TEMPORAL_HISTORY.md);
-- independent confirmed roots, private copy-on-first-write and immutable prediction candidates are documented in [Temporal state](RuntimeObjects/Temporal/TEMPORAL_STATE.md); live Store restore/publication is separate work;
+- independent confirmed roots, private copy-on-first-write and immutable prediction candidates are documented in [Temporal state](RuntimeObjects/Temporal/TEMPORAL_STATE.md);
+- guarded value-only Store installation, explicit write admission, local cohort notifications, recovery and confirmed export reads are documented in [Temporal publication](RuntimeObjects/Temporal/TEMPORAL_PUBLICATION.md); structural presence restore remains separate;
 - a full persistence service is not included out of the box;
 - the Mirror layer is optional, but if you use it, you must respect the snapshot/delta contract;
 - versioning helps with shape evolution, but migration policy still has to be designed at the project level.

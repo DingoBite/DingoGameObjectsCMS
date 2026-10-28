@@ -23,6 +23,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         private GameRuntimeComponent _prepared;
 
         public RuntimePreparedComponentValueState State { get; private set; }
+        public long EstimatedBytes => State == RuntimePreparedComponentValueState.Ready ? _codec.EstimateSchemaValueBytes(_prepared) : throw new InvalidOperationException("Only a ready preparation owns staged values.");
 
         public RuntimePreparedComponentValue(RuntimeComponentPatchCodec codec, GameRuntimeComponent target, GameRuntimeComponent source)
         {

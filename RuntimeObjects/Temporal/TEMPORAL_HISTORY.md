@@ -1,12 +1,14 @@
 # Selected-component completed history
 
 `RuntimeTemporalHistory` owns a registration, a bounded index of completed
-captures and immutable read leases. It is the second K1 primitive. Workspace,
-confirmed ingest, restoration of structural presence and coherent Store
-publication belong to subsequent stages.
+captures and immutable read leases. It composes with independent confirmed
+ingest, private workspaces and guarded value-only Store publication. Restoration
+of structural presence remains separate.
 
-The next primitive, [confirmed roots and workspaces](TEMPORAL_STATE.md), composes
-this registration without installing intermediate values in live Stores.
+[Confirmed roots and workspaces](TEMPORAL_STATE.md) compose this registration
+without installing intermediate values in live Stores. A final immutable
+candidate enters the separate [Store publication](TEMPORAL_PUBLICATION.md)
+admission/install/undo boundary.
 
 The domain Model chooses component schemas for each domain Store, explicitly
 enrols object/component bindings, and supplies a completed boundary. No world
@@ -52,6 +54,14 @@ publication, replaced binding, active flush or retired slot during copying
 invalidates the capture. Illegal untracked writes and arbitrary custom-codec
 side effects are outside the owner's completed-boundary contract.
 
+`TryCreateState` checks that its initial capture still matches the live bindings
+and Store publication metadata. Thereafter the State uses selected binding
+write versions: an independent unselected Store flush does not invalidate the
+closed temporal operation. This differs from the complete-capture consistency
+check above. Preexisting selected dirty records make publication preparation
+`Busy` until the ordinary owner flushes them; no implicit dirty drain is added.
+Post-initialization selected write intent makes that State's binding fence stale.
+
 Each successful capture has a unique identity within its registration. A
 repeated or earlier domain boundary creates another entry without overwriting
 an immutable record. No-op boundaries are valid at an unchanged StoreRevision.
@@ -74,6 +84,14 @@ One selected Store retiring closes the whole registration and releases its
 claims in the other Stores. Old leases retain values and scalar metadata,
 without retaining live Store/GRO/GRC bindings or authority over replacements.
 Disposal also drops owner arrays and registry/Store references.
+
+Once a State supplies selected authoritative values, its Store slot also retains
+required-source markers. Unregistering that source does not make speculative
+live values authoritative again. Likewise a failed publication undo leaves
+poisoned write markers until successful explicit recovery or slot retirement.
+History/State disposal releases their resources; it is not recovery and does not
+erase these Store-owned safety markers. See
+[publication lifetime and recovery](TEMPORAL_PUBLICATION.md).
 
 ## Declared memory accounting
 
