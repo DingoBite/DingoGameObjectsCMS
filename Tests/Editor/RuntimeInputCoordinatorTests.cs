@@ -108,6 +108,23 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void RegistrationInfersItsPayloadBudgetFromTheGeneratedSchema()
+        {
+            _inputs.Dispose();
+            _schema = new RuntimeCommandSchemaRegistry();
+            _schema.Register(new RuntimeInputCoordinatorTestCodec(), 1, new string('a', 64), 4);
+            _schema.Seal();
+            _inputs = new RuntimeInputCoordinator(_schema);
+            using var registration = _inputs.Register<RuntimeInputCoordinatorTestCommand>((command, _, _) => command.Executor = () => _executed.Add(command.Value), (in RuntimeInputCoordinatorTestCommand _, in RuntimeCommandAuthority _) => RuntimeCommandRejectCode.None, new RuntimeCommandRatePolicy(100, 100));
+            var oversized = Envelope(1, Command(1));
+            oversized.Payload = new byte[5];
+            _inputs.Receive(37, oversized, Authority(37), 0, _receipts.Add, () => true);
+            Assert.That(_receipts.Single().RejectCode, Is.EqualTo(RuntimeCommandRejectCode.PayloadTooLarge));
+            Receive(2, 2, 37);
+            Assert.That(_executed, Is.EqualTo(new[] { 2 }));
+        }
+
+        [Test]
         public void ReceivedSamplesExecuteImmediatelyInOrderThroughTrustedBinding()
         {
             using var registration = Register();

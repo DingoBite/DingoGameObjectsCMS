@@ -64,7 +64,10 @@ namespace DingoGameObjectsCMS.Mirror
                     SendCheckpointChunk,
                     RuntimeSessionManifestTransportBudget.Validate,
                     RuntimeJournalTransportBudget.Fits,
-                    SendInputReceipt),
+                    SendInputReceipt,
+                    SendSessionCommandResult,
+                    SendServerCommandMessage,
+                    RuntimeServerCommandTransportBudget.Fits),
                 allocateSessionId: AllocateSessionId);
             _coordinator.ConnectionInvalidated += DisconnectInvalidatedConnection;
 
@@ -107,6 +110,7 @@ namespace DingoGameObjectsCMS.Mirror
         }
 
         public bool ForgetInput(ulong sequence) => _coordinator.ForgetInput(sequence);
+        public int SendServerCommand(GameRuntimeCommand command, uint expectedGeneration, IReadOnlyList<int> recipients) => _coordinator.SendServerCommand(command, expectedGeneration, recipients);
 
         public RuntimeNetworkTelemetrySnapshot CaptureTelemetry(bool resetWindow = false)
         {
@@ -227,7 +231,7 @@ namespace DingoGameObjectsCMS.Mirror
                 $"RECV Command connection={connection.connectionId}, type={message.Value.CommandTypeId}, "
                 + $"sequence={message.Value.ClientSequence}, generation={message.Value.ExpectedStoreGeneration}, "
                 + $"payload={message.Value.Payload?.Length ?? 0}.");
-            _coordinator.ReceiveCommand(connection.connectionId, message.Value, NetworkTime.localTime);
+            _coordinator.ReceiveCommand(connection.connectionId, message.SessionId, message.Value, NetworkTime.localTime);
         }
 
         private void OnInput(NetworkConnectionToClient connection, RtInputEnvelope message)
@@ -239,6 +243,9 @@ namespace DingoGameObjectsCMS.Mirror
         {
             RequireConnection(connectionId).Send(new RtInputReceipt { SessionId = sessionId, Value = value }, Channels.Reliable);
         }
+
+        private static void SendSessionCommandResult(int connectionId, ulong sessionId, RuntimeCommandResult result) => RequireConnection(connectionId).Send(new RtCommandResult { SessionId = sessionId, ClientSequence = result.ClientSequence, RejectCode = result.RejectCode }, Channels.Reliable);
+        private static void SendServerCommandMessage(int connectionId, ulong sessionId, RuntimeCommandEnvelope value) => RequireConnection(connectionId).Send(new RtServerCommandEnvelope { SessionId = sessionId, Value = value }, Channels.Reliable);
 
         private static ulong AllocateSessionId()
         {

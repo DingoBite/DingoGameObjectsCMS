@@ -567,12 +567,31 @@ acknowledgement of target entries before publishing their referrers.
 
 CMS Input transports typed `GameRuntimeCommand` instances containing one
 registered `ICommandLogic` component. `RuntimeCommandSchemaGenerator` generates
-canonical codecs from an explicit command profile, reusing the field layouts
+canonical codecs from a type-based command profile, reusing the field layouts
 and serializers of the Store patch generator. Command ids and catalog hashes
 are independent of the Store component ledger. Serialized fields carry only
 data; registration injects the trusted sender context, executor and completion
-token after decoding. Protocol version 5 validates `InputCatalogHash` during
+token after decoding. The protocol validates `InputCatalogHash` during
 the session handshake; both endpoints must use compatible command catalogs.
+
+Authoring declares component types and schema versions. An automatic generation
+profile takes the previous compiled generated registry as its identity ledger.
+Existing identities remain stable; removed IDs become numeric reservations and
+new types receive deterministic IDs above all active and reserved IDs. Handwritten
+gameplay components do not declare wire IDs or payload limits.
+
+The generator also computes the maximum canonical byte count for finite field
+layouts. Strings, collections and context-dependent reference layouts use the
+shared SDK ceiling. `GetTypeId(Type)` and `GetPayloadLimit(Type)` expose generated
+metadata when needed; typed Command and Input registration infer their admission
+budget from it. The packed reliable-transport limit is additionally checked at
+send time. Executable command data remains one typed component throughout the
+Model and transport path; an identical parallel intent DTO is unnecessary.
+Command schemas also accept immutable nested value structs. Generated readers
+and clones reconstruct their exact declared fields through cached field metadata
+on a boxed value, including nested structs and collection elements; they do not
+invoke domain constructors or introduce mutable wire copies. Store patch
+discovery keeps its existing mutable-field policy.
 
 `RuntimeInputCoordinator.Register<T>` owns feature admission and binding. A
 validated input executes immediately through the same `ICommandLogic` executor
@@ -610,6 +629,55 @@ by the feature; the Input layer does not infer additional gameplay mutations.
 admission and completion path. Command outcomes/journals remain independent:
 receiving an Input does not create a second event transport or a new physics
 clock, and raw held samples are not automatically recorded as replay outcomes.
+
+## Immediate typed network commands
+
+Ordinary commands and live server commands reuse `RuntimeCommandSchemaRegistry`
+and `RuntimeCommandSchemaGenerator`: one declared `ICommandLogic` component per
+command, stable numeric IDs, generated canonical field codecs, and a sealed
+catalog hash. Their components are not added to the Store state ledger. Model
+bindings, executors and execution contexts must be `[NonSerialized]`.
+
+`RuntimeTypedCommandCoordinator.Register<T>` owns the validator and server binding.
+Remote `Receive` uses the existing authenticated-session, exact-sequence,
+generation, payload-size and rate checks. `DispatchLocal` enters the same typed
+validator, binding and `ICommandLogic` executor synchronously, with `IsLocal`
+set by the SDK. Local dispatch validates the active generation and skips remote
+rate and object-membership admission; domain checks still belong to the owner.
+The trusted `RuntimeTypedCommandExecutionContext` exposes authority and request
+sequence. An executor calls `Reject(code)` when the domain operation fails.
+The final `RuntimeCommandResult` is returned immediately after execution; it
+does not acknowledge a Store flush or a published revision.
+Outbound admission is synchronous and cannot be re-entered during encoding or
+preflight. A nested typed client send returns zero before assigning a sequence;
+a nested command-bus outbound dispatch reports an admission error to its caller.
+After admission commits the sequence and pending request, synchronous output or
+result subscribers may submit the next command through the normal API.
+The actual packed reliable-message budget is checked before consuming a sequence
+or retaining a pending request; an oversized command cannot block later delivery.
+
+`RuntimeServerCommandCoordinator.Register<T>` binds the client executor for live
+server commands. `RuntimeStoreNetServer.SendServerCommand` sends reliably to the
+chosen connections that are Ready at the occurrence and allow the generation.
+Unready recipients are skipped, without buffering, journal insertion, replay or
+catch-up. Each recipient has its own ordered sequence. The client verifies the
+active session and generation and invokes `ICommandLogic` immediately; duplicate
+delivery cannot repeat an action. `ExecuteLocal` provides the explicit host-local
+path through the same binder and executor when a feature needs it.
+Server publication preflights the packed wire budget for all chosen recipients
+before consuming any sequence. Reentrant server publication returns zero accepted
+recipients immediately; it does not queue a later publication or reorder fanout.
+
+Protocol version 6 checks independent `CommandCatalogHash` and
+`ServerCommandCatalogHash` alongside the existing Input catalog. Ordinary
+requests, their results, and server commands carry the session identity. Old
+sessions cannot complete replacement requests. Disposed or replaced registration
+owners cannot begin execution. An operation already executed synchronously keeps
+its domain result even when the operation retires its registration; transport
+delivery still requires the original active session and connection. Registration leases and
+pending request correlation must be retired by their Model owner on rebinding.
+Neither contour changes ordinary `RuntimeCommandsBus` scheduling or Input
+completion, prediction and Store revision barriers.
 
 ## Command bus
 

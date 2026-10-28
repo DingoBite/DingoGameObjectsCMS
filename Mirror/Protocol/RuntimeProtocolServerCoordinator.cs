@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
@@ -23,6 +24,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Func<int, RuntimeSessionManifestSnapshot, RuntimeSessionHandshakeResult> ValidateManifest;
         public readonly Func<RuntimeCommandJournalBatch, bool> JournalBatchFitsTransport;
         public readonly Action<int, ulong, RuntimeInputReceipt> InputReceipt;
+        public readonly Action<int, ulong, RuntimeCommandResult> SessionCommandResult;
+        public readonly Action<int, ulong, RuntimeCommandEnvelope> ServerCommand;
+        public readonly RuntimeCommandTransportBudgetCheck ServerCommandFitsTransport;
 
         public RuntimeProtocolServerOutput(
             Action<int, RuntimeSessionManifestSnapshot> manifest,
@@ -37,7 +41,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<int, RuntimeCheckpointChunk> checkpointChunk = null,
             Func<int, RuntimeSessionManifestSnapshot, RuntimeSessionHandshakeResult> validateManifest = null,
             Func<RuntimeCommandJournalBatch, bool> journalBatchFitsTransport = null,
-            Action<int, ulong, RuntimeInputReceipt> inputReceipt = null)
+            Action<int, ulong, RuntimeInputReceipt> inputReceipt = null,
+            Action<int, ulong, RuntimeCommandResult> sessionCommandResult = null,
+            Action<int, ulong, RuntimeCommandEnvelope> serverCommand = null,
+            RuntimeCommandTransportBudgetCheck serverCommandFitsTransport = null)
         {
             Manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
             Reject = reject ?? throw new ArgumentNullException(nameof(reject));
@@ -52,6 +59,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             ValidateManifest = validateManifest;
             JournalBatchFitsTransport = journalBatchFitsTransport ?? (_ => true);
             InputReceipt = inputReceipt;
+            SessionCommandResult = sessionCommandResult;
+            ServerCommand = serverCommand;
+            ServerCommandFitsTransport = serverCommandFitsTransport;
             BaselineChunkPayloadBytes = baselineChunkPayloadBytes
                                         ?? throw new ArgumentNullException(
                                             nameof(baselineChunkPayloadBytes));
@@ -76,6 +86,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private ulong _nextSessionId;
         private bool _disposed;
         private bool _sessionInvalidated;
+        private bool _serverCommandPublicationInProgress;
 
         public int ConnectionCount => _connections.Count;
         public bool IsSessionInvalidated => _sessionInvalidated;
@@ -157,6 +168,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _telemetry.RemoveConnection(connectionId);
             _context.CommandRegistry?.RemoveConnection(connectionId);
             _context.Inputs?.RemoveConnection(connectionId);
+            _context.TypedCommands?.RemoveConnection(connectionId);
             ConnectionRemoved?.Invoke(connectionId);
         }
 
@@ -315,6 +327,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
             if (_disposed || _sessionInvalidated || !IsCurrentConnection(connectionId, connection))
                 return RuntimeSessionHandshakeResult.Reject(RuntimeProtocolRejectCode.SessionNotReady, "Connection ended while publishing its baseline.");
+            connection.LiveCommandsReady = true;
             ConnectionReady?.Invoke(connectionId, sessionId);
 
             return result;
@@ -632,10 +645,25 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public RuntimeCommandResult ReceiveCommand(int connectionId, in RuntimeCommandEnvelope envelope, double nowSeconds)
         {
+            return ReceiveCommand(connectionId, GetConnection(connectionId).Handshake?.SessionId ?? 0, envelope, nowSeconds);
+        }
+
+        public RuntimeCommandResult ReceiveCommand(int connectionId, ulong sessionId, in RuntimeCommandEnvelope envelope, double nowSeconds)
+        {
             ThrowIfDisposed();
             var connection = GetConnection(connectionId);
+            if (_sessionInvalidated || connection.Handshake?.CanCreateReplica != true || sessionId == 0 || connection.Handshake.SessionId != sessionId)
+            {
+                var rejected = new RuntimeCommandResult(envelope.ClientSequence, RuntimeCommandRejectCode.SessionNotReady);
+                if (_output.SessionCommandResult != null)
+                    _output.SessionCommandResult(connectionId, sessionId, rejected);
+                else
+                    _output.CommandResult(connectionId, rejected);
+                return rejected;
+            }
+            bool Current() => !_disposed && !_sessionInvalidated && IsCurrentConnection(connectionId, connection) && connection.Handshake?.CanCreateReplica == true && connection.Handshake.SessionId == sessionId;
             RuntimeCommandResult result;
-            if (_context.CommandRegistry == null)
+            if (_context.CommandRegistry == null && _context.TypedCommands == null)
             {
                 result = new RuntimeCommandResult(envelope.ClientSequence, RuntimeCommandRejectCode.UnknownCommand);
             }
@@ -646,11 +674,70 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     connection.Handshake?.CanCreateReplica == true,
                     generation => AllowsGeneration(connection, generation),
                     objectMembershipValidator: target => IsAcknowledged(connection, target));
-                result = _context.CommandRegistry.Dispatch(envelope, authority, nowSeconds);
+                result = _context.TypedCommands != null ? _context.TypedCommands.Receive(envelope, authority, nowSeconds, Current) : _context.CommandRegistry.Dispatch(envelope, authority, nowSeconds);
             }
 
-            _output.CommandResult(connectionId, result);
+            if (Current())
+            {
+                if (_output.SessionCommandResult != null)
+                    _output.SessionCommandResult(connectionId, sessionId, result);
+                else
+                    _output.CommandResult(connectionId, result);
+            }
             return result;
+        }
+
+        public int SendServerCommand(GameRuntimeCommand command, uint expectedGeneration, IReadOnlyList<int> recipients)
+        {
+            if (_serverCommandPublicationInProgress)
+                return 0;
+            _serverCommandPublicationInProgress = true;
+            try
+            {
+                return SendServerCommandCore(command, expectedGeneration, recipients);
+            }
+            finally
+            {
+                _serverCommandPublicationInProgress = false;
+            }
+        }
+
+        private int SendServerCommandCore(GameRuntimeCommand command, uint expectedGeneration, IReadOnlyList<int> recipients)
+        {
+            if (_disposed || _sessionInvalidated || _context.ServerCommandSchema == null || _output.ServerCommand == null || recipients == null)
+                return 0;
+            var ready = new List<(int Id, ConnectionState State, ulong Session)>();
+            var seen = new HashSet<int>();
+            foreach (var id in recipients)
+            {
+                if (seen.Add(id) && _connections.TryGetValue(id, out var connection) && connection.LiveCommandsReady && connection.Handshake?.CanCreateReplica == true && AllowsGeneration(connection, expectedGeneration))
+                    ready.Add((id, connection, connection.Handshake.SessionId));
+            }
+            if (ready.Count == 0)
+                return 0;
+            var payload = _context.ServerCommandSchema.Encode(command, RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Server), out var type);
+            if (payload.Length > RuntimeProtocol.MAX_SERVER_COMMAND_BYTES)
+                throw new InvalidOperationException("Server command exceeds the reliable command payload limit.");
+            foreach (var target in ready)
+            {
+                if (target.State.ServerCommandSequence == ulong.MaxValue)
+                    throw new InvalidOperationException("Server command sequence is exhausted.");
+                var candidate = new RuntimeCommandEnvelope { CommandTypeId = type, ClientSequence = target.State.ServerCommandSequence + 1, ExpectedStoreGeneration = expectedGeneration, Payload = payload };
+                if (_output.ServerCommandFitsTransport?.Invoke(target.Session, candidate) == false)
+                    return 0;
+            }
+            var sent = 0;
+            foreach (var target in ready)
+            {
+                if (_disposed || _sessionInvalidated || !IsCurrentConnection(target.Id, target.State) || !target.State.LiveCommandsReady || target.State.Handshake?.CanCreateReplica != true || target.State.Handshake.SessionId != target.Session || !AllowsGeneration(target.State, expectedGeneration))
+                    continue;
+                if (target.State.ServerCommandSequence == ulong.MaxValue)
+                    throw new InvalidOperationException("Server command sequence is exhausted.");
+                var envelope = new RuntimeCommandEnvelope { CommandTypeId = type, ClientSequence = ++target.State.ServerCommandSequence, ExpectedStoreGeneration = expectedGeneration, Payload = payload };
+                _output.ServerCommand(target.Id, target.Session, envelope);
+                sent++;
+            }
+            return sent;
         }
 
         public void ReceiveInput(int connectionId, ulong sessionId, in RuntimeCommandEnvelope envelope, double nowSeconds)
@@ -1681,6 +1768,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             public RuntimeCheckpointBoundary? CheckpointBoundary;
             public RuntimeRecoveryCheckpoint RecoveryCheckpoint;
             public ulong JournalSendCursor;
+            public ulong ServerCommandSequence;
+            public bool LiveCommandsReady;
         }
 
         private class ConnectionStoreState

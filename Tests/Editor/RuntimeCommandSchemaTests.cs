@@ -51,6 +51,83 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void Execute(GameRuntimeCommand command) { }
     }
 
+    [Serializable, Preserve]
+    public class RuntimeCommandSchemaVariableTestCommand : GameRuntimeComponent, ICommandLogic
+    {
+        public string Text;
+        public int[] Values;
+        [NonSerialized] public Action Executor;
+        public void Execute(GameRuntimeCommand command) => Executor?.Invoke();
+    }
+
+    [Serializable, Preserve]
+    public readonly struct RuntimeCommandSchemaReadonlyLeaf
+    {
+        public readonly int Count;
+        public readonly ulong Sequence;
+        public readonly bool Enabled;
+        public RuntimeCommandSchemaReadonlyLeaf(int count, ulong sequence, bool enabled) { Count = count; Sequence = sequence; Enabled = enabled; }
+    }
+
+    [Serializable, Preserve]
+    public readonly struct RuntimeCommandSchemaReadonlyResult
+    {
+        public readonly RuntimeCommandSchemaReadonlyLeaf Leaf;
+        public readonly ushort Tag;
+        public RuntimeCommandSchemaReadonlyResult(RuntimeCommandSchemaReadonlyLeaf leaf, ushort tag) { Leaf = leaf; Tag = tag; }
+    }
+
+    [Serializable, Preserve]
+    public readonly struct RuntimeCommandSchemaReadonlyRows
+    {
+        public readonly RuntimeCommandSchemaReadonlyResult[] Rows;
+        public readonly string Label;
+        public RuntimeCommandSchemaReadonlyRows(RuntimeCommandSchemaReadonlyResult[] rows, string label) { Rows = rows; Label = label; }
+    }
+
+    [Serializable, Preserve]
+    public class RuntimeCommandSchemaReadonlyResultCommand : GameRuntimeComponent, ICommandLogic
+    {
+        public RuntimeCommandSchemaReadonlyResult Result;
+        public void Execute(GameRuntimeCommand command) { }
+    }
+
+    [Serializable, Preserve]
+    public class RuntimeCommandSchemaReadonlyRowsCommand : GameRuntimeComponent, ICommandLogic
+    {
+        public RuntimeCommandSchemaReadonlyRows Result;
+        public void Execute(GameRuntimeCommand command) { }
+    }
+
+    [Serializable, Preserve]
+    public class RuntimeCommandSchemaReadonlyComponentCommand : GameRuntimeComponent, ICommandLogic
+    {
+        public readonly int Value;
+        public void Execute(GameRuntimeCommand command) { }
+    }
+
+    public class RuntimeCommandSchemaFloatTestCodec : RuntimeComponentPatchCodec<RuntimeCommandSchemaFloatTestCommand>
+    {
+        public override uint FieldCount => 1;
+        public RuntimeCommandSchemaFloatTestCodec(uint id) : base(id) { }
+        protected override RuntimeCommandSchemaFloatTestCommand CloneTyped(RuntimeCommandSchemaFloatTestCommand value) => new() { Value = value.Value };
+        protected override void WriteCanonicalTyped(CanonicalPatchBinaryWriter writer, RuntimeCommandSchemaFloatTestCommand value, RuntimePatchCodecContext context) => writer.WriteSingle(value.Value);
+        protected override RuntimeCommandSchemaFloatTestCommand ReadCanonicalTyped(CanonicalPatchBinaryReader reader, RuntimePatchCodecContext context) => new() { Value = reader.ReadSingle() };
+        protected override void CollectFieldPatchesTyped(RuntimeCommandSchemaFloatTestCommand baseline, RuntimeCommandSchemaFloatTestCommand current, List<FieldPatch> fields, RuntimePatchCodecContext context) => throw new NotSupportedException();
+        protected override void ApplyFieldPatchTyped(RuntimeCommandSchemaFloatTestCommand target, FieldPatch patch, RuntimePatchCodecContext context) => throw new NotSupportedException();
+    }
+
+    public class RuntimeCommandSchemaOtherTestCodec : RuntimeComponentPatchCodec<RuntimeCommandSchemaOtherTestCommand>
+    {
+        public override uint FieldCount => 1;
+        public RuntimeCommandSchemaOtherTestCodec(uint id) : base(id) { }
+        protected override RuntimeCommandSchemaOtherTestCommand CloneTyped(RuntimeCommandSchemaOtherTestCommand value) => new() { Value = value.Value };
+        protected override void WriteCanonicalTyped(CanonicalPatchBinaryWriter writer, RuntimeCommandSchemaOtherTestCommand value, RuntimePatchCodecContext context) => writer.WriteInt32(value.Value);
+        protected override RuntimeCommandSchemaOtherTestCommand ReadCanonicalTyped(CanonicalPatchBinaryReader reader, RuntimePatchCodecContext context) => new() { Value = reader.ReadInt32() };
+        protected override void CollectFieldPatchesTyped(RuntimeCommandSchemaOtherTestCommand baseline, RuntimeCommandSchemaOtherTestCommand current, List<FieldPatch> fields, RuntimePatchCodecContext context) => throw new NotSupportedException();
+        protected override void ApplyFieldPatchTyped(RuntimeCommandSchemaOtherTestCommand target, FieldPatch patch, RuntimePatchCodecContext context) => throw new NotSupportedException();
+    }
+
     public class RuntimeCommandSchemaTestContext : RuntimePatchCodecContext
     {
         public int Writes, Reads;
@@ -286,6 +363,128 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(RuntimeCommandSchemaGenerator.GenerateAndWrite(profile), Is.True);
             Assert.That(RuntimeCommandSchemaGenerator.AreOutputsCurrent(profile), Is.True);
         }
+
+        [Test]
+        public void AutomaticGenerationPreservesExistingIdentitiesAcrossOrderingAndAppendsAfterTheLedger()
+        {
+            var previous = new RuntimeCommandSchemaRegistry();
+            previous.Register(new RuntimeCommandSchemaFloatTestCodec(7), 1, _layoutHash);
+            previous.Reserve(9);
+            previous.Seal();
+            var first = new RuntimeCommandSchemaDeclaration(typeof(RuntimeCommandSchemaFloatTestCommand));
+            var second = new RuntimeCommandSchemaDeclaration(typeof(RuntimeCommandSchemaOtherTestCommand));
+            var source = RuntimeCommandSchemaGenerator.Generate(AutoProfile(previous, first, second));
+            Assert.That(source, Is.EqualTo(RuntimeCommandSchemaGenerator.Generate(AutoProfile(previous, second, first))));
+            Assert.That(source, Does.Contain("GeneratedCommands_CommandCodec_7() : base(7u)"));
+            Assert.That(source, Does.Contain("GeneratedCommands_CommandCodec_10() : base(10u)"));
+            Assert.That(source, Does.Contain("registry.Reserve(9u);"));
+            var updated = new RuntimeCommandSchemaRegistry();
+            updated.Register(new RuntimeCommandSchemaFloatTestCodec(7), 1, _layoutHash, 4);
+            updated.Register(new RuntimeCommandSchemaOtherTestCodec(10), 1, _layoutHash, 4);
+            updated.Reserve(9);
+            updated.Seal();
+            var appended = RuntimeCommandSchemaGenerator.Generate(AutoProfile(updated, second, new RuntimeCommandSchemaDeclaration(typeof(RuntimeCommandSchemaVariableTestCommand)), first));
+            Assert.That(appended, Does.Contain("GeneratedCommands_CommandCodec_7() : base(7u)"));
+            Assert.That(appended, Does.Contain("GeneratedCommands_CommandCodec_10() : base(10u)"));
+            Assert.That(appended, Does.Contain("GeneratedCommands_CommandCodec_11() : base(11u)"));
+        }
+
+        [Test]
+        public void AutomaticGenerationReservesRemovedIdentitiesAndNeverReusesAReservation()
+        {
+            var previous = new RuntimeCommandSchemaRegistry();
+            previous.Register(new RuntimeCommandSchemaFloatTestCodec(7), 1, _layoutHash);
+            previous.Reserve(9);
+            previous.Seal();
+            var source = RuntimeCommandSchemaGenerator.Generate(AutoProfile(previous, new RuntimeCommandSchemaDeclaration(typeof(RuntimeCommandSchemaOtherTestCommand))));
+            Assert.That(source, Does.Contain("registry.Reserve(7u);"));
+            Assert.That(source, Does.Contain("registry.Reserve(9u);"));
+            Assert.That(source, Does.Not.Contain("GeneratedCommands_CommandCodec_7"));
+            Assert.That(source, Does.Contain("GeneratedCommands_CommandCodec_10() : base(10u)"));
+            var removed = new RuntimeCommandSchemaRegistry();
+            removed.Reserve(7);
+            removed.Reserve(9);
+            removed.Seal();
+            var reintroduced = RuntimeCommandSchemaGenerator.Generate(AutoProfile(removed, new RuntimeCommandSchemaDeclaration(typeof(RuntimeCommandSchemaFloatTestCommand))));
+            Assert.That(reintroduced, Does.Contain("GeneratedCommands_CommandCodec_10() : base(10u)"));
+            Assert.That(reintroduced, Does.Not.Contain("GeneratedCommands_CommandCodec_7"));
+        }
+
+        [Test]
+        public void EmptyAutomaticLedgerAllocatesDeterministicallyAndRejectsMixedOrExhaustedIdentities()
+        {
+            var empty = RuntimeCommandSchemaRegistry.CreateEmptySealed();
+            var first = new RuntimeCommandSchemaDeclaration(typeof(RuntimeCommandSchemaFloatTestCommand));
+            var second = new RuntimeCommandSchemaDeclaration(typeof(RuntimeCommandSchemaOtherTestCommand));
+            var source = RuntimeCommandSchemaGenerator.Generate(AutoProfile(empty, second, first));
+            Assert.That(source, Is.EqualTo(RuntimeCommandSchemaGenerator.Generate(AutoProfile(empty, first, second))));
+            Assert.That(source, Does.Contain("GeneratedCommands_CommandCodec_1() : base(1u)"));
+            Assert.That(source, Does.Contain("GeneratedCommands_CommandCodec_2() : base(2u)"));
+            Assert.Throws<InvalidOperationException>(() => RuntimeCommandSchemaGenerator.Generate(AutoProfile(empty, new RuntimeCommandSchemaDeclaration(1, typeof(RuntimeCommandSchemaFloatTestCommand)))));
+            Assert.Throws<InvalidOperationException>(() => RuntimeCommandSchemaGenerator.Generate(Profile(first)));
+            var exhausted = new RuntimeCommandSchemaRegistry();
+            exhausted.Register(new RuntimeCommandSchemaFloatTestCodec(uint.MaxValue), 1, _layoutHash);
+            exhausted.Seal();
+            Assert.Throws<InvalidOperationException>(() => RuntimeCommandSchemaGenerator.Generate(AutoProfile(exhausted, first, second)));
+        }
+
+        [Test]
+        public void GeneratedCanonicalBudgetsUseFiniteSizesAndSharedVariableCeilingWithoutChangingWireIdentity()
+        {
+            var finite = RuntimeCommandSchemaGenerator.Generate(Profile(new RuntimeCommandSchemaDeclaration(7, typeof(RuntimeCommandSchemaFloatTestCommand))));
+            var variable = RuntimeCommandSchemaGenerator.Generate(Profile(new RuntimeCommandSchemaDeclaration(8, typeof(RuntimeCommandSchemaVariableTestCommand))));
+            Assert.That(finite, Does.Contain("COMMAND_7_LAYOUT_HASH, 4);"));
+            Assert.That(variable, Does.Contain("COMMAND_8_LAYOUT_HASH, -1);"));
+            var old = new RuntimeCommandSchemaRegistry();
+            old.Register(new RuntimeCommandSchemaFloatTestCodec(7), 1, _layoutHash);
+            old.Seal();
+            var generated = new RuntimeCommandSchemaRegistry();
+            generated.Register(new RuntimeCommandSchemaFloatTestCodec(7), 1, _layoutHash, 4);
+            generated.Seal();
+            Assert.That(generated.GetTypeId(typeof(RuntimeCommandSchemaFloatTestCommand)), Is.EqualTo(7));
+            Assert.That(generated.GetMaximumCanonicalBytes(typeof(RuntimeCommandSchemaFloatTestCommand)), Is.EqualTo(4));
+            Assert.That(generated.GetPayloadLimit(typeof(RuntimeCommandSchemaFloatTestCommand)), Is.EqualTo(4));
+            Assert.That(old.GetMaximumCanonicalBytes(typeof(RuntimeCommandSchemaFloatTestCommand)), Is.EqualTo(-1));
+            Assert.That(old.GetPayloadLimit(7), Is.EqualTo(RuntimeCommandSchemaRegistry.MAX_COMMAND_PAYLOAD_BYTES));
+            Assert.That(generated.CatalogHash, Is.EqualTo(old.CatalogHash), "Admission metadata must not invalidate the compiled ledger factory used for regeneration.");
+            var command = new GameRuntimeCommand();
+            command.AddOrReplace(new RuntimeCommandSchemaFloatTestCommand { Value = 2.5f });
+            var context = new RuntimeCommandSchemaTestContext();
+            Assert.That(generated.Encode(command, context, out _).Length, Is.EqualTo(4));
+            Assert.Throws<FormatException>(() => generated.Decode(7, new byte[5], context));
+            Assert.Throws<InvalidOperationException>(() => generated.Reserve(8));
+        }
+
+        [Test]
+        public void CommandGenerationReconstructsReadonlyNestedValuesWithoutChangingStoreDiscoveryPolicy()
+        {
+            Assert.Throws<InvalidOperationException>(() => RuntimePatchSchemaDiscovery.DescribeComponent(typeof(RuntimeCommandSchemaReadonlyResultCommand), 7));
+            var descriptor = RuntimePatchSchemaDiscovery.DescribeComponent(typeof(RuntimeCommandSchemaReadonlyResultCommand), 7, allowReadonlyValueFields: true);
+            Assert.That(descriptor.Fields.Count, Is.EqualTo(1));
+            var source = RuntimeCommandSchemaGenerator.Generate(Profile(new RuntimeCommandSchemaDeclaration(7, typeof(RuntimeCommandSchemaReadonlyResultCommand))));
+            Assert.That(source, Does.Contain("COMMAND_7_LAYOUT_HASH, 17);"));
+            Assert.That(source, Does.Contain("private static readonly FieldInfo BOXED_FIELD_"));
+            Assert.That(source, Does.Contain(".SetValue(boxed"));
+            Assert.That(source, Does.Contain(".GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeCommandSchemaReadonlyLeaf.@Count))"));
+            Assert.That(source, Does.Not.Match(@"value\.@Leaf\.@Count\s*=(?!=)"));
+            Assert.That(source, Does.Not.Match(@"result\.@Leaf\.@Count\s*=(?!=)"));
+            Assert.Throws<InvalidOperationException>(() => RuntimeCommandSchemaGenerator.Generate(Profile(new RuntimeCommandSchemaDeclaration(8, typeof(RuntimeCommandSchemaReadonlyComponentCommand)))));
+        }
+
+        [Test]
+        public void CommandGenerationKeepsReadonlyCollectionValuesAndCloneDataWithoutMutableWireDuplicates()
+        {
+            var source = RuntimeCommandSchemaGenerator.Generate(Profile(new RuntimeCommandSchemaDeclaration(7, typeof(RuntimeCommandSchemaReadonlyRowsCommand))));
+            Assert.That(source, Does.Contain("COMMAND_7_LAYOUT_HASH, -1);"));
+            Assert.That(source, Does.Contain("new global::DingoGameObjectsCMS.Tests.Editor.RuntimeCommandSchemaReadonlyResult["));
+            Assert.That(source, Does.Contain(".GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeCommandSchemaReadonlyRows.@Rows))"));
+            Assert.That(source, Does.Contain(".GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeCommandSchemaReadonlyLeaf.@Sequence))"));
+            Assert.That(source, Does.Contain(".SetValue(boxed"));
+            Assert.That(source, Does.Not.Match(@"value\.@Rows\s*=(?!=)"));
+            Assert.That(source, Does.Not.Match(@"result\.@Rows\s*=(?!=)"));
+        }
+
+        private RuntimeCommandSchemaGenerationProfile AutoProfile(RuntimeCommandSchemaRegistry previous, params RuntimeCommandSchemaDeclaration[] declarations) => new(_output, "CommandSchemaFixtures", "GeneratedCommands", () => previous, declarations);
 
         private RuntimeCommandSchemaRegistry CreateRegistry()
         {

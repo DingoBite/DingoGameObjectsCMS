@@ -119,6 +119,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new ArgumentException("Input command schema must be sealed before use.", nameof(schema));
         }
 
+        public IDisposable Register<T>(Action<T, RuntimeInputExecutionContext, RuntimeInputCompletion> binder, RuntimeCommandValidator<T> validator, RuntimeCommandRatePolicy ratePolicy) where T : GameRuntimeComponent, ICommandLogic
+        {
+            return Register(binder, validator, Schema.GetPayloadLimit(typeof(T)), ratePolicy);
+        }
+
         public IDisposable Register<T>(Action<T, RuntimeInputExecutionContext, RuntimeInputCompletion> binder, RuntimeCommandValidator<T> validator, int payloadLimit, RuntimeCommandRatePolicy ratePolicy) where T : GameRuntimeComponent, ICommandLogic
         {
             if (_disposed)

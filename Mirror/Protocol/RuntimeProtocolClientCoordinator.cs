@@ -20,6 +20,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Action<RuntimeCommandEnvelope> Command;
         public readonly Action<RtCommandJournalResyncData> JournalResync;
         public readonly Action<ulong, RuntimeCommandEnvelope> Input;
+        public readonly Action<ulong, RuntimeCommandEnvelope> SessionCommand;
+        public readonly RuntimeCommandTransportBudgetCheck CommandFitsTransport;
 
         public RuntimeProtocolClientOutput(
             Action<RuntimeSessionDescriptor, ulong> hello,
@@ -29,7 +31,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<RtStoreResyncData> resync,
             Action<RuntimeCommandEnvelope> command,
             Action<RtCommandJournalResyncData> journalResync = null,
-            Action<ulong, RuntimeCommandEnvelope> input = null)
+            Action<ulong, RuntimeCommandEnvelope> input = null,
+            Action<ulong, RuntimeCommandEnvelope> sessionCommand = null,
+            RuntimeCommandTransportBudgetCheck commandFitsTransport = null)
         {
             Hello = hello ?? throw new ArgumentNullException(nameof(hello));
             Ready = ready ?? throw new ArgumentNullException(nameof(ready));
@@ -39,6 +43,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Command = command ?? throw new ArgumentNullException(nameof(command));
             JournalResync = journalResync;
             Input = input;
+            SessionCommand = sessionCommand;
+            CommandFitsTransport = commandFitsTransport;
         }
     }
 
@@ -62,6 +68,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private readonly List<RuntimeCommandJournalBatch> _pendingJournalBatches = new();
         private readonly RuntimeCheckpointChunkAssembler _checkpointAssembler = new();
         private ulong _nextCommandSequence;
+        private ulong _lastServerCommandSequence;
+        private readonly HashSet<ulong> _pendingCommands = new();
         private ulong _nextInputSequence;
         private ulong _inputCommittedThrough;
         private readonly HashSet<ulong> _pendingInputs = new();
@@ -79,6 +87,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private bool _initialPublicationComplete;
         private int _initialPublicationFailureCount;
         private bool _disposed;
+        private bool _commandAdmissionInProgress;
 
         public event Action<RuntimeCommandResult> CommandResultReceived;
         public event Action<RuntimeInputReceipt> InputReceiptReceived;
@@ -201,6 +210,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
             _initialStores.Clear();
             _pendingInputs.Clear();
+            _pendingCommands.Clear();
+            _nextCommandSequence = 0;
+            _lastServerCommandSequence = 0;
             _nextInputSequence = 0;
             _inputCommittedThrough = 0;
             _pendingJournalBatches.Clear();
@@ -426,6 +438,83 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             CommandResultReceived?.Invoke(result);
         }
 
+        public bool ReceiveCommandResult(ulong sessionId, in RuntimeCommandResult result)
+        {
+            if (_disposed || sessionId == 0 || sessionId != SessionId || !_initialPublicationComplete || !_pendingCommands.Contains(result.ClientSequence) || !Enum.IsDefined(typeof(RuntimeCommandRejectCode), result.RejectCode))
+                return false;
+            _pendingCommands.Remove(result.ClientSequence);
+            CommandResultReceived?.Invoke(result);
+            return true;
+        }
+
+        public ulong SendCommand(GameRuntimeCommand command, uint expectedGeneration)
+        {
+            if (_commandAdmissionInProgress)
+                return 0;
+            _commandAdmissionInProgress = true;
+            try
+            {
+                return SendCommandCore(command, expectedGeneration);
+            }
+            finally
+            {
+                _commandAdmissionInProgress = false;
+            }
+        }
+
+        private ulong SendCommandCore(GameRuntimeCommand command, uint expectedGeneration)
+        {
+            if (_disposed || !_initialPublicationComplete || _handshake.State != RuntimeSessionHandshakeState.Ready || _context.CommandSchema == null)
+                return 0;
+            var allowed = false;
+            foreach (var store in _handshake.Manifest.Stores)
+            {
+                if (store.StoreGeneration == expectedGeneration)
+                    allowed = true;
+            }
+            if (!allowed || expectedGeneration == 0)
+                return 0;
+            if (_nextCommandSequence == ulong.MaxValue)
+                throw new InvalidOperationException("Protocol client command sequence is exhausted.");
+            var sessionId = SessionId;
+            var payload = _context.CommandSchema.Encode(command, RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Client), out var type);
+            if (_disposed || !_initialPublicationComplete || SessionId != sessionId || _handshake.State != RuntimeSessionHandshakeState.Ready)
+                return 0;
+            var sequence = _nextCommandSequence + 1;
+            var envelope = new RuntimeCommandEnvelope { CommandTypeId = type, ClientSequence = sequence, ExpectedStoreGeneration = expectedGeneration, Payload = payload };
+            if (_output.CommandFitsTransport?.Invoke(sessionId, envelope) == false || _disposed || !_initialPublicationComplete || SessionId != sessionId || _handshake.State != RuntimeSessionHandshakeState.Ready)
+                return 0;
+            _nextCommandSequence = sequence;
+            _pendingCommands.Add(sequence);
+            _commandAdmissionInProgress = false;
+            if (_output.SessionCommand != null)
+                _output.SessionCommand(sessionId, envelope);
+            else
+                _output.Command(envelope);
+            return sequence;
+        }
+
+        public bool ForgetCommand(ulong sequence) => _pendingCommands.Remove(sequence);
+
+        public bool ReceiveServerCommand(ulong sessionId, in RuntimeCommandEnvelope envelope)
+        {
+            if (_disposed || sessionId == 0 || sessionId != SessionId || _handshake.State != RuntimeSessionHandshakeState.Ready || _context.ServerCommands == null || envelope.ClientSequence == 0 || envelope.ClientSequence != _lastServerCommandSequence + 1)
+                return false;
+            _lastServerCommandSequence = envelope.ClientSequence;
+            var allowed = false;
+            foreach (var store in _handshake.Manifest.Stores)
+            {
+                if (store.StoreGeneration == envelope.ExpectedStoreGeneration)
+                    allowed = true;
+            }
+            if (!allowed)
+                return false;
+            if (!_initialPublicationComplete)
+                return false;
+            bool Current() => !_disposed && _initialPublicationComplete && SessionId == sessionId && _handshake.State == RuntimeSessionHandshakeState.Ready;
+            return _context.ServerCommands.Receive(envelope, Current);
+        }
+
         public ulong SendInput(GameRuntimeCommand command, uint expectedGeneration)
         {
             if (_disposed || !_initialPublicationComplete || _handshake.State != RuntimeSessionHandshakeState.Ready || _context.InputSchema == null || _output.Input == null)
@@ -635,6 +724,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _initialStores.Clear();
             _receivers.Clear();
             _pendingInputs.Clear();
+            _pendingCommands.Clear();
             _pendingJournalBatches.Clear();
             _journalReceiver = null;
             _initialRecoveryCheckpoint = null;
@@ -938,6 +1028,21 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             GameRuntimeCommand command,
             in RuntimeExecutionState authority)
         {
+            if (_commandAdmissionInProgress)
+                throw new InvalidOperationException("Remote command admission cannot be re-entered.");
+            _commandAdmissionInProgress = true;
+            try
+            {
+                DispatchOutboundCommandCore(command, authority);
+            }
+            finally
+            {
+                _commandAdmissionInProgress = false;
+            }
+        }
+
+        private void DispatchOutboundCommandCore(GameRuntimeCommand command, in RuntimeExecutionState authority)
+        {
             if (!_initialPublicationComplete || _handshake.State != RuntimeSessionHandshakeState.Ready)
                 throw new InvalidOperationException("Remote command cannot be sent before protocol replica readiness.");
             if (_context.CommandEncoder == null)
@@ -946,8 +1051,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new InvalidOperationException("Protocol client command sequence is exhausted.");
 
             var sequence = _nextCommandSequence + 1;
+            var sessionId = SessionId;
             if (!_context.CommandEncoder(command, in authority, sequence, out var envelope))
                 throw new InvalidOperationException($"No protocol typed command mapping exists for '{command.GetType().FullName}'.");
+            if (_disposed || !_initialPublicationComplete || SessionId != sessionId || _handshake.State != RuntimeSessionHandshakeState.Ready)
+                return;
             if (envelope.ClientSequence != sequence
                 || envelope.CommandTypeId == 0
                 || envelope.ExpectedStoreGeneration == 0)
@@ -966,9 +1074,18 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             }
             if (!generationAllowed)
                 throw new InvalidOperationException($"Typed command references generation {envelope.ExpectedStoreGeneration} outside the session manifest.");
+            if (_output.CommandFitsTransport?.Invoke(sessionId, envelope) == false)
+                throw new InvalidOperationException("Remote command does not fit the reliable transport budget.");
+            if (_disposed || !_initialPublicationComplete || SessionId != sessionId || _handshake.State != RuntimeSessionHandshakeState.Ready)
+                return;
 
             _nextCommandSequence = sequence;
-            _output.Command(envelope);
+            _pendingCommands.Add(sequence);
+            _commandAdmissionInProgress = false;
+            if (_output.SessionCommand != null)
+                _output.SessionCommand(sessionId, envelope);
+            else
+                _output.Command(envelope);
         }
 
         private void ProcessReceiveResult(

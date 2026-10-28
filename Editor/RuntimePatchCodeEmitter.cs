@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using UnityEngine;
@@ -214,6 +215,16 @@ namespace DingoGameObjectsCMS.Editor
             codecClassName = RuntimeGeneratedCodeNames.RequireIdentifier(codecClassName, nameof(codecClassName));
             var componentType = TypeName(component.RuntimeType);
             builder.Open($"public class {codecClassName} : RuntimeComponentPatchCodec<{componentType}>");
+            var boxedFields = new HashSet<FieldInfo>();
+            foreach (var field in component.Fields)
+            {
+                CollectBoxedStructFields(field.ValueType, boxedFields);
+            }
+            foreach (var field in boxedFields.OrderBy(value => value.DeclaringType.FullName, StringComparer.Ordinal).ThenBy(value => value.Name, StringComparer.Ordinal))
+            {
+                var declaringType = TypeName(field.DeclaringType);
+                builder.Line($"private static readonly FieldInfo {BoxedMemberFieldName(field)} = typeof({declaringType}).GetField(nameof({declaringType}.{FieldAccess(field.Name)}));");
+            }
             for (var i = 0; i < component.Fields.Count; i++)
             {
                 var field = component.Fields[i];
@@ -507,6 +518,21 @@ namespace DingoGameObjectsCMS.Editor
         {
             if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
             {
+                if (descriptor.Members.Any(member => member.Field.IsInitOnly))
+                {
+                    var boxIndex = temporaryIndex++;
+                    builder.Line($"object boxed{boxIndex} = default({TypeName(descriptor.RuntimeType)});");
+                    foreach (var member in descriptor.Members)
+                    {
+                        var memberIndex = temporaryIndex++;
+                        var value = $"member{memberIndex}";
+                        builder.Line($"var {value} = default({TypeName(member.ValueType.RuntimeType)});");
+                        EmitReadAssignments(builder, member.ValueType, value, ref temporaryIndex);
+                        builder.Line($"{BoxedMemberFieldName(member.Field)}.SetValue(boxed{boxIndex}, {value});");
+                    }
+                    builder.Line($"{target} = ({TypeName(descriptor.RuntimeType)})boxed{boxIndex};");
+                    return;
+                }
                 for (var i = 0; i < descriptor.Members.Count; i++)
                 {
                     var member = descriptor.Members[i];
@@ -545,6 +571,21 @@ namespace DingoGameObjectsCMS.Editor
         {
             if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
             {
+                if (descriptor.Members.Any(member => member.Field.IsInitOnly))
+                {
+                    var boxIndex = temporaryIndex++;
+                    builder.Line($"object boxed{boxIndex} = default({TypeName(descriptor.RuntimeType)});");
+                    foreach (var member in descriptor.Members)
+                    {
+                        var memberIndex = temporaryIndex++;
+                        var value = $"member{memberIndex}";
+                        builder.Line($"var {value} = default({TypeName(member.ValueType.RuntimeType)});");
+                        EmitCloneAssignments(builder, member.ValueType, value, $"{source}.{FieldAccess(member.Field.Name)}", ref temporaryIndex);
+                        builder.Line($"{BoxedMemberFieldName(member.Field)}.SetValue(boxed{boxIndex}, {value});");
+                    }
+                    builder.Line($"{target} = ({TypeName(descriptor.RuntimeType)})boxed{boxIndex};");
+                    return;
+                }
                 for (var i = 0; i < descriptor.Members.Count; i++)
                 {
                     var member = descriptor.Members[i];
@@ -860,6 +901,24 @@ namespace DingoGameObjectsCMS.Editor
                 throw new InvalidOperationException($"Runtime patch type '{type}' has no full name.");
             return "global::" + name.Replace('+', '.');
         }
+
+        private static void CollectBoxedStructFields(RuntimePatchGeneratedTypeDescriptor descriptor, HashSet<FieldInfo> fields)
+        {
+            if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
+            {
+                var requiresBox = descriptor.Members.Any(member => member.Field.IsInitOnly);
+                foreach (var member in descriptor.Members)
+                {
+                    if (requiresBox)
+                        fields.Add(member.Field);
+                    CollectBoxedStructFields(member.ValueType, fields);
+                }
+            }
+            if (descriptor.ElementType != null)
+                CollectBoxedStructFields(descriptor.ElementType, fields);
+        }
+
+        private static string BoxedMemberFieldName(FieldInfo field) => "BOXED_FIELD_" + Hash128.Compute(field.DeclaringType.AssemblyQualifiedName + ":" + field.Name);
 
         private static string CodecClassName(RuntimePatchGeneratedComponentDescriptor component)
         {

@@ -7,6 +7,30 @@ using UnityEngine.Scripting;
 
 namespace DingoGameObjectsCMS.Mirror.Protocol
 {
+    public static class RuntimeCommandTransportBudget
+    {
+        public static bool Fits(ulong sessionId, in RuntimeCommandEnvelope envelope) => Fits(sessionId, envelope, NetworkMessages.MaxMessageSize(Channels.Reliable));
+
+        public static bool Fits(ulong sessionId, in RuntimeCommandEnvelope envelope, int maxPackedBytes)
+        {
+            using var writer = NetworkWriterPool.Get();
+            NetworkMessages.Pack(new RtCommandEnvelope { SessionId = sessionId, Value = envelope }, writer);
+            return writer.Position <= maxPackedBytes;
+        }
+    }
+
+    public static class RuntimeServerCommandTransportBudget
+    {
+        public static bool Fits(ulong sessionId, in RuntimeCommandEnvelope envelope) => Fits(sessionId, envelope, NetworkMessages.MaxMessageSize(Channels.Reliable));
+
+        public static bool Fits(ulong sessionId, in RuntimeCommandEnvelope envelope, int maxPackedBytes)
+        {
+            using var writer = NetworkWriterPool.Get();
+            NetworkMessages.Pack(new RtServerCommandEnvelope { SessionId = sessionId, Value = envelope }, writer);
+            return writer.Position <= maxPackedBytes;
+        }
+    }
+
     public static class RuntimeJournalTransportBudget
     {
         public static bool Fits(RuntimeCommandJournalBatch batch)
@@ -273,14 +297,23 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     [Serializable, Preserve]
     public struct RtCommandEnvelope : NetworkMessage
     {
+        public ulong SessionId;
         public RuntimeCommandEnvelope Value;
     }
 
     [Serializable, Preserve]
     public struct RtCommandResult : NetworkMessage
     {
+        public ulong SessionId;
         public ulong ClientSequence;
         public RuntimeCommandRejectCode RejectCode;
+    }
+
+    [Serializable, Preserve]
+    public struct RtServerCommandEnvelope : NetworkMessage
+    {
+        public ulong SessionId;
+        public RuntimeCommandEnvelope Value;
     }
 
     [Serializable, Preserve]

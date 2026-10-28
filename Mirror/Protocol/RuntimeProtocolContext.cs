@@ -59,6 +59,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimeCommandEnvelopeEncoder CommandEncoder;
         public readonly RuntimeInputCoordinator Inputs;
         public readonly RuntimeCommandSchemaRegistry InputSchema;
+        public readonly RuntimeTypedCommandCoordinator TypedCommands;
+        public readonly RuntimeCommandSchemaRegistry CommandSchema;
+        public readonly RuntimeServerCommandCoordinator ServerCommands;
+        public readonly RuntimeCommandSchemaRegistry ServerCommandSchema;
         public readonly RuntimeObjectVisibility IsObjectVisible;
         public readonly RuntimeCheckpointBoundaryProvider CheckpointBoundaryProvider;
         public readonly RuntimeRecoveryCheckpointProvider RecoveryCheckpointProvider;
@@ -85,7 +89,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeRecoveryCheckpointProvider recoveryCheckpointProvider = null,
             RuntimeCheckpointStageRestore restoreCheckpointStage = null,
             RuntimeInputCoordinator inputs = null,
-            RuntimeCommandSchemaRegistry inputSchema = null)
+            RuntimeCommandSchemaRegistry inputSchema = null,
+            RuntimeTypedCommandCoordinator typedCommands = null,
+            RuntimeCommandSchemaRegistry commandSchema = null,
+            RuntimeServerCommandCoordinator serverCommands = null,
+            RuntimeCommandSchemaRegistry serverCommandSchema = null)
             : this(
                 manifestTemplate,
                 RuntimeSessionClientExpectation.FromServerTemplate(manifestTemplate),
@@ -106,7 +114,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 recoveryCheckpointProvider,
                 restoreCheckpointStage,
                 inputs,
-                inputSchema) { }
+                inputSchema,
+                typedCommands,
+                commandSchema,
+                serverCommands,
+                serverCommandSchema) { }
 
         public RuntimeProtocolContext(
             RuntimeSessionClientExpectation clientExpectation,
@@ -127,7 +139,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeRecoveryCheckpointProvider recoveryCheckpointProvider = null,
             RuntimeCheckpointStageRestore restoreCheckpointStage = null,
             RuntimeInputCoordinator inputs = null,
-            RuntimeCommandSchemaRegistry inputSchema = null)
+            RuntimeCommandSchemaRegistry inputSchema = null,
+            RuntimeTypedCommandCoordinator typedCommands = null,
+            RuntimeCommandSchemaRegistry commandSchema = null,
+            RuntimeServerCommandCoordinator serverCommands = null,
+            RuntimeCommandSchemaRegistry serverCommandSchema = null)
             : this(
                 null,
                 clientExpectation,
@@ -148,7 +164,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 recoveryCheckpointProvider,
                 restoreCheckpointStage,
                 inputs,
-                inputSchema) { }
+                inputSchema,
+                typedCommands,
+                commandSchema,
+                serverCommands,
+                serverCommandSchema) { }
 
         private RuntimeProtocolContext(
             RuntimeSessionManifestTemplate manifestTemplate,
@@ -170,7 +190,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeRecoveryCheckpointProvider recoveryCheckpointProvider,
             RuntimeCheckpointStageRestore restoreCheckpointStage,
             RuntimeInputCoordinator inputs,
-            RuntimeCommandSchemaRegistry inputSchema)
+            RuntimeCommandSchemaRegistry inputSchema,
+            RuntimeTypedCommandCoordinator typedCommands,
+            RuntimeCommandSchemaRegistry commandSchema,
+            RuntimeServerCommandCoordinator serverCommands,
+            RuntimeCommandSchemaRegistry serverCommandSchema)
         {
             if (manifestTemplate == null && clientExpectation == null)
                 throw new ArgumentException("Protocol context requires a server manifest or client expectation.");
@@ -204,12 +228,20 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new InvalidOperationException("Input processing requires an authoritative protocol context and an input schema.");
             if (inputs != null && !string.Equals(inputs.Schema.CatalogHash, inputSchema.CatalogHash, StringComparison.Ordinal))
                 throw new InvalidOperationException("Input processing and protocol encoding require the same input catalog.");
+            ValidateCommandSchema(descriptor.CommandCatalogHash, commandSchema, typedCommands?.Schema, "ordinary");
+            ValidateCommandSchema(descriptor.ServerCommandCatalogHash, serverCommandSchema, serverCommands?.Schema, "server");
+            if (typedCommands != null && manifestTemplate == null)
+                throw new InvalidOperationException("Typed command processing requires an authoritative protocol context.");
 
             World = world;
             CommandsBus = commandsBus;
             CommandRegistry = commandRegistry;
             Inputs = inputs;
             InputSchema = inputSchema;
+            TypedCommands = typedCommands;
+            CommandSchema = commandSchema;
+            ServerCommands = serverCommands;
+            ServerCommandSchema = serverCommandSchema;
             CommandEncoder = commandEncoder;
             IsObjectVisible = isObjectVisible ?? AlwaysVisible;
             CheckpointBoundaryProvider = checkpointBoundaryProvider;
@@ -422,6 +454,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         $"Journal subscription scope references store '{scopedStoreId}' outside the manifest.");
                 }
             }
+        }
+
+        private static void ValidateCommandSchema(string expectedHash, RuntimeCommandSchemaRegistry schema, RuntimeCommandSchemaRegistry processingSchema, string kind)
+        {
+            if (schema != null && !schema.IsSealed || !string.Equals(expectedHash ?? string.Empty, schema?.CatalogHash ?? string.Empty, StringComparison.Ordinal))
+                throw new InvalidOperationException($"Protocol descriptor does not match the sealed {kind} command catalog.");
+            if (processingSchema != null && (schema == null || !string.Equals(processingSchema.CatalogHash, schema.CatalogHash, StringComparison.Ordinal)))
+                throw new InvalidOperationException($"Protocol processing does not match the {kind} command catalog.");
         }
 
         private static bool AlwaysVisible(int connectionId, RuntimeStore store, long objectId)

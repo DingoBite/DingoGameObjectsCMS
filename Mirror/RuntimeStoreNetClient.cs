@@ -58,7 +58,9 @@ namespace DingoGameObjectsCMS.Mirror
                     SendResync,
                     SendCommand,
                     SendJournalResync,
-                    SendInput),
+                    SendInput,
+                    SendSessionCommand,
+                    RuntimeCommandTransportBudget.Fits),
                 clientNonce);
 
             NetworkClient.RegisterHandler<RtSessionManifest>(OnManifest);
@@ -68,6 +70,7 @@ namespace DingoGameObjectsCMS.Mirror
                 OnCheckpointChunk);
             NetworkClient.RegisterHandler<RtStoreDelta>(OnDelta);
             NetworkClient.RegisterHandler<RtCommandResult>(OnCommandResult);
+            NetworkClient.RegisterHandler<RtServerCommandEnvelope>(OnServerCommand);
             NetworkClient.RegisterHandler<RtInputReceipt>(OnInputReceipt);
             NetworkClient.RegisterHandler<RtStateStreamFrame>(OnStateStream);
             NetworkClient.RegisterHandler<RtCommandJournalBatch>(
@@ -93,6 +96,8 @@ namespace DingoGameObjectsCMS.Mirror
         }
 
         public bool ForgetInput(ulong sequence) => _coordinator.ForgetInput(sequence);
+        public ulong SendCommand(GameRuntimeCommand command, uint expectedGeneration) => _coordinator.SendCommand(command, expectedGeneration);
+        public bool ForgetCommand(ulong sequence) => _coordinator.ForgetCommand(sequence);
 
         public RuntimeNetworkTelemetrySnapshot CaptureTelemetry(bool resetWindow = false)
         {
@@ -116,6 +121,7 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.UnregisterHandler<RtCheckpointChunk>();
             NetworkClient.UnregisterHandler<RtStoreDelta>();
             NetworkClient.UnregisterHandler<RtCommandResult>();
+            NetworkClient.UnregisterHandler<RtServerCommandEnvelope>();
             NetworkClient.UnregisterHandler<RtInputReceipt>();
             NetworkClient.UnregisterHandler<RtStateStreamFrame>();
             NetworkClient.UnregisterHandler<RtCommandJournalBatch>();
@@ -204,7 +210,7 @@ namespace DingoGameObjectsCMS.Mirror
         private void OnCommandResult(RtCommandResult message)
         {
             Trace($"RECV CommandResult sequence={message.ClientSequence}, reject={message.RejectCode}.");
-            _coordinator.ReceiveCommandResult(new RuntimeCommandResult(
+            _coordinator.ReceiveCommandResult(message.SessionId, new RuntimeCommandResult(
                 message.ClientSequence,
                 message.RejectCode));
         }
@@ -213,6 +219,8 @@ namespace DingoGameObjectsCMS.Mirror
         {
             _coordinator.ReceiveInputReceipt(message.SessionId, message.Value);
         }
+
+        private void OnServerCommand(RtServerCommandEnvelope message) => _coordinator.ReceiveServerCommand(message.SessionId, message.Value);
 
         private void OnStateStream(RtStateStreamFrame message)
         {
@@ -320,6 +328,8 @@ namespace DingoGameObjectsCMS.Mirror
         {
             NetworkClient.Send(new RtInputEnvelope { SessionId = sessionId, Value = value }, Channels.Reliable);
         }
+
+        private static void SendSessionCommand(ulong sessionId, RuntimeCommandEnvelope value) => NetworkClient.Send(new RtCommandEnvelope { SessionId = sessionId, Value = value }, Channels.Reliable);
 
         private static void SendJournalResync(
             RtCommandJournalResyncData value)

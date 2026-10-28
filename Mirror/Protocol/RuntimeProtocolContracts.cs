@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using Unity.Collections;
 using UnityEngine.Scripting;
 
@@ -10,7 +11,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 {
     public static class RuntimeProtocol
     {
-        public const ushort VERSION = 5;
+        public const ushort VERSION = 6;
         public const int BASELINE_CHUNK_BYTES = 32 * 1024;
         public const int MAX_BASELINE_BYTES = 16 * 1024 * 1024;
         public const int MAX_BASELINE_CHUNKS = ushort.MaxValue;
@@ -23,6 +24,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public const int MAX_PENDING_JOURNAL_BYTES = 16 * 1024 * 1024;
         public const int MAX_RELIABLE_DELTA_BATCH_BYTES = 32 * 1024;
         public const int MAX_INPUT_RECEIPT_STORES = 1_024;
+        public const int MAX_SERVER_COMMAND_BYTES = RuntimeCommandSchemaRegistry.MAX_COMMAND_PAYLOAD_BYTES;
     }
 
     public readonly struct RuntimeReliableDeltaTransportEnvelope
@@ -65,6 +67,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     public delegate int RuntimeBaselineChunkPayloadBudget(
         in RuntimeBaselineChunk header);
 
+    public delegate bool RuntimeCommandTransportBudgetCheck(ulong sessionId, in RuntimeCommandEnvelope envelope);
+
     [Serializable, Preserve]
     public struct RuntimeSessionDescriptor
     {
@@ -75,6 +79,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public string ResourceCatalogHash;
         public string StateStreamCatalogHash;
         public string InputCatalogHash;
+        public string CommandCatalogHash;
+        public string ServerCommandCatalogHash;
     }
 
     [Serializable, Preserve]
@@ -107,6 +113,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         InvalidEnvelope = 9,
         CommandRejected = 10,
         InputCatalogMismatch = 11,
+        CommandCatalogMismatch = 12,
     }
 
     public static class RuntimeSessionDescriptorValidator
@@ -127,6 +134,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return RuntimeProtocolRejectCode.StateStreamCatalogMismatch;
             if (!EqualsOptionalExact(expected.InputCatalogHash, actual.InputCatalogHash))
                 return RuntimeProtocolRejectCode.InputCatalogMismatch;
+            if (!EqualsOptionalExact(expected.CommandCatalogHash, actual.CommandCatalogHash) || !EqualsOptionalExact(expected.ServerCommandCatalogHash, actual.ServerCommandCatalogHash))
+                return RuntimeProtocolRejectCode.CommandCatalogMismatch;
             return RuntimeProtocolRejectCode.None;
         }
 

@@ -364,6 +364,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _manager.SuspendRuntime();
                 ReceiveClient(Manifest(12, 99));
                 ReceiveClient(new RtInputReceipt { SessionId = 12, Value = new RuntimeInputReceipt(1, 1, RuntimeCommandRejectCode.None, Array.Empty<RuntimeInputStoreRevision>()) });
+                ReceiveClient(new RtCommandResult { SessionId = 12, ClientSequence = 1, RejectCode = RuntimeCommandRejectCode.None });
+                ReceiveClient(new RtServerCommandEnvelope { SessionId = 12, Value = new RuntimeCommandEnvelope { CommandTypeId = 1, ClientSequence = 1, ExpectedStoreGeneration = 1, Payload = Array.Empty<byte>() } });
                 Assert.That(_manager.RtClient, Is.Null);
                 Assert.That(ready.Count, Is.EqualTo(2), "A late Manifest must be consumed while suspended.");
                 Assert.That(NetworkClient.isConnected, Is.True);

@@ -148,7 +148,8 @@ namespace DingoGameObjectsCMS.Editor
 
         public static RuntimePatchGeneratedComponentDescriptor DescribeComponent(
             Type runtimeType,
-            int componentTypeId)
+            int componentTypeId,
+            bool allowReadonlyValueFields = false)
         {
             if (runtimeType == null)
                 throw new ArgumentNullException(nameof(runtimeType));
@@ -172,7 +173,7 @@ namespace DingoGameObjectsCMS.Editor
             {
                 var field = fields[i];
                 ValidateDirectFieldAccess(field, runtimeType);
-                var valueType = DescribeValueType(field.FieldType);
+                var valueType = DescribeValueType(field.FieldType, allowReadonlyValueFields);
                 var fieldDescriptor = new RuntimePatchGeneratedFieldDescriptor
                 {
                     Field = field,
@@ -198,9 +199,9 @@ namespace DingoGameObjectsCMS.Editor
             return descriptor;
         }
 
-        public static RuntimePatchGeneratedTypeDescriptor DescribeValueType(Type type)
+        public static RuntimePatchGeneratedTypeDescriptor DescribeValueType(Type type, bool allowReadonlyValueFields = false)
         {
-            return DescribeValueType(type, new HashSet<Type>());
+            return DescribeValueType(type, new HashSet<Type>(), allowReadonlyValueFields);
         }
 
         public static List<Entry> NormalizeRuntimeEntries(Manifest runtimeManifest)
@@ -260,7 +261,7 @@ namespace DingoGameObjectsCMS.Editor
                    && name.IndexOf("Test", StringComparison.OrdinalIgnoreCase) < 0;
         }
 
-        private static RuntimePatchGeneratedTypeDescriptor DescribeValueType(Type type, HashSet<Type> traversal)
+        private static RuntimePatchGeneratedTypeDescriptor DescribeValueType(Type type, HashSet<Type> traversal, bool allowReadonlyValueFields)
         {
             if (type == null)
                 throw new ArgumentNullException(nameof(type));
@@ -302,7 +303,7 @@ namespace DingoGameObjectsCMS.Editor
                 try
                 {
                     var elementRuntimeType = type.IsArray ? type.GetElementType() : type.GetGenericArguments()[0];
-                    var elementType = DescribeValueType(elementRuntimeType, traversal);
+                    var elementType = DescribeValueType(elementRuntimeType, traversal, allowReadonlyValueFields);
                     if (elementType.Kind == RuntimePatchGeneratedValueKind.List
                         || elementType.Kind == RuntimePatchGeneratedValueKind.ListVector2Int
                         || elementType.Kind == RuntimePatchGeneratedValueKind.Array
@@ -340,11 +341,11 @@ namespace DingoGameObjectsCMS.Editor
                 };
                 for (var i = 0; i < fields.Count; i++)
                 {
-                    ValidateDirectFieldAccess(fields[i], type);
+                    ValidateDirectFieldAccess(fields[i], type, allowReadonlyValueFields);
                     result.Members.Add(new RuntimePatchGeneratedMemberDescriptor
                     {
                         Field = fields[i],
-                        ValueType = DescribeValueType(fields[i].FieldType, traversal),
+                        ValueType = DescribeValueType(fields[i].FieldType, traversal, allowReadonlyValueFields),
                     });
                 }
                 return result;
@@ -402,14 +403,14 @@ namespace DingoGameObjectsCMS.Editor
             return RuntimePatchSerializableFieldDiscovery.Collect(type);
         }
 
-        private static void ValidateDirectFieldAccess(FieldInfo field, Type ownerType)
+        private static void ValidateDirectFieldAccess(FieldInfo field, Type ownerType, bool allowReadonlyValueFields = false)
         {
             if (!field.IsPublic)
             {
                 throw new InvalidOperationException(
                     $"Serialized runtime patch field '{ownerType.FullName}.{field.Name}' must be public for generated direct access.");
             }
-            if (field.IsInitOnly)
+            if (field.IsInitOnly && !(allowReadonlyValueFields && ownerType.IsValueType))
             {
                 throw new InvalidOperationException(
                     $"Serialized runtime patch field '{ownerType.FullName}.{field.Name}' cannot be readonly.");
@@ -451,7 +452,8 @@ namespace DingoGameObjectsCMS.Editor
         public static RuntimePatchSchemaManifest Reconcile(
             IReadOnlyList<RuntimePatchComponentSchema> discovered,
             string componentRegistryHash,
-            int codecVersion)
+            int codecVersion,
+            bool allowReadonlyValueFields = false)
         {
             if (discovered == null)
                 throw new ArgumentNullException(nameof(discovered));
@@ -469,11 +471,11 @@ namespace DingoGameObjectsCMS.Editor
                 ComponentRegistryHash = componentRegistryHash,
                 Components = resultComponents,
             };
-            result.SchemaHash = CalculateSchemaHash(result);
+            result.SchemaHash = CalculateSchemaHash(result, allowReadonlyValueFields);
             return result;
         }
 
-        public static string CalculateSchemaHash(RuntimePatchSchemaManifest manifest)
+        public static string CalculateSchemaHash(RuntimePatchSchemaManifest manifest, bool allowReadonlyValueFields = false)
         {
             if (manifest == null)
                 throw new ArgumentNullException(nameof(manifest));
@@ -491,7 +493,7 @@ namespace DingoGameObjectsCMS.Editor
             for (var i = 0; i < components.Count; i++)
             {
                 var component = components[i];
-                var descriptor = RuntimePatchSchemaDiscovery.DescribeComponent(component.RuntimeType, component.ComponentTypeId);
+                var descriptor = RuntimePatchSchemaDiscovery.DescribeComponent(component.RuntimeType, component.ComponentTypeId, allowReadonlyValueFields);
                 if (component.Fields.Count != descriptor.Fields.Count)
                     throw new InvalidOperationException($"Runtime patch component {component.ComponentTypeId} does not contain its current complete field layout.");
                 writer.WriteInt32(component.ComponentTypeId);

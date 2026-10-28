@@ -375,6 +375,7 @@ namespace DingoGameObjectsCMS.Mirror
                 NetworkClient.RegisterHandler<RtCheckpointChunk>(_ => { });
                 NetworkClient.RegisterHandler<RtStoreDelta>(_ => { });
                 NetworkClient.RegisterHandler<RtCommandResult>(_ => { });
+                NetworkClient.RegisterHandler<RtServerCommandEnvelope>(_ => { });
                 NetworkClient.RegisterHandler<RtInputReceipt>(_ => { });
                 NetworkClient.RegisterHandler<RtStateStreamFrame>(_ => { });
                 NetworkClient.RegisterHandler<RtCommandJournalBatch>(_ => { });
@@ -539,6 +540,7 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.UnregisterHandler<RtCheckpointChunk>();
             NetworkClient.UnregisterHandler<RtStoreDelta>();
             NetworkClient.UnregisterHandler<RtCommandResult>();
+            NetworkClient.UnregisterHandler<RtServerCommandEnvelope>();
             NetworkClient.UnregisterHandler<RtInputReceipt>();
             NetworkClient.UnregisterHandler<RtStateStreamFrame>();
             NetworkClient.UnregisterHandler<RtCommandJournalBatch>();

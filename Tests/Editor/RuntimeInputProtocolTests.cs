@@ -24,7 +24,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public class RuntimeInputProtocolTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public int Value;
-        public void Execute(GameRuntimeCommand command) { }
+        [NonSerialized] public Action Executor;
+        public void Execute(GameRuntimeCommand command) => Executor?.Invoke();
     }
 
     public class RuntimeInputProtocolTestCodec : RuntimeComponentPatchCodec<RuntimeInputProtocolTestCommand>
@@ -55,6 +56,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
+    public class RuntimeReentrantCommandProtocolTestCodec : RuntimeInputProtocolTestCodec
+    {
+        public Action BeforeWrite;
+        protected override void WriteCanonicalTyped(CanonicalPatchBinaryWriter writer, RuntimeInputProtocolTestCommand value, RuntimePatchCodecContext context)
+        {
+            BeforeWrite?.Invoke();
+            base.WriteCanonicalTyped(writer, value, context);
+        }
+    }
+
     public class RuntimeInputProtocolTests
     {
         private World _world;
@@ -69,6 +80,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeStateStreamProfileRegistry _streams;
         private RuntimeCommandSchemaRegistry _schema;
         private RuntimeInputCoordinator _inputs;
+        private RuntimeTypedCommandCoordinator _typedCommands;
+        private RuntimeServerCommandCoordinator _serverCommands;
         private RuntimeProtocolServerCoordinator _server;
         private RuntimeProtocolClientCoordinator _client;
         private RuntimeSessionManifestTemplate _manifest;
@@ -83,6 +96,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _sentInputs.Clear();
             _receipts.Clear();
             _executed = 0;
+            _typedCommands = null;
+            _serverCommands = null;
             RuntimeStores.ResetState();
             if (CoroutineParent.GetNoCheck() == null)
             {
@@ -117,6 +132,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _client?.Dispose();
                 _server?.Dispose();
                 _inputs?.Dispose();
+                _typedCommands?.Dispose();
+                _serverCommands?.Dispose();
                 RuntimeStores.ResetState();
                 _templates?.Clear();
                 if (_world != null && _world.IsCreated)
@@ -240,6 +257,361 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(restored.Value.CommittedThrough, Is.EqualTo(10));
             Assert.That(restored.Value.Stores[0].Store.StoreId, Is.EqualTo(_store.Id));
             Assert.That(restored.Value.Stores[0].StoreRevision, Is.EqualTo(55));
+        }
+
+        [Test]
+        public void TypedCommandCatalogsAreIndependentHandshakeRequirements()
+        {
+            ConfigureTypedCatalogs();
+            var descriptor = _manifest.Descriptor;
+            var incompatible = descriptor;
+            incompatible.CommandCatalogHash = "wrong-ordinary";
+            Assert.That(RuntimeSessionDescriptorValidator.Validate(descriptor, incompatible), Is.EqualTo(RuntimeProtocolRejectCode.CommandCatalogMismatch));
+            incompatible = descriptor;
+            incompatible.ServerCommandCatalogHash = "wrong-server";
+            Assert.That(RuntimeSessionDescriptorValidator.Validate(descriptor, incompatible), Is.EqualTo(RuntimeProtocolRejectCode.CommandCatalogMismatch));
+            var empty = RuntimeCommandSchemaRegistry.CreateEmptySealed();
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandSchema: empty, serverCommandSchema: _schema));
+        }
+
+        [Test]
+        public void TypedOrdinaryResultsFenceSessionExactPendingAndDuplicates()
+        {
+            ConfigureTypedCatalogs();
+            var sent = new List<(ulong Session, RuntimeCommandEnvelope Envelope)>();
+            _client = new RuntimeProtocolClientCoordinator(TypedContext(false), new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => Assert.Fail("Wire delivery must include its session."), sessionCommand: (session, envelope) => sent.Add((session, envelope))), 2);
+            Assert.That(_client.SendCommand(Command(1), _store.StoreGeneration), Is.Zero);
+            MakeTypedClientReady();
+            var receipts = new List<RuntimeCommandResult>();
+            _client.CommandResultReceived += receipts.Add;
+            Assert.That(_client.SendCommand(Command(1), _store.StoreGeneration), Is.EqualTo(1));
+            Assert.That(_client.SendCommand(Command(2), _store.StoreGeneration), Is.EqualTo(2));
+            Assert.That(sent[0].Session, Is.EqualTo(7));
+            var reject = new RuntimeCommandResult(2, RuntimeCommandRejectCode.ValidationFailed);
+            Assert.That(_client.ReceiveCommandResult(8, reject), Is.False);
+            Assert.That(_client.ReceiveCommandResult(7, reject), Is.True);
+            Assert.That(_client.ReceiveCommandResult(7, reject), Is.False);
+            Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(1, RuntimeCommandRejectCode.None)), Is.True);
+            Assert.That(receipts.Count, Is.EqualTo(2));
+            var forgotten = _client.SendCommand(Command(3), _store.StoreGeneration);
+            Assert.That(_client.ForgetCommand(forgotten), Is.True);
+            Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(forgotten, RuntimeCommandRejectCode.None)), Is.False);
+        }
+
+        [Test]
+        public void ServerCommandsSkipUnreadyRecipientsWithoutReplayOrSequenceGaps()
+        {
+            ConfigureTypedCatalogs();
+            var sent = new List<(int Connection, ulong Session, RuntimeCommandEnvelope Envelope)>();
+            var preparingSends = new List<int>();
+            _server = new RuntimeProtocolServerCoordinator(TypedContext(true), new RuntimeProtocolServerOutput((_, manifest) => _session = manifest, (_, _, _) => { }, (connection, _) => preparingSends.Add(_server.SendServerCommand(Command(99), _store.StoreGeneration, new[] { connection })), (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, serverCommand: (connection, session, envelope) => sent.Add((connection, session, envelope))));
+            _server.AddConnection(1);
+            Assert.That(_server.ReceiveHello(1, _manifest.Descriptor, 11).Accepted, Is.True);
+            Assert.That(_server.ReceiveReady(1, _session.SessionId).Accepted, Is.True);
+            _server.AddConnection(2);
+            Assert.That(_server.ReceiveHello(2, _manifest.Descriptor, 12).Accepted, Is.True);
+            var secondSession = _session.SessionId;
+            Assert.That(_server.SendServerCommand(Command(1), _store.StoreGeneration, new[] { 1, 2, 99, 1 }), Is.EqualTo(1));
+            Assert.That(sent.Count, Is.EqualTo(1));
+            Assert.That(sent[0].Connection, Is.EqualTo(1));
+            Assert.That(sent[0].Envelope.ClientSequence, Is.EqualTo(1));
+            Assert.That(_server.ReceiveReady(2, secondSession).Accepted, Is.True);
+            Assert.That(sent.Count, Is.EqualTo(1), "Ready must not replay live results skipped before readiness.");
+            Assert.That(_server.SendServerCommand(Command(2), _store.StoreGeneration, new[] { 2 }), Is.EqualTo(1));
+            Assert.That(sent[1].Connection, Is.EqualTo(2));
+            Assert.That(sent[1].Envelope.ClientSequence, Is.EqualTo(1));
+            Assert.That(sent[1].Session, Is.EqualTo(secondSession));
+            Assert.That(preparingSends, Is.Not.Empty);
+            Assert.That(preparingSends, Is.All.Zero, "Reentrant live sends must wait until initial baseline publication has finished.");
+        }
+
+        [Test]
+        public void SkippedLiveCommandsBeforeReplicaReadyDoNotBlockTheNextReadyDelivery()
+        {
+            ConfigureTypedCatalogs();
+            _client = new RuntimeProtocolClientCoordinator(TypedContext(false), new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => { }), 2);
+            using var registration = _serverCommands.Register<RuntimeInputProtocolTestCommand>((command, _) => command.Executor = () => _executed += command.Value);
+            _client.BeginHandshake();
+            Assert.That(_client.ReceiveManifest(7, _manifest.Descriptor, _manifest.Assets, _manifest.Stores).Accepted, Is.True);
+            var skipped = _typedCommands.Encode(Command(10), _store.StoreGeneration, 1, StoreRealm.Server);
+            Assert.That(_client.ReceiveServerCommand(8, skipped), Is.False);
+            Assert.That(_client.ReceiveServerCommand(7, skipped), Is.False);
+            PublishTypedClientBaseline();
+            var next = _typedCommands.Encode(Command(3), _store.StoreGeneration, 2, StoreRealm.Server);
+            Assert.That(_client.ReceiveServerCommand(7, next), Is.True);
+            Assert.That(_executed, Is.EqualTo(3));
+            Assert.That(_client.ReceiveServerCommand(7, skipped), Is.False, "Skipped live commands never replay after readiness.");
+        }
+
+        [Test]
+        public void ClientServerCommandDeliveryFencesSessionGenerationSequenceAndRetiredRegistration()
+        {
+            ConfigureTypedCatalogs();
+            _client = new RuntimeProtocolClientCoordinator(TypedContext(false), new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => { }), 2);
+            MakeTypedClientReady();
+            using var registration = _serverCommands.Register<RuntimeInputProtocolTestCommand>((command, _) => command.Executor = () => _executed += command.Value);
+            var envelope = _typedCommands.Encode(Command(3), _store.StoreGeneration, 1, StoreRealm.Server);
+            Assert.That(_client.ReceiveServerCommand(8, envelope), Is.False);
+            Assert.That(_client.ReceiveServerCommand(7, envelope), Is.True);
+            Assert.That(_client.ReceiveServerCommand(7, envelope), Is.False);
+            var wrongGeneration = envelope;
+            wrongGeneration.ClientSequence = 2;
+            wrongGeneration.ExpectedStoreGeneration++;
+            Assert.That(_client.ReceiveServerCommand(7, wrongGeneration), Is.False);
+            registration.Dispose();
+            envelope.ClientSequence = 3;
+            Assert.That(_client.ReceiveServerCommand(7, envelope), Is.False);
+            using var replacement = _serverCommands.Register<RuntimeInputProtocolTestCommand>((command, _) => command.Executor = () => _executed += command.Value);
+            envelope.ClientSequence = 4;
+            Assert.That(_client.ReceiveServerCommand(7, envelope), Is.True);
+            Assert.That(_executed, Is.EqualTo(6));
+        }
+
+        [Test]
+        public void OrdinaryServerDispatchRejectsOldSessionWithoutConsumingCurrentSequence()
+        {
+            ConfigureTypedCatalogs();
+            using var registration = _typedCommands.Register<RuntimeInputProtocolTestCommand>((_, _) => RuntimeCommandRejectCode.None, (command, _) => command.Executor = () => _executed += command.Value, 64, new RuntimeCommandRatePolicy(10, 10));
+            var receipts = new List<(ulong Session, RuntimeCommandResult Result)>();
+            _server = new RuntimeProtocolServerCoordinator(TypedContext(true), new RuntimeProtocolServerOutput((_, manifest) => _session = manifest, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => Assert.Fail("Wire receipts must carry their session."), (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, sessionCommandResult: (_, session, result) => receipts.Add((session, result))));
+            _server.AddConnection(1);
+            Assert.That(_server.ReceiveHello(1, _manifest.Descriptor, 11).Accepted, Is.True);
+            Assert.That(_server.ReceiveReady(1, _session.SessionId).Accepted, Is.True);
+            var envelope = _typedCommands.Encode(Command(3), _store.StoreGeneration, 1, StoreRealm.Server);
+            Assert.That(_server.ReceiveCommand(1, _session.SessionId + 1, envelope, 0).RejectCode, Is.EqualTo(RuntimeCommandRejectCode.SessionNotReady));
+            Assert.That(_executed, Is.Zero);
+            Assert.That(_server.ReceiveCommand(1, _session.SessionId, envelope, 0).Accepted, Is.True);
+            Assert.That(_executed, Is.EqualTo(3));
+            Assert.That(receipts.Count, Is.EqualTo(2));
+            Assert.That(receipts[1].Session, Is.EqualTo(_session.SessionId));
+        }
+
+        [Test]
+        public void ReliableOrdinaryAndServerCommandWireCarrySessionIdentity()
+        {
+            var value = new RuntimeCommandEnvelope { ClientSequence = 3, CommandTypeId = 1, ExpectedStoreGeneration = _store.StoreGeneration, Payload = new byte[] { 1, 2 } };
+            using var writer = NetworkWriterPool.Get();
+            NetworkMessages.Pack(new RtCommandEnvelope { SessionId = 31, Value = value }, writer);
+            using var reader = NetworkReaderPool.Get(writer.ToArraySegment());
+            Assert.That(NetworkMessages.UnpackId(reader, out _), Is.True);
+            Assert.That(reader.Read<RtCommandEnvelope>().SessionId, Is.EqualTo(31));
+            using var serverWriter = NetworkWriterPool.Get();
+            NetworkMessages.Pack(new RtServerCommandEnvelope { SessionId = 32, Value = value }, serverWriter);
+            using var serverReader = NetworkReaderPool.Get(serverWriter.ToArraySegment());
+            Assert.That(NetworkMessages.UnpackId(serverReader, out _), Is.True);
+            var restored = serverReader.Read<RtServerCommandEnvelope>();
+            Assert.That(restored.SessionId, Is.EqualTo(32));
+            Assert.That(restored.Value.Payload, Is.EqualTo(value.Payload));
+            using var resultWriter = NetworkWriterPool.Get();
+            NetworkMessages.Pack(new RtCommandResult { SessionId = 33, ClientSequence = 3, RejectCode = RuntimeCommandRejectCode.ValidationFailed }, resultWriter);
+            using var resultReader = NetworkReaderPool.Get(resultWriter.ToArraySegment());
+            Assert.That(NetworkMessages.UnpackId(resultReader, out _), Is.True);
+            Assert.That(resultReader.Read<RtCommandResult>().SessionId, Is.EqualTo(33));
+        }
+
+        [Test]
+        public void ServerCommandTransportBudgetRejectsBeforeAnyRecipientSequenceIsConsumed()
+        {
+            ConfigureTypedCatalogs();
+            var sent = new List<RuntimeCommandEnvelope>();
+            var maxPackedBytes = 1;
+            _server = new RuntimeProtocolServerCoordinator(TypedContext(true), new RuntimeProtocolServerOutput((_, manifest) => _session = manifest, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, serverCommand: (_, _, envelope) => sent.Add(envelope), serverCommandFitsTransport: (ulong session, in RuntimeCommandEnvelope envelope) => RuntimeServerCommandTransportBudget.Fits(session, envelope, maxPackedBytes)));
+            _server.AddConnection(1);
+            Assert.That(_server.ReceiveHello(1, _manifest.Descriptor, 11).Accepted, Is.True);
+            Assert.That(_server.ReceiveReady(1, _session.SessionId).Accepted, Is.True);
+            Assert.That(_server.SendServerCommand(Command(1), _store.StoreGeneration, new[] { 1 }), Is.Zero);
+            Assert.That(sent, Is.Empty);
+            maxPackedBytes = 4096;
+            Assert.That(_server.SendServerCommand(Command(2), _store.StoreGeneration, new[] { 1 }), Is.EqualTo(1));
+            Assert.That(sent[0].ClientSequence, Is.EqualTo(1), "A rejected packet must not leave an undeliverable sequence gap.");
+            var oversized = sent[0];
+            oversized.Payload = new byte[RuntimeProtocol.MAX_SERVER_COMMAND_BYTES];
+            Assert.That(RuntimeServerCommandTransportBudget.Fits(_session.SessionId, oversized, RuntimeProtocol.MAX_SERVER_COMMAND_BYTES), Is.False, "The packed message header counts against the reliable transport budget.");
+        }
+
+        [Test]
+        public void ReentrantServerPublicationIsNotAdmittedAndCannotReorderFanout()
+        {
+            ConfigureTypedCatalogs();
+            var sent = new List<(int Connection, RuntimeCommandEnvelope Envelope)>();
+            var nested = -1;
+            var attempted = false;
+            _server = new RuntimeProtocolServerCoordinator(TypedContext(true), new RuntimeProtocolServerOutput((_, manifest) => _session = manifest, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, serverCommand: (connection, _, envelope) =>
+            {
+                sent.Add((connection, envelope));
+                if (attempted)
+                    return;
+                attempted = true;
+                nested = _server.SendServerCommand(Command(99), _store.StoreGeneration, new[] { 1, 2 });
+            }));
+            foreach (var id in new[] { 1, 2 })
+            {
+                _server.AddConnection(id);
+                Assert.That(_server.ReceiveHello(id, _manifest.Descriptor, (ulong)id + 10).Accepted, Is.True);
+                Assert.That(_server.ReceiveReady(id, _session.SessionId).Accepted, Is.True);
+            }
+            Assert.That(_server.SendServerCommand(Command(1), _store.StoreGeneration, new[] { 1, 2 }), Is.EqualTo(2));
+            Assert.That(nested, Is.Zero);
+            Assert.That(sent.Count, Is.EqualTo(2));
+            Assert.That(sent[0].Envelope.ClientSequence, Is.EqualTo(1));
+            Assert.That(sent[1].Envelope.ClientSequence, Is.EqualTo(1));
+            Assert.That(_server.SendServerCommand(Command(2), _store.StoreGeneration, new[] { 1, 2 }), Is.EqualTo(2));
+            Assert.That(sent[2].Envelope.ClientSequence, Is.EqualTo(2));
+            Assert.That(sent[3].Envelope.ClientSequence, Is.EqualTo(2));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void OutboundAdmissionRejectsReentrantEncodingAcrossTypedAndLegacyEntryPoints(bool typedOuter)
+        {
+            var codec = new RuntimeReentrantCommandProtocolTestCodec();
+            _schema = new RuntimeCommandSchemaRegistry();
+            _schema.Register(codec, 1, new string('a', 64));
+            _schema.Seal();
+            ConfigureTypedCatalogs();
+            var bus = new RuntimeCommandsBus();
+            var sent = new List<RuntimeCommandEnvelope>();
+            var authority = new RuntimeExecutionState(RuntimeExecutionPhase.ClientReplicaReady, RuntimeExecutionRole.ClientReplica, StoreRealm.Client, StoreRealm.Client, false, true);
+            var attempted = false;
+            var nested = ulong.MaxValue;
+            var encoderCalls = 0;
+            void Reenter()
+            {
+                if (attempted)
+                    return;
+                attempted = true;
+                nested = _client.SendCommand(Command(99), _store.StoreGeneration);
+                Assert.Throws<InvalidOperationException>(() => bus.Dispatch(Command(98), authority));
+            }
+            RuntimeCommandEnvelopeEncoder encoder = (GameRuntimeCommand command, in RuntimeExecutionState _, ulong sequence, out RuntimeCommandEnvelope envelope) =>
+            {
+                encoderCalls++;
+                if (!typedOuter)
+                    Reenter();
+                envelope = _typedCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
+                return true;
+            };
+            if (typedOuter)
+                codec.BeforeWrite = Reenter;
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+            _client = new RuntimeProtocolClientCoordinator(context, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, sent.Add), 2);
+            MakeTypedClientReady();
+            if (typedOuter)
+                Assert.That(_client.SendCommand(Command(1), _store.StoreGeneration), Is.EqualTo(1));
+            else
+                bus.Dispatch(Command(1), authority);
+            Assert.That(nested, Is.Zero);
+            Assert.That(sent.Count, Is.EqualTo(1));
+            Assert.That(sent[0].ClientSequence, Is.EqualTo(1));
+            Assert.That(encoderCalls, Is.EqualTo(typedOuter ? 0 : 1), "Nested admission must fail before invoking the feature encoder.");
+            codec.BeforeWrite = null;
+            Assert.That(_client.SendCommand(Command(2), _store.StoreGeneration), Is.EqualTo(2));
+            Assert.That(sent[1].ClientSequence, Is.EqualTo(2));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void OrdinaryTransportBudgetRejectionDoesNotConsumeSequenceOrCreatePending(bool typedOuter)
+        {
+            ConfigureTypedCatalogs();
+            var bus = new RuntimeCommandsBus();
+            var maxPackedBytes = 1;
+            var sent = new List<RuntimeCommandEnvelope>();
+            RuntimeCommandEnvelopeEncoder encoder = (GameRuntimeCommand command, in RuntimeExecutionState _, ulong sequence, out RuntimeCommandEnvelope envelope) =>
+            {
+                envelope = _typedCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
+                return true;
+            };
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+            _client = new RuntimeProtocolClientCoordinator(context, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, sent.Add, commandFitsTransport: (ulong session, in RuntimeCommandEnvelope envelope) => RuntimeCommandTransportBudget.Fits(session, envelope, maxPackedBytes)), 2);
+            MakeTypedClientReady();
+            var authority = new RuntimeExecutionState(RuntimeExecutionPhase.ClientReplicaReady, RuntimeExecutionRole.ClientReplica, StoreRealm.Client, StoreRealm.Client, false, true);
+            if (typedOuter)
+                Assert.That(_client.SendCommand(Command(1), _store.StoreGeneration), Is.Zero);
+            else
+                Assert.Throws<InvalidOperationException>(() => bus.Dispatch(Command(1), authority));
+            Assert.That(sent, Is.Empty);
+            Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(1, RuntimeCommandRejectCode.None)), Is.False);
+            maxPackedBytes = 4096;
+            Assert.That(_client.SendCommand(Command(2), _store.StoreGeneration), Is.EqualTo(1));
+            Assert.That(sent[0].ClientSequence, Is.EqualTo(1));
+            Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(1, RuntimeCommandRejectCode.None)), Is.True);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void SynchronousResultSubscriberMaySendTheNextCommandAfterAdmissionCommits(bool typedOuter)
+        {
+            ConfigureTypedCatalogs();
+            var bus = new RuntimeCommandsBus();
+            var sent = new List<RuntimeCommandEnvelope>();
+            var chained = 0UL;
+            RuntimeCommandEnvelopeEncoder encoder = (GameRuntimeCommand command, in RuntimeExecutionState _, ulong sequence, out RuntimeCommandEnvelope envelope) =>
+            {
+                envelope = _typedCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
+                return true;
+            };
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+            _client = new RuntimeProtocolClientCoordinator(context, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, envelope =>
+            {
+                sent.Add(envelope);
+                if (envelope.ClientSequence == 1)
+                    Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(1, RuntimeCommandRejectCode.None)), Is.True);
+            }), 2);
+            _client.CommandResultReceived += result =>
+            {
+                if (result.ClientSequence == 1)
+                    chained = _client.SendCommand(Command(2), _store.StoreGeneration);
+            };
+            MakeTypedClientReady();
+            if (typedOuter)
+                Assert.That(_client.SendCommand(Command(1), _store.StoreGeneration), Is.EqualTo(1));
+            else
+            {
+                var authority = new RuntimeExecutionState(RuntimeExecutionPhase.ClientReplicaReady, RuntimeExecutionRole.ClientReplica, StoreRealm.Client, StoreRealm.Client, false, true);
+                bus.Dispatch(Command(1), authority);
+            }
+            Assert.That(chained, Is.EqualTo(2));
+            Assert.That(sent.Count, Is.EqualTo(2));
+            Assert.That(sent[0].ClientSequence, Is.EqualTo(1));
+            Assert.That(sent[1].ClientSequence, Is.EqualTo(2));
+            Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(2, RuntimeCommandRejectCode.None)), Is.True);
+            Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(1, RuntimeCommandRejectCode.None)), Is.False);
+        }
+
+        private void ConfigureTypedCatalogs()
+        {
+            _typedCommands = new RuntimeTypedCommandCoordinator(_schema);
+            _serverCommands = new RuntimeServerCommandCoordinator(_schema);
+            var descriptor = _manifest.Descriptor;
+            descriptor.InputCatalogHash = null;
+            descriptor.CommandCatalogHash = _schema.CatalogHash;
+            descriptor.ServerCommandCatalogHash = _schema.CatalogHash;
+            _manifest = new RuntimeSessionManifestTemplate(descriptor, _catalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = _store.Id, StoreGeneration = _store.StoreGeneration } });
+        }
+
+        private RuntimeProtocolContext TypedContext(bool server)
+        {
+            return server ? new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, typedCommands: _typedCommands, commandSchema: _schema, serverCommandSchema: _schema) : new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+        }
+
+        private void MakeTypedClientReady()
+        {
+            _client.BeginHandshake();
+            Assert.That(_client.ReceiveManifest(7, _manifest.Descriptor, _manifest.Assets, _manifest.Stores).Accepted, Is.True);
+            PublishTypedClientBaseline();
+        }
+
+        private void PublishTypedClientBaseline()
+        {
+            var projection = new RuntimeServerStoreProjection(TypedContext(true));
+            var baseline = projection.BuildBaseline(_store, 1, 1, new RuntimeConnectionStoreShadow(), out _);
+            var payload = new RuntimeStoreBaselineCodec(_patches).Encode(baseline);
+            foreach (var chunk in RuntimeBaselineChunker.Split(7, baseline.Store, 1, 1, baseline.StoreRevision, payload))
+            {
+                _client.ReceiveBaselineChunk(chunk, 0);
+            }
+            Assert.That(_client.IsReplicaReady, Is.True);
         }
 
         private void CreateClient()
