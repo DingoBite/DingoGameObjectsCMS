@@ -20,6 +20,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         public abstract Type ComponentRuntimeType { get; }
         public abstract uint FieldCount { get; }
         public virtual bool SupportsPreparedSchemaRestore => false;
+        public virtual bool SupportsSchemaValueEstimate => false;
 
         protected RuntimeComponentPatchCodec(uint componentTypeId)
         {
@@ -145,6 +146,26 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
 
         public abstract GameRuntimeComponent Clone(GameRuntimeComponent value);
         public abstract GameRuntimeComponent CreateDefault();
+
+        /// <summary>Accounts retained schema values using the declared conservative model, not measured GC size or canonical bytes.</summary>
+        public long EstimateSchemaValueBytes(GameRuntimeComponent value)
+        {
+            if (!SupportsSchemaValueEstimate)
+                throw new NotSupportedException($"Codec {ComponentTypeId} does not support schema value estimates.");
+            if (value == null)
+                throw new ArgumentNullException(nameof(value));
+            if (value.GetType() != ComponentRuntimeType)
+                throw new InvalidOperationException($"Schema estimate expected {ComponentRuntimeType.FullName}, received {value.GetType().FullName}.");
+            var bytes = EstimateSchemaValueBytesCore(value);
+            if (bytes < 0)
+                throw new InvalidOperationException($"Codec {ComponentTypeId} returned a negative schema value estimate.");
+            return bytes;
+        }
+
+        protected virtual long EstimateSchemaValueBytesCore(GameRuntimeComponent value)
+        {
+            throw new NotSupportedException($"Codec {ComponentTypeId} does not support schema value estimates.");
+        }
 
         /// <summary>Creates an exclusively owned copy of the schema values, without runtime bindings.</summary>
         public GameRuntimeComponent CloneOwnedSchemaValues(GameRuntimeComponent value)
@@ -358,6 +379,17 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         }
 
         protected abstract T CloneTyped(T value);
+
+        protected override long EstimateSchemaValueBytesCore(GameRuntimeComponent value)
+        {
+            return EstimateSchemaValueBytesTyped((T)value);
+        }
+
+        protected virtual long EstimateSchemaValueBytesTyped(T value)
+        {
+            throw new NotSupportedException($"Codec {ComponentTypeId} does not support schema value estimates.");
+        }
+
         protected override void InstallPreparedSchemaValuesCore(GameRuntimeComponent target, GameRuntimeComponent prepared)
         {
             InstallPreparedSchemaValuesTyped((T)target, (T)prepared);

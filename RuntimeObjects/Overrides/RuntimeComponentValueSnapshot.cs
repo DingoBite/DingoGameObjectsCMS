@@ -16,6 +16,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         public string SchemaHash => _registry.SchemaHash;
         public uint ComponentTypeId => _codec.ComponentTypeId;
         public Type ComponentRuntimeType => _codec.ComponentRuntimeType;
+        public long EstimatedBytes => _codec.EstimateSchemaValueBytes(_values);
 
         public RuntimeComponentValueSnapshot(RuntimePatchCodecRegistry registry, GameRuntimeComponent source)
         {

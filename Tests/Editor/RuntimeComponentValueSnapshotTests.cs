@@ -37,6 +37,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public List<int> Numbers;
         public int[] Indices;
         public RuntimeSnapshotNestedValue Nested;
+        public RuntimeSnapshotNestedValue[] Rows;
         public RuntimeObjectPatch Patch;
         [NonSerialized] public int RuntimeStamp;
         [NonSerialized] public Action Callback;
@@ -446,6 +447,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     Object.DestroyImmediate(ownedCoroutineParent);
             }
         }
+
+        public RuntimePatchCodecRegistry GetGeneratedRegistry() => CreateRegistry();
 
         private RuntimePatchCodecRegistry CreateRegistry() => (RuntimePatchCodecRegistry)_registryType.GetMethod("CreateRegistry").Invoke(null, null);
 

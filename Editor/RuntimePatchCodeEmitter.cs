@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using UnityEngine;
@@ -238,6 +239,8 @@ namespace DingoGameObjectsCMS.Editor
             EmitFieldInfoLookup(builder, component, componentType);
             builder.Line();
             EmitClone(builder, component, componentType);
+            builder.Line();
+            EmitSchemaValueEstimate(builder, component, componentType);
             if (CanInstallPreparedSchemaValues(component))
             {
                 builder.Line();
@@ -324,6 +327,133 @@ namespace DingoGameObjectsCMS.Editor
                     return false;
             }
             return true;
+        }
+
+        private static void EmitSchemaValueEstimate(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedComponentDescriptor component, string componentType)
+        {
+            var inlineBytes = EstimateInstanceStorageBytes(component.RuntimeType);
+            builder.Line("public override bool SupportsSchemaValueEstimate => true;");
+            builder.Line();
+            builder.Open($"protected override long EstimateSchemaValueBytesTyped({componentType} value)");
+            builder.Line($"var bytes = checked(RuntimeSchemaValueMemory.OBJECT_BYTES + {inlineBytes}L);");
+            var temporaryIndex = 0;
+            foreach (var field in component.Fields)
+            {
+                EmitSchemaReferencedEstimate(builder, field.ValueType, $"value.{FieldAccess(field.Field.Name)}", ref temporaryIndex);
+            }
+            builder.Line("return bytes;");
+            builder.Close();
+        }
+
+        private static long EstimateSchemaInlineBytes(RuntimePatchGeneratedTypeDescriptor descriptor)
+        {
+            return EstimateInlineStorageBytes(descriptor.RuntimeType);
+        }
+
+        // Clone allocates the complete CLR instance/array stride, including excluded field slots.
+        // Reflection belongs to generation; emitted estimators read only declared schema references.
+        private static long EstimateInlineStorageBytes(Type type)
+        {
+            if (!type.IsValueType || type == typeof(IntPtr) || type == typeof(UIntPtr))
+                return RuntimeSchemaValueMemory.REFERENCE_BYTES;
+            if (type.IsEnum)
+                return EstimateInlineStorageBytes(Enum.GetUnderlyingType(type));
+            switch (Type.GetTypeCode(type))
+            {
+                case TypeCode.Boolean:
+                case TypeCode.Byte:
+                case TypeCode.SByte:
+                    return 1;
+                case TypeCode.Char:
+                case TypeCode.Int16:
+                case TypeCode.UInt16:
+                    return 2;
+                case TypeCode.Int32:
+                case TypeCode.UInt32:
+                case TypeCode.Single:
+                    return 4;
+                case TypeCode.Int64:
+                case TypeCode.UInt64:
+                case TypeCode.Double:
+                case TypeCode.DateTime:
+                    return 8;
+                case TypeCode.Decimal:
+                    return 16;
+                default:
+                    return Math.Max(RuntimeSchemaValueMemory.ALIGNMENT_BYTES, EstimateInstanceStorageBytes(type));
+            }
+        }
+
+        private static long EstimateInstanceStorageBytes(Type type)
+        {
+            long bytes = 0;
+            for (var declaring = type; declaring != null && declaring != typeof(object); declaring = declaring.BaseType)
+            {
+                long slots = 0;
+                long extent = 0;
+                foreach (var field in declaring.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    var fieldBytes = EstimateInlineStorageBytes(field.FieldType);
+                    slots = checked(slots + RuntimeSchemaValueMemory.Align(fieldBytes));
+                    var offset = field.GetCustomAttribute<FieldOffsetAttribute>();
+                    if (offset != null)
+                        extent = Math.Max(extent, checked(offset.Value + fieldBytes));
+                }
+                var layout = declaring.StructLayoutAttribute;
+                if (layout != null)
+                    extent = Math.Max(extent, layout.Size);
+                bytes = checked(bytes + Math.Max(slots, RuntimeSchemaValueMemory.Align(extent)));
+            }
+            return bytes;
+        }
+
+        private static bool HasSchemaReferencedValues(RuntimePatchGeneratedTypeDescriptor descriptor)
+        {
+            if (descriptor.Kind == RuntimePatchGeneratedValueKind.String || descriptor.Kind == RuntimePatchGeneratedValueKind.RuntimeObjectPatch || IsList(descriptor))
+                return true;
+            foreach (var member in descriptor.Members)
+            {
+                if (HasSchemaReferencedValues(member.ValueType))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void EmitSchemaReferencedEstimate(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedTypeDescriptor descriptor, string value, ref int temporaryIndex)
+        {
+            if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
+            {
+                foreach (var member in descriptor.Members)
+                {
+                    EmitSchemaReferencedEstimate(builder, member.ValueType, $"{value}.{FieldAccess(member.Field.Name)}", ref temporaryIndex);
+                }
+                return;
+            }
+            if (descriptor.Kind == RuntimePatchGeneratedValueKind.String)
+            {
+                builder.Line($"bytes = checked(bytes + RuntimeSchemaValueMemory.StringBytes({value}));");
+                return;
+            }
+            if (descriptor.Kind == RuntimePatchGeneratedValueKind.RuntimeObjectPatch)
+            {
+                builder.Line($"bytes = checked(bytes + RuntimeSchemaValueMemory.RuntimeObjectPatchBytes({value}));");
+                return;
+            }
+            if (!IsList(descriptor))
+                return;
+            var element = ListElementType(descriptor);
+            var count = CollectionCount(descriptor, value);
+            var estimateMethod = descriptor.Kind == RuntimePatchGeneratedValueKind.Array ? "ArrayBytes" : "ListBytes";
+            builder.Open($"if ({value} != null)");
+            builder.Line($"bytes = checked(bytes + RuntimeSchemaValueMemory.{estimateMethod}({count}, {EstimateSchemaInlineBytes(element)}L));");
+            if (HasSchemaReferencedValues(element))
+            {
+                var index = temporaryIndex++;
+                builder.Open($"for (var itemIndex{index} = 0; itemIndex{index} < {count}; itemIndex{index}++)");
+                EmitSchemaReferencedEstimate(builder, element, $"{value}[itemIndex{index}]", ref temporaryIndex);
+                builder.Close();
+            }
+            builder.Close();
         }
 
         private static bool CanInstallPreparedSchemaValue(RuntimePatchGeneratedTypeDescriptor descriptor)

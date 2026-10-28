@@ -1,0 +1,390 @@
+using System;
+using System.Collections.Generic;
+using DingoGameObjectsCMS.RuntimeObjects.Objects;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using DingoGameObjectsCMS.RuntimeObjects.Stores;
+
+namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
+{
+    public class RuntimeTemporalComponentBinding
+    {
+        public readonly RuntimeTemporalStoreSelection Selection;
+        public readonly RuntimeTemporalComponentHandle Handle;
+        public readonly RuntimeComponentPatchCodec Codec;
+        public readonly GameRuntimeObject RuntimeObject;
+        public readonly GameRuntimeComponent Component;
+
+        public bool IsCurrent => Selection.IsCurrent && Selection.Store.TryTakeRO(Handle.ObjectId, out var current) && ReferenceEquals(current, RuntimeObject) && ReferenceEquals(current.GetById(Handle.ComponentTypeId), Component);
+
+        public RuntimeTemporalComponentBinding(RuntimeTemporalStoreSelection selection, RuntimeTemporalComponentHandle handle, RuntimeComponentPatchCodec codec, GameRuntimeObject runtimeObject, GameRuntimeComponent component)
+        {
+            Selection = selection;
+            Handle = handle;
+            Codec = codec;
+            RuntimeObject = runtimeObject;
+            Component = component;
+        }
+    }
+
+    /// <summary>
+    /// Registration and bounded completed-boundary history. The domain owner completes all work before
+    /// capture. This owner never flushes Stores, restores live values or supplies simulation clocks.
+    /// </summary>
+    public class RuntimeTemporalHistory : IDisposable
+    {
+        public const long OWNER_BYTES = 256;
+        public const long STORE_BYTES = 128;
+        public const long SCHEMA_BYTES = 128;
+        public const long BINDING_BYTES = 192;
+        public const long ENTRY_BYTES = 192;
+        public const long COMPONENT_RECORD_BYTES = 192;
+
+        private readonly object _identity = new();
+        private RuntimePatchCodecRegistry _registry;
+        private readonly RuntimeTemporalHistoryBudget _budget;
+        private RuntimeTemporalStoreSelection[] _stores;
+        private RuntimeTemporalComponentBinding[] _bindings;
+        private RuntimeTemporalHistoryEntry[] _ring;
+        private readonly long _ownerBytes;
+        private int _first;
+        private ulong _lastCaptureId;
+        private ulong _lastEnrolmentId;
+        private bool _captureInProgress;
+
+        public RuntimeTemporalHistoryState State { get; private set; }
+        public int Count { get; private set; }
+        public ulong HistoryGeneration { get; private set; } = 1;
+
+        public RuntimeTemporalHistory(RuntimePatchCodecRegistry registry, RuntimeTemporalHistoryBudget budget, int capacity, int maxBindings, params RuntimeTemporalStoreSelection[] selections)
+        {
+            _registry = registry ?? throw new ArgumentNullException(nameof(registry));
+            _budget = budget ?? throw new ArgumentNullException(nameof(budget));
+            if (capacity <= 0 || maxBindings <= 0)
+                throw new ArgumentOutOfRangeException(capacity <= 0 ? nameof(capacity) : nameof(maxBindings));
+            if (selections == null || selections.Length == 0)
+                throw new ArgumentException("Temporal history requires selected Stores.", nameof(selections));
+            _stores = (RuntimeTemporalStoreSelection[])selections.Clone();
+            var unique = new HashSet<RuntimeStore>();
+            var schemas = 0;
+            foreach (var selection in _stores)
+            {
+                if (selection == null || !selection.IsCurrent || !unique.Add(selection.Store))
+                    throw new ArgumentException("Temporal history requires unique live Store selections.", nameof(selections));
+                for (var i = 0; i < selection.Count; i++)
+                {
+                    var codec = registry.Get(selection.TakeType(i));
+                    if (!codec.SupportsPreparedSchemaRestore || !codec.SupportsSchemaValueEstimate)
+                        throw new NotSupportedException($"Temporal schema '{codec.ComponentRuntimeType.FullName}' requires owned restore and memory accounting.");
+                }
+                schemas = checked(schemas + selection.Count);
+            }
+            Array.Sort(_stores, CompareSelections);
+            _ownerBytes = checked(OWNER_BYTES + capacity * 16L + maxBindings * BINDING_BYTES + _stores.Length * STORE_BYTES + schemas * SCHEMA_BYTES);
+            if (!budget.TryReserve(_ownerBytes))
+                throw new InvalidOperationException("Temporal budget cannot reserve registration metadata.");
+            var registered = 0;
+            try
+            {
+                _bindings = new RuntimeTemporalComponentBinding[maxBindings];
+                _ring = new RuntimeTemporalHistoryEntry[capacity];
+                foreach (var selection in _stores)
+                {
+                    selection.Ownership.Register(this, RetireFromStore);
+                    registered++;
+                }
+            }
+            catch
+            {
+                for (var i = 0; i < registered; i++)
+                {
+                    _stores[i].Ownership.Unregister(this);
+                }
+                budget.Release(_ownerBytes);
+                throw;
+            }
+        }
+
+        public RuntimeTemporalHistoryResult TryEnrol<T>(RuntimeStore store, long objectId, out RuntimeTemporalComponentHandle component) where T : GameRuntimeComponent
+        {
+            component = default;
+            if (!IsCurrent())
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            if (_captureInProgress)
+                return RuntimeTemporalHistoryResult.Busy;
+            var selection = FindSelection(store);
+            if (selection == null || !selection.Contains(typeof(T)))
+                return RuntimeTemporalHistoryResult.ComponentNotSelected;
+            var codec = _registry.Get(typeof(T));
+            var free = -1;
+            for (var i = 0; i < _bindings.Length; i++)
+            {
+                var binding = _bindings[i];
+                if (binding == null)
+                {
+                    free = i;
+                    continue;
+                }
+                if (ReferenceEquals(binding.Selection, selection) && binding.Handle.ObjectId == objectId && binding.Handle.ComponentTypeId == codec.ComponentTypeId)
+                {
+                    component = binding.Handle;
+                    return binding.IsCurrent ? RuntimeTemporalHistoryResult.AlreadyEnrolled : RuntimeTemporalHistoryResult.StaleBinding;
+                }
+            }
+            if (free < 0)
+                return RuntimeTemporalHistoryResult.BindingLimitExceeded;
+            if (!store.TryTakeRO(objectId, out var runtimeObject) || !runtimeObject.TryGetById(codec.ComponentTypeId, out var value) || value == null || value.GetType() != typeof(T))
+                return RuntimeTemporalHistoryResult.StaleBinding;
+            if (_lastEnrolmentId == ulong.MaxValue)
+                throw new InvalidOperationException("Temporal enrolment identity range is exhausted.");
+            if (!selection.Ownership.TryClaim(this, objectId, codec.ComponentTypeId))
+                return RuntimeTemporalHistoryResult.WriterConflict;
+            try
+            {
+                component = new RuntimeTemporalComponentHandle(_identity, _lastEnrolmentId + 1, store, objectId, codec.ComponentTypeId);
+                _bindings[free] = new RuntimeTemporalComponentBinding(selection, component, codec, runtimeObject, value);
+                _lastEnrolmentId++;
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            catch
+            {
+                selection.Ownership.Release(this, objectId, codec.ComponentTypeId);
+                throw;
+            }
+        }
+
+        public RuntimeTemporalHistoryResult Unenrol(RuntimeTemporalComponentHandle component)
+        {
+            if (!IsCurrent())
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            if (_captureInProgress)
+                return RuntimeTemporalHistoryResult.Busy;
+            for (var i = 0; i < _bindings.Length; i++)
+            {
+                var binding = _bindings[i];
+                if (binding == null || !binding.Handle.Equals(component))
+                    continue;
+                binding.Selection.Ownership.Release(this, component.ObjectId, component.ComponentTypeId);
+                _bindings[i] = null;
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            return RuntimeTemporalHistoryResult.StaleBinding;
+        }
+
+        public RuntimeTemporalHistoryResult CaptureCompleted(ulong boundary, out RuntimeTemporalCaptureHandle capture)
+        {
+            capture = default;
+            if (!IsCurrent())
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            if (_captureInProgress)
+                return RuntimeTemporalHistoryResult.Busy;
+            if (_lastCaptureId == ulong.MaxValue)
+                throw new InvalidOperationException("Temporal capture identity range is exhausted.");
+            _captureInProgress = true;
+            long reserved = 0;
+            try
+            {
+                var selected = new List<RuntimeTemporalComponentBinding>();
+                foreach (var binding in _bindings)
+                {
+                    if (binding == null)
+                        continue;
+                    if (!binding.IsCurrent)
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                    selected.Add(binding);
+                }
+                selected.Sort(CompareBindings);
+                var bytes = checked(ENTRY_BYTES + _stores.Length * STORE_BYTES + selected.Count * COMPONENT_RECORD_BYTES);
+                foreach (var binding in selected)
+                {
+                    var estimate = binding.Codec.EstimateSchemaValueBytes(binding.Component);
+                    if (!IsCurrent())
+                        return RuntimeTemporalHistoryResult.StaleOwner;
+                    if (!binding.IsCurrent)
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                    bytes = checked(bytes + estimate);
+                }
+                // Staging is reserved before copying. The required window is never destroyed to fund staging.
+                if (!_budget.TryReserve(bytes))
+                    return RuntimeTemporalHistoryResult.BudgetExceeded;
+                reserved = bytes;
+                var stores = new RuntimeTemporalCapturedStore[_stores.Length];
+                for (var i = 0; i < _stores.Length; i++)
+                {
+                    if (_stores[i].Store.IsFlushInProgress)
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                    stores[i] = new RuntimeTemporalCapturedStore(_stores[i].Store);
+                }
+                var values = new RuntimeTemporalCapturedComponent[selected.Count];
+                var ownedBytes = checked(ENTRY_BYTES + stores.Length * STORE_BYTES + values.Length * COMPONENT_RECORD_BYTES);
+                for (var i = 0; i < selected.Count; i++)
+                {
+                    var snapshot = new RuntimeComponentValueSnapshot(_registry, selected[i].Component);
+                    if (!IsCurrent())
+                        return RuntimeTemporalHistoryResult.StaleOwner;
+                    if (!selected[i].IsCurrent)
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                    values[i] = new RuntimeTemporalCapturedComponent(selected[i].Handle, snapshot);
+                    var estimate = snapshot.EstimatedBytes;
+                    if (!IsCurrent())
+                        return RuntimeTemporalHistoryResult.StaleOwner;
+                    ownedBytes = checked(ownedBytes + estimate);
+                }
+                if (!IsCurrent())
+                    return RuntimeTemporalHistoryResult.StaleOwner;
+                foreach (var binding in selected)
+                {
+                    if (!binding.IsCurrent)
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                }
+                for (var i = 0; i < stores.Length; i++)
+                {
+                    if (!stores[i].Matches(_stores[i].Store) || _stores[i].Store.IsFlushInProgress)
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                }
+                if (ownedBytes > reserved)
+                {
+                    if (!_budget.TryReserve(ownedBytes - reserved))
+                        return RuntimeTemporalHistoryResult.BudgetExceeded;
+                }
+                else
+                    _budget.Release(reserved - ownedBytes);
+                reserved = ownedBytes;
+                var handle = new RuntimeTemporalCaptureHandle(_identity, _lastCaptureId + 1, boundary, HistoryGeneration);
+                var entry = RuntimeTemporalHistoryEntry.CreatePrepared(_budget, ownedBytes, handle, stores, values);
+                if (Count == _ring.Length)
+                {
+                    var previous = _ring[_first];
+                    _ring[_first] = entry;
+                    _first = (_first + 1) % _ring.Length;
+                    previous.DropIndex();
+                }
+                else
+                {
+                    _ring[(_first + Count) % _ring.Length] = entry;
+                    Count++;
+                }
+                _lastCaptureId++;
+                reserved = 0;
+                capture = handle;
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            finally
+            {
+                if (reserved != 0)
+                    _budget.Release(reserved);
+                _captureInProgress = false;
+            }
+        }
+
+        public RuntimeTemporalHistoryResult TryRead(RuntimeTemporalCaptureHandle capture, out RuntimeTemporalReadLease lease)
+        {
+            lease = null;
+            if (!IsCurrent() || !capture.BelongsTo(_identity))
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            if (capture.HistoryGeneration != HistoryGeneration)
+                return RuntimeTemporalHistoryResult.HistoryUnavailable;
+            for (var i = 0; i < Count; i++)
+            {
+                var entry = _ring[(_first + i) % _ring.Length];
+                if (entry.Capture.Equals(capture))
+                    return entry.TryAcquire(out lease);
+            }
+            return RuntimeTemporalHistoryResult.HistoryUnavailable;
+        }
+
+        public void Reset()
+        {
+            if (!IsCurrent())
+                throw new ObjectDisposedException(nameof(RuntimeTemporalHistory));
+            if (_captureInProgress)
+                throw new InvalidOperationException("Temporal history cannot reset during capture.");
+            if (HistoryGeneration == ulong.MaxValue)
+                throw new InvalidOperationException("Temporal history generation range is exhausted.");
+            ClearIndex();
+            HistoryGeneration++;
+        }
+
+        public void Dispose()
+        {
+            if (State == RuntimeTemporalHistoryState.Disposed)
+                return;
+            if (State == RuntimeTemporalHistoryState.Active)
+                Close(RuntimeTemporalHistoryState.Disposed);
+            else
+                State = RuntimeTemporalHistoryState.Disposed;
+        }
+
+        private bool IsCurrent()
+        {
+            if (State != RuntimeTemporalHistoryState.Active)
+                return false;
+            foreach (var store in _stores)
+            {
+                if (!store.IsCurrent)
+                {
+                    Close(RuntimeTemporalHistoryState.Retired);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void RetireFromStore()
+        {
+            if (State == RuntimeTemporalHistoryState.Active)
+                Close(RuntimeTemporalHistoryState.Retired);
+        }
+
+        private void Close(RuntimeTemporalHistoryState state)
+        {
+            State = state;
+            ClearIndex();
+            Array.Clear(_bindings, 0, _bindings.Length);
+            foreach (var selection in _stores)
+            {
+                selection.Ownership.Unregister(this);
+            }
+            _stores = Array.Empty<RuntimeTemporalStoreSelection>();
+            _bindings = Array.Empty<RuntimeTemporalComponentBinding>();
+            _ring = Array.Empty<RuntimeTemporalHistoryEntry>();
+            _registry = null;
+            _budget.Release(_ownerBytes);
+        }
+
+        private void ClearIndex()
+        {
+            for (var i = 0; i < _ring.Length; i++)
+            {
+                _ring[i]?.DropIndex();
+                _ring[i] = null;
+            }
+            Count = 0;
+            _first = 0;
+        }
+
+        private RuntimeTemporalStoreSelection FindSelection(RuntimeStore store)
+        {
+            foreach (var selection in _stores)
+            {
+                if (ReferenceEquals(selection.Store, store))
+                    return selection;
+            }
+            return null;
+        }
+
+        private static int CompareSelections(RuntimeTemporalStoreSelection left, RuntimeTemporalStoreSelection right)
+        {
+            var realm = left.Store.Realm.CompareTo(right.Store.Realm);
+            return realm == 0 ? left.Store.Id.CompareTo(right.Store.Id) : realm;
+        }
+
+        private static int CompareBindings(RuntimeTemporalComponentBinding left, RuntimeTemporalComponentBinding right)
+        {
+            var store = CompareSelections(left.Selection, right.Selection);
+            if (store != 0)
+                return store;
+            var id = left.Handle.ObjectId.CompareTo(right.Handle.ObjectId);
+            return id == 0 ? left.Handle.ComponentTypeId.CompareTo(right.Handle.ComponentTypeId) : id;
+        }
+    }
+}

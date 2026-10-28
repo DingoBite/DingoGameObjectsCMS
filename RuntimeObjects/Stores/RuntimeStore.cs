@@ -87,6 +87,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public readonly StoreRealm Realm;
 
         private World _world;
+        private RuntimeStoreTemporalOwnership _temporalOwnership;
         private long _lastId = FIRST_USER_OBJECT_ID;
         private uint _order;
 
@@ -136,6 +137,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public ulong DirtyPublishVersion { get; private set; }
         public ulong TotalFullSortCount { get; private set; }
         public bool Retired { get; private set; }
+        public RuntimeStoreTemporalOwnership TemporalOwnership => _temporalOwnership ??= new RuntimeStoreTemporalOwnership(this);
         
         public RuntimeStore(FixedString32Bytes id, StoreRealm realm, World world)
         {
@@ -151,6 +153,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (storeGeneration == 0)
                 throw new ArgumentOutOfRangeException(nameof(storeGeneration));
 
+            _temporalOwnership?.Retire();
+            _temporalOwnership = null;
             Epoch = epoch;
             StoreGeneration = storeGeneration;
             StoreRevision = 0;
@@ -240,6 +244,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 return;
 
             Retired = true;
+            _temporalOwnership?.Retire();
             _structureChangesDispatcher.Clear();
             _componentStructureChangesDispatcher.Clear();
             _componentChangesDispatcher.Clear();

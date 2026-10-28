@@ -47,6 +47,12 @@ free of nested aliases.
 `InstallPreparedSchemaValues` is the codec backend primitive. Its prepared
 argument must be exclusively owned and must not be reused after installation.
 Use the snapshot and one-use preparation for normal temporal value ownership.
+Generated codecs also expose `SupportsSchemaValueEstimate` and
+`EstimateSchemaValueBytes`; `snapshot.EstimatedBytes` accounts its private owned
+graph. The declared conservative model is documented in
+[Temporal history](../Temporal/TEMPORAL_HISTORY.md). An estimate does not encode
+the component or measure GC/RSS. Readonly schema graphs can support estimation
+while remaining unsupported for prepared in-place installation.
 Neither API authorizes direct product writes to components obtained through a
 readonly Store path. Future temporal Store operations own admission, selected
 components, scene/Store generations, history leases, structural presence and
