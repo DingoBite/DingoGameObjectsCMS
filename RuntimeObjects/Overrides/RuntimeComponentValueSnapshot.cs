@@ -18,6 +18,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         public Type ComponentRuntimeType => _codec.ComponentRuntimeType;
         public long EstimatedBytes => _codec.EstimateSchemaValueBytes(_values);
 
+        public bool IsOwnedBy(RuntimePatchCodecRegistry registry) => ReferenceEquals(_registry, registry);
+
         public RuntimeComponentValueSnapshot(RuntimePatchCodecRegistry registry, GameRuntimeComponent source)
         {
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));

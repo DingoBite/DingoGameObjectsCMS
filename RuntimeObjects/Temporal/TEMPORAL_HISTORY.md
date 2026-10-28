@@ -5,6 +5,9 @@ captures and immutable read leases. It is the second K1 primitive. Workspace,
 confirmed ingest, restoration of structural presence and coherent Store
 publication belong to subsequent stages.
 
+The next primitive, [confirmed roots and workspaces](TEMPORAL_STATE.md), composes
+this registration without installing intermediate values in live Stores.
+
 The domain Model chooses component schemas for each domain Store, explicitly
 enrols object/component bindings, and supplies a completed boundary. No world
 scan, implicit enrolment, simulation clock or automatic Store flush is added.

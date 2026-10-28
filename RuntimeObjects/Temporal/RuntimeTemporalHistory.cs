@@ -50,6 +50,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private ulong _lastCaptureId;
         private ulong _lastEnrolmentId;
         private bool _captureInProgress;
+        private RuntimeTemporalState _temporalState;
 
         public RuntimeTemporalHistoryState State { get; private set; }
         public int Count { get; private set; }
@@ -109,7 +110,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             component = default;
             if (!IsCurrent())
                 return RuntimeTemporalHistoryResult.StaleOwner;
-            if (_captureInProgress)
+            if (_captureInProgress || _temporalState != null)
                 return RuntimeTemporalHistoryResult.Busy;
             var selection = FindSelection(store);
             if (selection == null || !selection.Contains(typeof(T)))
@@ -156,7 +157,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         {
             if (!IsCurrent())
                 return RuntimeTemporalHistoryResult.StaleOwner;
-            if (_captureInProgress)
+            if (_captureInProgress || _temporalState != null)
                 return RuntimeTemporalHistoryResult.Busy;
             for (var i = 0; i < _bindings.Length; i++)
             {
@@ -175,7 +176,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             capture = default;
             if (!IsCurrent())
                 return RuntimeTemporalHistoryResult.StaleOwner;
-            if (_captureInProgress)
+            if (_captureInProgress || (_temporalState != null && _temporalState.HasOpenOperation))
                 return RuntimeTemporalHistoryResult.Busy;
             if (_lastCaptureId == ulong.MaxValue)
                 throw new InvalidOperationException("Temporal capture identity range is exhausted.");
@@ -300,6 +301,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 throw new InvalidOperationException("Temporal history cannot reset during capture.");
             if (HistoryGeneration == ulong.MaxValue)
                 throw new InvalidOperationException("Temporal history generation range is exhausted.");
+            _temporalState?.Dispose();
             ClearIndex();
             HistoryGeneration++;
         }
@@ -338,6 +340,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private void Close(RuntimeTemporalHistoryState state)
         {
             State = state;
+            _temporalState?.Dispose();
             ClearIndex();
             Array.Clear(_bindings, 0, _bindings.Length);
             foreach (var selection in _stores)
@@ -349,6 +352,74 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             _ring = Array.Empty<RuntimeTemporalHistoryEntry>();
             _registry = null;
             _budget.Release(_ownerBytes);
+        }
+
+        public RuntimeTemporalHistoryResult TryCreateState(RuntimeTemporalCaptureHandle initialHead, out RuntimeTemporalState state)
+        {
+            state = null;
+            if (!IsCurrent())
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            if (_captureInProgress)
+                return RuntimeTemporalHistoryResult.Busy;
+            if (_temporalState != null)
+                return RuntimeTemporalHistoryResult.WriterConflict;
+            var result = TryRead(initialHead, out var lease);
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            using (lease)
+            {
+                var bindings = new List<RuntimeTemporalComponentBinding>();
+                foreach (var binding in _bindings)
+                {
+                    if (binding != null)
+                        bindings.Add(binding);
+                }
+                bindings.Sort(CompareBindings);
+                if (lease.ComponentCount != bindings.Count || lease.StoreCount != _stores.Length)
+                    return RuntimeTemporalHistoryResult.StaleBinding;
+                for (var i = 0; i < bindings.Count; i++)
+                {
+                    if (!bindings[i].IsCurrent || !bindings[i].Handle.Equals(lease.TakeComponent(i)))
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                }
+                for (var i = 0; i < _stores.Length; i++)
+                {
+                    if (!lease.TakeStore(i).Matches(_stores[i].Store) || _stores[i].Store.IsFlushInProgress)
+                        return RuntimeTemporalHistoryResult.StaleBinding;
+                }
+                var prepared = new RuntimeTemporalState(this, _registry, _budget, bindings.ToArray(), _stores);
+                _temporalState = prepared;
+                _captureInProgress = true;
+                try
+                {
+                    result = prepared.TryInitialize(lease);
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                    {
+                        prepared.Dispose();
+                        return result;
+                    }
+                    state = prepared;
+                    return RuntimeTemporalHistoryResult.Success;
+                }
+                catch
+                {
+                    prepared.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    _captureInProgress = false;
+                }
+            }
+        }
+
+        /// <summary>Exact registration authority for the selected-state collaborator.</summary>
+        public bool ValidateState(RuntimeTemporalState state) => ReferenceEquals(_temporalState, state) && IsCurrent();
+
+        public void DetachState(RuntimeTemporalState state)
+        {
+            if (ReferenceEquals(_temporalState, state))
+                _temporalState = null;
         }
 
         private void ClearIndex()

@@ -110,6 +110,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalComponentHandle TakeComponent(int index) => RequireComponents()[index].Handle;
         public GameRuntimeComponent CopyComponent(int index) => RequireComponents()[index].Values.Copy();
 
+        /// <summary>SDK frame composition primitive. The snapshot is immutable; retaining it requires its own accounting.</summary>
+        public RuntimeComponentValueSnapshot SnapshotAt(int index) => RequireComponents()[index].Values;
+
         public T Copy<T>(RuntimeTemporalComponentHandle component) where T : GameRuntimeComponent
         {
             foreach (var captured in RequireComponents())
@@ -160,6 +163,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalCapturedStore TakeStore(int index) => RequireEntry().TakeStore(index);
         public RuntimeTemporalComponentHandle TakeComponent(int index) => RequireEntry().TakeComponent(index);
         public GameRuntimeComponent CopyComponent(int index) => RequireEntry().CopyComponent(index);
+        /// <summary>SDK immutable frame composition; normal readers consume independently owned Copy results.</summary>
+        public RuntimeComponentValueSnapshot SnapshotAt(int index) => RequireEntry().SnapshotAt(index);
         public T Copy<T>(RuntimeTemporalComponentHandle component) where T : GameRuntimeComponent => RequireEntry().Copy<T>(component);
 
         public void Dispose()

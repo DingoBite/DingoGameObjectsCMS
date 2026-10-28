@@ -766,7 +766,8 @@ Notes:
 - high-level code is expected to go through `RuntimeExecutionContext` / `RS`, while low-level infrastructure may still work with explicit realms;
 - generated serialization schemas must stay up to date and checked in;
 - owned schema captures and prepared in-place installation are documented in [Schema values](RuntimeObjects/Overrides/SCHEMA_VALUES.md); transactional Store restore is separate work;
-- selected-component completed history, immutable leases and declared memory budgeting are documented in [Temporal history](RuntimeObjects/Temporal/TEMPORAL_HISTORY.md); workspace and Store restore/publication are separate work;
+- selected-component completed history, immutable leases and declared memory budgeting are documented in [Temporal history](RuntimeObjects/Temporal/TEMPORAL_HISTORY.md);
+- independent confirmed roots, private copy-on-first-write and immutable prediction candidates are documented in [Temporal state](RuntimeObjects/Temporal/TEMPORAL_STATE.md); live Store restore/publication is separate work;
 - a full persistence service is not included out of the box;
 - the Mirror layer is optional, but if you use it, you must respect the snapshot/delta contract;
 - versioning helps with shape evolution, but migration policy still has to be designed at the project level.

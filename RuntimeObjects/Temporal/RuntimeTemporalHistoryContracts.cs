@@ -20,6 +20,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         ComponentNotSelected,
         BindingLimitExceeded,
         Busy,
+        BaselineMismatch,
+        IncompleteState,
+        SchemaMismatch,
+        StaleOperation,
     }
 
     public readonly struct RuntimeTemporalCaptureHandle : IEquatable<RuntimeTemporalCaptureHandle>
@@ -89,6 +93,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             StoreGeneration = store.StoreGeneration;
             StoreRevision = store.StoreRevision;
             DirtyPublishVersion = store.DirtyPublishVersion;
+        }
+
+        public RuntimeTemporalCapturedStore(FixedString32Bytes storeId, StoreRealm realm, uint epoch, uint storeGeneration, ulong storeRevision, ulong dirtyPublishVersion)
+        {
+            StoreId = storeId;
+            Realm = realm;
+            Epoch = epoch;
+            StoreGeneration = storeGeneration;
+            StoreRevision = storeRevision;
+            DirtyPublishVersion = dirtyPublishVersion;
         }
 
         public bool Matches(RuntimeStore store) => StoreId.Equals(store.Id) && Realm == store.Realm && Epoch == store.Epoch && StoreGeneration == store.StoreGeneration && StoreRevision == store.StoreRevision && DirtyPublishVersion == store.DirtyPublishVersion;
