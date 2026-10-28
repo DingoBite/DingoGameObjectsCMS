@@ -468,6 +468,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(source, Does.Contain(".GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeCommandSchemaReadonlyLeaf.@Count))"));
             Assert.That(source, Does.Not.Match(@"value\.@Leaf\.@Count\s*=(?!=)"));
             Assert.That(source, Does.Not.Match(@"result\.@Leaf\.@Count\s*=(?!=)"));
+            Assert.That(source, Does.Not.Contain("SupportsPreparedSchemaRestore"));
+            Assert.That(source, Does.Not.Contain("InstallPreparedSchemaValuesTyped"));
             Assert.Throws<InvalidOperationException>(() => RuntimeCommandSchemaGenerator.Generate(Profile(new RuntimeCommandSchemaDeclaration(8, typeof(RuntimeCommandSchemaReadonlyComponentCommand)))));
         }
 
@@ -482,6 +484,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(source, Does.Contain(".SetValue(boxed"));
             Assert.That(source, Does.Not.Match(@"value\.@Rows\s*=(?!=)"));
             Assert.That(source, Does.Not.Match(@"result\.@Rows\s*=(?!=)"));
+            Assert.That(source, Does.Not.Contain("SupportsPreparedSchemaRestore"));
+            Assert.That(source, Does.Not.Contain("InstallPreparedSchemaValuesTyped"));
         }
 
         private RuntimeCommandSchemaGenerationProfile AutoProfile(RuntimeCommandSchemaRegistry previous, params RuntimeCommandSchemaDeclaration[] declarations) => new(_output, "CommandSchemaFixtures", "GeneratedCommands", () => previous, declarations);

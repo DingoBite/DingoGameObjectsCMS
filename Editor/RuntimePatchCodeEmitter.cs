@@ -238,6 +238,11 @@ namespace DingoGameObjectsCMS.Editor
             EmitFieldInfoLookup(builder, component, componentType);
             builder.Line();
             EmitClone(builder, component, componentType);
+            if (CanInstallPreparedSchemaValues(component))
+            {
+                builder.Line();
+                EmitPreparedSchemaRestore(builder, component, componentType);
+            }
             builder.Line();
             EmitCanonicalWrite(builder, component, componentType);
             builder.Line();
@@ -309,6 +314,53 @@ namespace DingoGameObjectsCMS.Editor
             }
             builder.Line("return result;");
             builder.Close();
+        }
+
+        private static bool CanInstallPreparedSchemaValues(RuntimePatchGeneratedComponentDescriptor component)
+        {
+            foreach (var field in component.Fields)
+            {
+                if (field.Field.IsInitOnly || !CanInstallPreparedSchemaValue(field.ValueType))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool CanInstallPreparedSchemaValue(RuntimePatchGeneratedTypeDescriptor descriptor)
+        {
+            if (descriptor.Kind != RuntimePatchGeneratedValueKind.Struct)
+                return true;
+            foreach (var member in descriptor.Members)
+            {
+                if (member.Field.IsInitOnly || !CanInstallPreparedSchemaValue(member.ValueType))
+                    return false;
+            }
+            return true;
+        }
+
+        private static void EmitPreparedSchemaRestore(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedComponentDescriptor component, string componentType)
+        {
+            builder.Line("public override bool SupportsPreparedSchemaRestore => true;");
+            builder.Line();
+            builder.Open($"protected override void InstallPreparedSchemaValuesTyped({componentType} target, {componentType} prepared)");
+            foreach (var field in component.Fields)
+            {
+                EmitPreparedSchemaAssignment(builder, field.ValueType, $"target.{FieldAccess(field.Field.Name)}", $"prepared.{FieldAccess(field.Field.Name)}");
+            }
+            builder.Close();
+        }
+
+        private static void EmitPreparedSchemaAssignment(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedTypeDescriptor descriptor, string target, string prepared)
+        {
+            if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
+            {
+                foreach (var member in descriptor.Members)
+                {
+                    EmitPreparedSchemaAssignment(builder, member.ValueType, $"{target}.{FieldAccess(member.Field.Name)}", $"{prepared}.{FieldAccess(member.Field.Name)}");
+                }
+                return;
+            }
+            builder.Line($"{target} = {prepared};");
         }
 
         private static void EmitCanonicalWrite(

@@ -7,6 +7,7 @@ using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using NUnit.Framework;
 using UnityEngine;
+using UnityEngine.Scripting;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -94,6 +95,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public float[] Floats;
         public int[] Integers;
         public RuntimePatchArrayValue[] Nested;
+    }
+
+    [Serializable, Preserve]
+    public class RuntimePatchSchemaRestoreFixture_GRC : RuntimePatchInheritedFixtureBase_GRC
+    {
+        public RuntimePatchPlacementFixture Placement;
+        public RuntimePatchArrayValue Nested;
+        [NonSerialized] public Action Binding;
     }
 
     // Observes values handed to the binary lane, keeping authoring JSON tests
@@ -235,6 +244,32 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(source, Does.Not.Contain(".@Integers.Count"));
             Assert.That(source, Does.Not.Contain(".@Floats.Count"));
             Assert.That(source, Does.Not.Contain(".Add(item"));
+        }
+
+        [Test]
+        public void PreparedSchemaRestoreTransfersOnlySchemaLeavesAndOwnedCollections()
+        {
+            var descriptor = RuntimePatchSchemaDiscovery.DescribeComponent(typeof(RuntimePatchSchemaRestoreFixture_GRC), 9906);
+            var manifest = RuntimePatchSchemaReconciler.Reconcile(new[] { descriptor.Schema }, "cms-restore-tests", 1);
+            RuntimePatchSchemaGenerationCore.BindReconciledSchema(new[] { descriptor }, manifest);
+            var source = RuntimePatchCodeEmitter.Generate(manifest, new[] { descriptor }, new RuntimePatchCodeEmissionProfile("DingoGameObjectsCMS.Tests.Generated", "CmsRestorePatchRegistry"));
+            var start = source.IndexOf("protected override void InstallPreparedSchemaValuesTyped(", StringComparison.Ordinal);
+            var end = source.IndexOf("protected override void WriteCanonicalTyped(", start, StringComparison.Ordinal);
+            var install = source.Substring(start, end - start);
+
+            Assert.That(source, Does.Contain("public override bool SupportsPreparedSchemaRestore => true;"));
+            Assert.That(install, Does.Contain("target.@BaseValue = prepared.@BaseValue;"));
+            Assert.That(install, Does.Contain("target.@Nested.@Indices = prepared.@Nested.@Indices;"));
+            Assert.That(install, Does.Contain("target.@Placement.@Instance.@InstanceGuid = prepared.@Placement.@Instance.@InstanceGuid;"));
+            Assert.That(install, Does.Contain("target.@Placement.@Instance.@Patch = prepared.@Placement.@Instance.@Patch;"));
+            Assert.That(install, Does.Not.Contain("target.@Placement ="));
+            Assert.That(install, Does.Not.Contain("target.@Placement.@Instance ="));
+            Assert.That(install, Does.Not.Contain(".@Overrides"));
+            Assert.That(install, Does.Not.Contain(".@Binding"));
+            Assert.That(install, Does.Not.Contain("Clone"));
+            Assert.That(install, Does.Not.Contain("Decode"));
+            Assert.That(install, Does.Not.Contain("GetField"));
+            Assert.That(install, Does.Not.Contain("new "));
         }
 
         [TestCase(typeof(RuntimePatchLayoutJaggedArray_GRC))]

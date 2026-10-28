@@ -19,6 +19,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         public readonly uint ComponentTypeId;
         public abstract Type ComponentRuntimeType { get; }
         public abstract uint FieldCount { get; }
+        public virtual bool SupportsPreparedSchemaRestore => false;
 
         protected RuntimeComponentPatchCodec(uint componentTypeId)
         {
@@ -144,6 +145,46 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
 
         public abstract GameRuntimeComponent Clone(GameRuntimeComponent value);
         public abstract GameRuntimeComponent CreateDefault();
+
+        /// <summary>Creates an exclusively owned copy of the schema values, without runtime bindings.</summary>
+        public GameRuntimeComponent CloneOwnedSchemaValues(GameRuntimeComponent value)
+        {
+            RequirePreparedSchemaRestore(value);
+            var copy = Clone(value);
+            if (copy == null || copy.GetType() != ComponentRuntimeType || ReferenceEquals(copy, value))
+                throw new InvalidOperationException($"Codec {ComponentTypeId} did not create an owned schema value copy.");
+            return copy;
+        }
+
+        /// <summary>
+        /// Transfers exclusively owned prepared schema values into an existing component. The caller owns
+        /// Store write admission and publication; this primitive does not dirty or publish the component.
+        /// The prepared value must not be reused or exposed after the transfer.
+        /// </summary>
+        public void InstallPreparedSchemaValues(GameRuntimeComponent target, GameRuntimeComponent prepared)
+        {
+            RequirePreparedSchemaRestore(target);
+            RequirePreparedSchemaRestore(prepared);
+            if (ReferenceEquals(target, prepared))
+                throw new InvalidOperationException("Prepared schema values must be independent of their target.");
+            InstallPreparedSchemaValuesCore(target, prepared);
+        }
+
+        protected virtual void InstallPreparedSchemaValuesCore(GameRuntimeComponent target, GameRuntimeComponent prepared)
+        {
+            throw new NotSupportedException($"Codec {ComponentTypeId} does not support prepared schema restore.");
+        }
+
+        private void RequirePreparedSchemaRestore(GameRuntimeComponent value)
+        {
+            if (!SupportsPreparedSchemaRestore)
+                throw new NotSupportedException($"Codec {ComponentTypeId} does not support prepared schema restore.");
+            if (value == null)
+                throw new ArgumentNullException(nameof(value));
+            if (value.GetType() != ComponentRuntimeType)
+                throw new InvalidOperationException($"Schema restore expected {ComponentRuntimeType.FullName}, received {value.GetType().FullName}.");
+        }
+
         protected abstract void WriteCanonical(
             CanonicalPatchBinaryWriter writer,
             GameRuntimeComponent value,
@@ -317,6 +358,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         }
 
         protected abstract T CloneTyped(T value);
+        protected override void InstallPreparedSchemaValuesCore(GameRuntimeComponent target, GameRuntimeComponent prepared)
+        {
+            InstallPreparedSchemaValuesTyped((T)target, (T)prepared);
+        }
+
+        protected virtual void InstallPreparedSchemaValuesTyped(T target, T prepared)
+        {
+            throw new NotSupportedException($"Codec {ComponentTypeId} does not support prepared schema restore.");
+        }
+
         protected abstract void WriteCanonicalTyped(
             CanonicalPatchBinaryWriter writer,
             T value,
