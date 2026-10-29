@@ -1,9 +1,11 @@
-# Temporal protocol contracts (K2 phases 1–2)
+# Temporal protocol contracts (K2 phases 1–3)
 
 The temporal protocol extends the existing CMS command codecs and K1 value
 history. Typed tick-input delivery is implemented as an opt-in profile. Coherent
-sample delivery, temporal ingest, physics drivers and native restore belong to
-later phases. Existing Diggers composition keeps its reliable input profile.
+value capture, exact-base codecs and bounded whole-envelope assembly are available
+as SDK primitives. Live sample admission, temporal ingest, physics drivers and
+native restore belong to later phases. Existing Diggers composition keeps its
+reliable input profile.
 
 ## Typed consumption
 
@@ -61,9 +63,10 @@ despawn. Canonical state and input proof hashes bind content to the manifest.
 These hashes are commitments, not evidence that a consumer has applied values.
 
 Absolute samples have no value base. Delta metadata identifies the exact earlier
-sample and manifest of the same stream lifetime. Actual baseline retention,
-exact-base encoding/decoding, fragment completeness and dependency resolution
-are later K2 phases. A patch from old B10 must never be applied to current B12
+sample and manifest of the same stream lifetime. Phase 3 implements baseline
+retention, exact-base encoding/decoding and fragment completeness. Dependency
+admission and confirmed-state integration remain future protocol-owner work.
+A patch from old B10 must never be applied to current B12
 merely because B12 is the latest confirmed root.
 
 Decoded and applied proofs are separate types. Decoded means a complete canonical
@@ -82,7 +85,7 @@ declarations, incompatible catalogs and unmet peer requirements fail before
 session readiness. Null/empty new catalog means no corresponding declarations;
 registered non-empty catalogs must exactly match the actual sealed registries.
 
-`RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES` is `TickInput` in phase 2.
+`RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES` remains `TickInput` in phase 3.
 Local server templates and client expectations reject advertised unimplemented
 delivery features. Pure compatibility validation can describe future mutually
 supported features; that does not enable their runtime owners. Registering
@@ -175,3 +178,79 @@ The protocol context validates generated input semantics and coherent profiles
 against its exact schemas. The future physics module supplies completed clock
 boundaries and domain dependency semantics; CMS does not depend on Diggers,
 FishNet or PhysX for these contracts.
+
+## Coherent canonical values and exact baselines
+
+`RuntimeCoherentSampleCache.TryCaptureCompleted` reads one completed K1 history
+capture owned by that history, in the Server realm. All objects and every selected
+component slot come from that same multi-Store boundary. Explicit absent component
+slots are required. Domain completion attestation remains the domain's job; the
+SDK does not infer a native simulation tick from wall time or run a clock.
+
+A cache frame retains immutable typed `RuntimeComponentValueSnapshot` values and
+a full logical manifest. It charges values and metadata independently of the
+source history, so releasing K1 history cannot make network values unaccounted.
+Copies returned to consumers are independently owned. A frozen reference map
+translates exact network Store generations into local epochs and admits only
+declared present objects or decode dependencies. Historical encoding never asks
+live Stores whether an old object still exists. Each admission narrows a supplied
+map to the manifest's actual scope.
+
+The cache has explicit indexed/retained entry limits and reuses
+`RuntimeTemporalHistoryBudget` for bytes and pins. Index eviction prevents a new
+lookup but preserves values, identity and charges held by existing leases; those
+leases can retain an operation pin while the owner is alive. Owner disposal
+prevents new operations while already borrowed immutable values survive until
+the last lease is released. These are owner-thread APIs, like K1 history.
+
+`RuntimeCoherentSampleCodec` encodes absolute values or generated field patches
+against the exact supplied baseline identity/hash, stream, profile, clock lifetime
+and Store generations. It also encodes sparse manifest collection changes, so
+one changed field does not resend the entire unchanged object/component catalog.
+Object/component incarnation changes require full values, not inherited fields.
+The receiver remaps old local epoch aliases in a transient comparison workspace;
+the final canonical hash uses only the new exact scope. Predicted heads and the
+latest cached sample are never implicit decode bases.
+
+One sample identity commits to one encoding/base and manifest. A sender cannot
+relabel a delta as an absolute retry with the same identity; a new absolute
+sample needs a new sequence. Reusing an indexed or still-pinned identity with
+conflicting content fails. Protocol-level retirement certificates and reset policy
+will extend this invariant beyond released cache entries in the lifecycle phase.
+
+## Fragment assembly and the future ingest boundary
+
+`RuntimeCoherentSampleTransportBudget.Split` measures the actual woven Mirror
+frame and its payload prefix/batching overhead against the active unreliable
+transport's packet size, or an explicitly supplied packet budget. There are no
+per-game TYPE or payload-limit constants. The SDK also enforces independent hard
+sample/fragment-count ceilings. Custom readers bound hash lengths and validate
+partition lengths before copying, including oversized varuint declarations.
+
+An assembler owns one stream lifetime, a bounded number of pending buffers and
+identity certificates, a byte/pin budget and an explicit absolute assembly TTL.
+Fragments can arrive out of order. Duplicate fragments do not refresh the TTL.
+Conflicting headers or bytes cannot be accepted under one retained identity.
+Integrity covers the whole encoded envelope. Only a complete integrity-checked
+message produces an assembly lease; Store-sized subsets never become visible.
+An explicit retirement floor prevents old identities from being resurrected.
+
+Pass the assembly lease to `RuntimeCoherentSampleCodec.Decode` to cross-check
+outer sample/hash against the inner header before any decoded cache admission.
+`ReadHeader` allows exact-base lookup before sparse manifest materialization.
+Missing bases do not decode against the latest frame: retain the assembly within
+its budget for an explicit retry, or dispose it and request recovery later.
+The codec verifies the full logical manifest and canonical value hash before
+admitting the whole frame. Decode does not mutate any RuntimeStore.
+
+The consumer must still establish reliable Store/decode dependencies and current
+authorization/owner fences before confirmed ingest. Assembly or successful value
+decode does not issue decoded/applied ACK, publish a confirmed head, run native
+restore or release input prediction. These operations belong to phase 4 and the
+future physics owner. Consequently `CoherentSamples` remains unadvertisable.
+
+Memory accounting is the agreed conservative schema model, not an exact GC cap.
+It covers retained graphs, known staging work and evicted pinned entries.
+Generated collection readers validate the minimum available canonical bytes
+before allocating lists/arrays. Arbitrary custom codec/constructor allocations
+are not proved bounded by a wire length and remain that codec owner's contract.

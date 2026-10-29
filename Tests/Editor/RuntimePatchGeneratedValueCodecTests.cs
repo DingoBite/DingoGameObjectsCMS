@@ -413,6 +413,45 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 new CanonicalPatchBinaryReader(hashWriter.ToArray()).ReadHash128());
         }
 
+        [TestCase(1_000_000, 4, 0)]
+        [TestCase(3, 4, 11)]
+        [TestCase(2, 36, 71)]
+        public void CollectionPreflightRejectsCountsThatCannotFitBeforeAllocation(int count, int minimumElementBytes, int available)
+        {
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteInt32(count);
+            writer.WriteRawBytes(new byte[available]);
+            var reader = new CanonicalPatchBinaryReader(writer.ToArray());
+            Assert.Throws<FormatException>(() => RuntimePatchGeneratedValueCodec.ReadCollectionCount(reader, minimumElementBytes));
+            Assert.That(reader.Position, Is.EqualTo(sizeof(int)), "The preflight does not read or materialize any collection element.");
+        }
+
+        [TestCase(-1, 4, 0)]
+        [TestCase(0, 4, 0)]
+        [TestCase(3, 4, 12)]
+        [TestCase(10, 0, 0)]
+        public void CollectionPreflightPreservesNullEmptyExactAndUnknownMinimum(int count, int minimumElementBytes, int available)
+        {
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteInt32(count);
+            writer.WriteRawBytes(new byte[available]);
+            Assert.That(RuntimePatchGeneratedValueCodec.ReadCollectionCount(new CanonicalPatchBinaryReader(writer.ToArray()), minimumElementBytes), Is.EqualTo(count));
+        }
+
+        [TestCase(typeof(RuntimePatchLayoutIntList_GRC), 4)]
+        [TestCase(typeof(RuntimePatchLayoutStructList_GRC), 8)]
+        [TestCase(typeof(RuntimePatchArrayFixture_GRC), 8)]
+        public void GeneratedCollectionReadersValidateDescriptorMinimumBeforeReservingCapacity(Type fixture, int minimumElementBytes)
+        {
+            var descriptor = RuntimePatchSchemaDiscovery.DescribeComponent(fixture, 9907);
+            var manifest = RuntimePatchSchemaReconciler.Reconcile(new[] { descriptor.Schema }, "cms-count-preflight", 1);
+            RuntimePatchSchemaGenerationCore.BindReconciledSchema(new[] { descriptor }, manifest);
+            var source = RuntimePatchCodeEmitter.Generate(manifest, new[] { descriptor }, new RuntimePatchCodeEmissionProfile("DingoGameObjectsCMS.Tests.Generated", "CmsCountPreflightRegistry"));
+            var countCheck = source.IndexOf($"RuntimePatchGeneratedValueCodec.ReadCollectionCount(reader, {minimumElementBytes})", StringComparison.Ordinal);
+            Assert.That(countCheck, Is.GreaterThanOrEqualTo(0));
+            Assert.That(source.IndexOf("var list", countCheck, StringComparison.Ordinal), Is.GreaterThan(countCheck));
+        }
+
         private static RuntimeObjectPatch RuntimePatch()
         {
             var patch = new RuntimeObjectPatch("runtime-schema");

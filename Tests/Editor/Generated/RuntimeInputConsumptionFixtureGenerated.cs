@@ -248,7 +248,7 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
         private static global::System.Collections.Generic.List<global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition> ReadField_2(CanonicalPatchBinaryReader reader, RuntimePatchCodecContext context)
         {
             var value = default(global::System.Collections.Generic.List<global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition>);
-            var count0 = RuntimePatchGeneratedValueCodec.ReadCollectionCount(reader);
+            var count0 = RuntimePatchGeneratedValueCodec.ReadCollectionCount(reader, 13);
             if (count0 < 0)
                 value = null;
             else

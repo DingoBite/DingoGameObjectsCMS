@@ -21,16 +21,23 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             }
         }
 
-        public static int ReadCollectionCount(CanonicalPatchBinaryReader reader)
+        public static int ReadCollectionCount(CanonicalPatchBinaryReader reader) => ReadCollectionCount(reader, 0);
+
+        /// <summary>Rejects impossible counts before a generated array/list reserves its capacity. Zero preserves codecs without a known minimum.</summary>
+        public static int ReadCollectionCount(CanonicalPatchBinaryReader reader, int minimumElementBytes)
         {
             if (reader == null)
                 throw new ArgumentNullException(nameof(reader));
+            if (minimumElementBytes < 0)
+                throw new ArgumentOutOfRangeException(nameof(minimumElementBytes));
             var count = reader.ReadInt32();
             if (count < -1 || count > MAX_COLLECTION_ELEMENTS)
             {
                 throw new FormatException(
                     $"Canonical collection count {count} is outside supported range -1..{MAX_COLLECTION_ELEMENTS}.");
             }
+            if (minimumElementBytes > 0 && count > (reader.Length - reader.Position) / minimumElementBytes)
+                throw new FormatException($"Canonical collection count {count} cannot fit its minimum element encoding in the remaining payload.");
             return count;
         }
 

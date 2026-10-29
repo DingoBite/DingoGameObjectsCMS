@@ -276,6 +276,19 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void GeneratedCanonicalReaderRejectsHugeTruncatedCollectionBeforeCapacityAllocation()
+        {
+            var registry = CreateRegistry();
+            var codec = registry.Get(typeof(RuntimeSnapshotFixture_GRC));
+            var context = new RuntimePatchArrayTestContext();
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteInt32(10); // Count precedes the Indices array in this fixture's generated canonical field order.
+            writer.WriteInt32(RuntimePatchGeneratedValueCodec.MAX_COLLECTION_ELEMENTS);
+            var error = Assert.Throws<FormatException>(() => codec.DecodeCanonical(writer.ToArray(), context));
+            Assert.That(error.Message, Does.Contain("minimum element encoding"));
+        }
+
+        [Test]
         public void AppliedPreparedValueCannotBeAppliedAgainOrChangedByDispose()
         {
             var registry = CreateRegistry();

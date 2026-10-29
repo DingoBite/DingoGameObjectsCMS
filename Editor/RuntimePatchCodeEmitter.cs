@@ -726,7 +726,7 @@ namespace DingoGameObjectsCMS.Editor
             {
                 var index = temporaryIndex++;
                 var elementType = ListElementType(descriptor);
-                builder.Line($"var count{index} = RuntimePatchGeneratedValueCodec.ReadCollectionCount(reader);");
+                builder.Line($"var count{index} = RuntimePatchGeneratedValueCodec.ReadCollectionCount(reader, {MinimumCanonicalBytes(elementType)});");
                 builder.Line($"if (count{index} < 0)");
                 builder.Line($"    {target} = null;");
                 builder.Line("else");
@@ -948,6 +948,51 @@ namespace DingoGameObjectsCMS.Editor
                     return WriteEnumStatement(descriptor.EnumUnderlyingType, value);
                 default:
                     throw new InvalidOperationException($"Cannot emit scalar write for {descriptor.Kind}.");
+            }
+        }
+
+        private static int MinimumCanonicalBytes(RuntimePatchGeneratedTypeDescriptor descriptor)
+        {
+            switch (descriptor.Kind)
+            {
+                case RuntimePatchGeneratedValueKind.Boolean:
+                case RuntimePatchGeneratedValueKind.Byte:
+                case RuntimePatchGeneratedValueKind.SByte:
+                case RuntimePatchGeneratedValueKind.RuntimeInstance:
+                case RuntimePatchGeneratedValueKind.RuntimeObjectPatch:
+                    return 1;
+                case RuntimePatchGeneratedValueKind.Int16:
+                case RuntimePatchGeneratedValueKind.UInt16:
+                case RuntimePatchGeneratedValueKind.Int32:
+                case RuntimePatchGeneratedValueKind.UInt32:
+                case RuntimePatchGeneratedValueKind.Single:
+                case RuntimePatchGeneratedValueKind.String:
+                case RuntimePatchGeneratedValueKind.ListVector2Int:
+                case RuntimePatchGeneratedValueKind.List:
+                case RuntimePatchGeneratedValueKind.Array:
+                    return 4;
+                case RuntimePatchGeneratedValueKind.Int64:
+                case RuntimePatchGeneratedValueKind.UInt64:
+                case RuntimePatchGeneratedValueKind.Double:
+                case RuntimePatchGeneratedValueKind.Int2:
+                case RuntimePatchGeneratedValueKind.Float2:
+                case RuntimePatchGeneratedValueKind.Vector2Int:
+                    return 8;
+                case RuntimePatchGeneratedValueKind.Hash128:
+                    return 36;
+                case RuntimePatchGeneratedValueKind.Enum:
+                    if (descriptor.EnumUnderlyingType == typeof(byte) || descriptor.EnumUnderlyingType == typeof(sbyte))
+                        return 1;
+                    return descriptor.EnumUnderlyingType == typeof(long) || descriptor.EnumUnderlyingType == typeof(ulong) ? 8 : 4;
+                case RuntimePatchGeneratedValueKind.Struct:
+                    var bytes = 0;
+                    foreach (var member in descriptor.Members)
+                    {
+                        bytes = checked(bytes + MinimumCanonicalBytes(member.ValueType));
+                    }
+                    return bytes;
+                default:
+                    throw new InvalidOperationException($"Cannot determine the canonical lower bound for {descriptor.Kind}.");
             }
         }
 
