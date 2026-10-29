@@ -117,6 +117,18 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
             return result;
         }
 
+        protected override global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionAtomTestCommand RemapCanonicalOwnedValuesTyped(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionAtomTestCommand owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            if (GetType() != typeof(RuntimeInputConsumptionAtomFixtureGenerated_CommandCodec_1) || !originalContext.SupportsIndependentCanonicalRemap || !targetContext.SupportsIndependentCanonicalRemap)
+                return base.RemapCanonicalOwnedValuesTyped(owned, originalContext, targetContext);
+            owned.@Cell = RemapField_0(owned.@Cell, originalContext, targetContext);
+            owned.@Grid = RemapField_1(owned.@Grid, originalContext, targetContext);
+            owned.@Hash = RemapField_2(owned.@Hash, originalContext, targetContext);
+            owned.@Motion = RemapField_3(owned.@Motion, originalContext, targetContext);
+            owned.@Target = RemapField_4(owned.@Target, originalContext, targetContext);
+            return owned;
+        }
+
         protected override void CollectFieldPatchesTyped(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionAtomTestCommand baseline, global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionAtomTestCommand current, List<FieldPatch> fields, RuntimePatchCodecContext context)
         {
             if (!AreField_0Equal(baseline.@Cell, current.@Cell, context))
@@ -191,6 +203,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
             return result;
         }
 
+        private static global::UnityEngine.Vector2Int RemapField_0(global::UnityEngine.Vector2Int value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            var result = default(global::UnityEngine.Vector2Int);
+            result = value;
+            return result;
+        }
+
         private static byte[] EncodeField_0(global::UnityEngine.Vector2Int value, RuntimePatchCodecContext context)
         {
             using var writer = new CanonicalPatchBinaryWriter();
@@ -226,6 +245,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
         }
 
         private static global::Unity.Mathematics.int2 CloneField_1(global::Unity.Mathematics.int2 value)
+        {
+            var result = default(global::Unity.Mathematics.int2);
+            result = value;
+            return result;
+        }
+
+        private static global::Unity.Mathematics.int2 RemapField_1(global::Unity.Mathematics.int2 value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
         {
             var result = default(global::Unity.Mathematics.int2);
             result = value;
@@ -273,6 +299,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
             return result;
         }
 
+        private static global::UnityEngine.Hash128 RemapField_2(global::UnityEngine.Hash128 value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            var result = default(global::UnityEngine.Hash128);
+            result = value;
+            return result;
+        }
+
         private static byte[] EncodeField_2(global::UnityEngine.Hash128 value, RuntimePatchCodecContext context)
         {
             using var writer = new CanonicalPatchBinaryWriter();
@@ -314,6 +347,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
             return result;
         }
 
+        private static global::Unity.Mathematics.float2 RemapField_3(global::Unity.Mathematics.float2 value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            var result = default(global::Unity.Mathematics.float2);
+            result = new global::Unity.Mathematics.float2(RuntimeCanonicalValueNormalization.Single(value.x), RuntimeCanonicalValueNormalization.Single(value.y));
+            return result;
+        }
+
         private static byte[] EncodeField_3(global::Unity.Mathematics.float2 value, RuntimePatchCodecContext context)
         {
             using var writer = new CanonicalPatchBinaryWriter();
@@ -352,6 +392,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
         {
             var result = default(global::DingoGameObjectsCMS.RuntimeObjects.RuntimeInstance);
             result = value;
+            return result;
+        }
+
+        private static global::DingoGameObjectsCMS.RuntimeObjects.RuntimeInstance RemapField_4(global::DingoGameObjectsCMS.RuntimeObjects.RuntimeInstance value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            var result = default(global::DingoGameObjectsCMS.RuntimeObjects.RuntimeInstance);
+            result = originalContext.RemapRuntimeInstance(value, targetContext);
             return result;
         }
 

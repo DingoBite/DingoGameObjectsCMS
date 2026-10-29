@@ -45,6 +45,57 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void CanonicalHashPreservesArbitraryDeclarationOrderAndRejectsDuplicateSlots()
+        {
+            using var sample = Frame(10, new Dictionary<long, GameRuntimeComponent> { [3] = Atom(3), [1] = Atom(1), [2] = Atom(2) });
+            var frame = sample.Frame;
+            var values = Enumerable.Range(0, frame.Count).Select(frame.ComponentAt).Reverse().ToArray();
+            var objects = frame.Manifest.Objects.Reverse().ToArray();
+            Assert.That(RuntimeCoherentSampleStateCanonical.CalculateHash(_registry, frame.ReferenceMap.Context, objects, values), Is.EqualTo(frame.Manifest.CanonicalStateHash));
+            Assert.That(RuntimeCoherentSampleStateCanonical.CalculateHash(_registry, frame.ReferenceMap.Context, frame.Manifest, values), Is.EqualTo(frame.Manifest.CanonicalStateHash));
+            values[1] = values[0];
+            Assert.Throws<ArgumentException>(() => RuntimeCoherentSampleStateCanonical.CalculateHash(_registry, frame.ReferenceMap.Context, objects, values));
+            Assert.Throws<ArgumentException>(() => RuntimeCoherentSampleStateCanonical.CalculateHash(_registry, frame.ReferenceMap.Context, frame.Manifest, values));
+        }
+
+        [Test]
+        public void CanonicalAppendPreservesPrefixSuffixAndFloatCanonicalBytes()
+        {
+            using var sample = Frame(10, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(1) });
+            var codec = _registry.Get(1);
+            var value = Atom(1);
+            value.Motion = new float2(BitConverter.Int32BitsToSingle(unchecked((int)0x80000000)), BitConverter.Int32BitsToSingle(unchecked((int)0xffc00123)));
+            var context = sample.Frame.ReferenceMap.Context;
+            var expected = codec.EncodeCanonical(value, context);
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteUInt32(0x12345678);
+            var block = writer.BeginLengthPrefixedBlock();
+            codec.WriteCanonicalTo(writer, value, context);
+            writer.EndLengthPrefixedBlock(block);
+            writer.WriteUInt32(0x87654321);
+            var reader = new CanonicalPatchBinaryReader(writer.ToArray());
+            Assert.That(reader.ReadUInt32(), Is.EqualTo(0x12345678u));
+            Assert.That(reader.ReadBytes(), Is.EqualTo(expected));
+            Assert.That(reader.ReadUInt32(), Is.EqualTo(0x87654321u));
+            reader.RequireEnd();
+        }
+
+        [Test]
+        public void EncodingFreezesCustomPayloadBeforeTheNextCodecReusesItsArray()
+        {
+            Reset(new RuntimeCoherentSampleReusedPayloadCodec());
+            using var baseline = Frame(10, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(1), [2] = Atom(2) });
+            using var current = Frame(11, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(31), [2] = Atom(47) }, baseline);
+            Assert.That(_decoder.Decode(_encoder.Encode(baseline), References(baseline.Frame.Manifest, 9), null, out var decodedBase), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            _owned.Add(decodedBase);
+            var encoded = _encoder.Encode(current, baseline);
+            Assert.That(_decoder.Decode(encoded, References(current.Frame.Manifest, 9), decodedBase, out var decoded), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            _owned.Add(decoded);
+            Assert.That(decoded.Frame.Copy<RuntimeInputConsumptionAtomTestCommand>(_store, 1).Motion, Is.EqualTo(new float2(31, 32)));
+            Assert.That(decoded.Frame.Copy<RuntimeInputConsumptionAtomTestCommand>(_store, 2).Motion, Is.EqualTo(new float2(47, 48)));
+        }
+
+        [Test]
         public void AbsoluteRoundTripOwnsValuesAndNeverExecutesRuntimeBindings()
         {
             var source = Atom(1);
@@ -206,6 +257,68 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void DecodedValuesAreCanonicalizedOnceAtTheirCacheAdmissionBoundary()
+        {
+            var codec = new RuntimeCoherentSampleAtomEncodeProbe();
+            Reset(codec);
+            using var source = Frame(10, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(1), [2] = Atom(2) });
+            var encoded = _encoder.Encode(source);
+            codec.EncodeCalls = 0;
+
+            Assert.That(_decoder.Decode(encoded, References(source.Frame.Manifest, 99), null, out var decoded), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            _owned.Add(decoded);
+
+            Assert.That(codec.EncodeCalls, Is.EqualTo(2), "Decoded values have one canonical commitment check, including cache admission.");
+            Assert.That(decoded.Frame.Copy<RuntimeInputConsumptionAtomTestCommand>(_store, 1).Motion, Is.EqualTo(new float2(1, 2)));
+            Assert.That(decoded.Frame.Copy<RuntimeInputConsumptionAtomTestCommand>(_store, 2).Motion, Is.EqualTo(new float2(2, 3)));
+        }
+
+        [Test]
+        public void StructurallyValidSubstitutedValuesFailCanonicalCommitmentWithoutPublication()
+        {
+            using var source = Frame(10, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(1) });
+            using var different = Frame(11, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(99) });
+            var original = _encoder.Encode(source);
+            var changedReader = new CanonicalPatchBinaryReader(_encoder.Encode(different));
+            changedReader.ReadUInt32(); changedReader.ReadUInt32(); changedReader.ReadBytes();
+            var substituted = RewriteEnvelope(original, values: changedReader.ReadBytes());
+            var retained = _budget.RetainedBytes;
+            var pins = _budget.ActiveReadLeases;
+
+            var error = Assert.Throws<FormatException>(() => _decoder.Decode(substituted, References(source.Frame.Manifest, 99), null, out _));
+
+            Assert.That(error.Message, Does.Contain("canonical state commitment"));
+            Assert.That(_client.IndexedCount, Is.Zero);
+            Assert.That(_client.RetainedCount, Is.Zero);
+            Assert.That(_budget.RetainedBytes, Is.EqualTo(retained));
+            Assert.That(_budget.ActiveReadLeases, Is.EqualTo(pins));
+        }
+
+        [Test]
+        public void ValidCanonicalValuesWithConflictingRetainedIdentityReturnBaselineMismatch()
+        {
+            using var source = Frame(10, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(1) });
+            var encoded = _encoder.Encode(source);
+            Assert.That(_decoder.Decode(encoded, References(source.Frame.Manifest, 99), null, out var first), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            _owned.Add(first);
+            var original = source.Frame.Manifest;
+            var changed = new RuntimeCoherentSampleManifest(original.Sample, new RuntimeCoherentSampleBoundary(original.Boundary.ClockId, original.Boundary.ClockIncarnation, original.Boundary.ConfigurationVersion, original.Boundary.CompletedTick + 1), original.Base, original.Profile, original.CanonicalStateHash, original.InputProofHash, original.Stores, original.Objects, original.Components, original.Dependencies);
+            var conflicting = RewriteEnvelope(encoded, manifest: new RuntimeCoherentSampleManifestCodec(_registry, _profiles).Encode(changed));
+            var retained = _budget.RetainedBytes;
+            var pins = _budget.ActiveReadLeases;
+
+            Assert.That(_decoder.Decode(conflicting, References(changed, 99), null, out var rejected), Is.EqualTo(RuntimeTemporalHistoryResult.BaselineMismatch));
+
+            Assert.That(rejected, Is.Null);
+            Assert.That(_client.IndexedCount, Is.EqualTo(1));
+            Assert.That(_client.RetainedCount, Is.EqualTo(1));
+            Assert.That(first.Frame.Manifest.ManifestHash, Is.EqualTo(original.ManifestHash));
+            Assert.That(first.Frame.Copy<RuntimeInputConsumptionAtomTestCommand>(_store, 1).Motion, Is.EqualTo(new float2(1, 2)));
+            Assert.That(_budget.RetainedBytes, Is.EqualTo(retained));
+            Assert.That(_budget.ActiveReadLeases, Is.EqualTo(pins));
+        }
+
+        [Test]
         public void NoOpCompletedBoundaryDeltaHasNoValueRecordsAndNoFullManifestCollections()
         {
             var values = Enumerable.Range(1, 64).ToDictionary(index => (long)index, index => (GameRuntimeComponent)Atom(index));
@@ -327,6 +440,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeCoherentSampleReferenceMap References(RuntimeCoherentSampleManifest manifest, uint epoch) => new(new[] { new RuntimeCoherentStoreEpoch(_store, epoch) }, manifest.Objects, manifest.Dependencies);
         private RuntimeInputConsumptionAtomTestCommand Atom(int value) => new() { Cell = new Vector2Int(value, 2), Grid = new int2(3, 4), Hash = new Hash128(5, 6, 7, 8), Motion = new float2(value, value + 1) };
 
+        private static byte[] RewriteEnvelope(byte[] encoded, byte[] manifest = null, byte[] values = null)
+        {
+            var reader = new CanonicalPatchBinaryReader(encoded);
+            reader.ReadUInt32(); reader.ReadUInt32();
+            var originalManifest = reader.ReadBytes(); var originalValues = reader.ReadBytes(); var proofs = reader.ReadBytes();
+            reader.RequireEnd();
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_MAGIC); writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_VERSION); writer.WriteBytes(manifest ?? originalManifest); writer.WriteBytes(values ?? originalValues); writer.WriteBytes(proofs);
+            return writer.ToArray();
+        }
+
         private byte[] RewriteAbsoluteMetadata(byte[] encoded, Action<byte[], int, int> rewrite)
         {
             var outer = new CanonicalPatchBinaryReader(encoded);
@@ -369,5 +493,33 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
             return result.ToArray();
         }
+    }
+
+    public class RuntimeCoherentSampleAtomEncodeProbe : RuntimeInputConsumptionAtomFixtureGenerated_CommandCodec_1
+    {
+        public int EncodeCalls;
+
+        protected override void WriteCanonicalTyped(CanonicalPatchBinaryWriter writer, RuntimeInputConsumptionAtomTestCommand value, RuntimePatchCodecContext context)
+        {
+            EncodeCalls++;
+            base.WriteCanonicalTyped(writer, value, context);
+        }
+    }
+
+    public class RuntimeCoherentSampleReusedPayloadCodec : RuntimeInputConsumptionAtomFixtureGenerated_CommandCodec_1
+    {
+        private byte[] _shared;
+
+        protected override bool TryBuildCustomPatchTyped(RuntimeInputConsumptionAtomTestCommand baseline, RuntimeInputConsumptionAtomTestCommand current, RuntimePatchCodecContext context, out byte[] payload)
+        {
+            var encoded = EncodeCanonical(current, context);
+            if (_shared == null || _shared.Length != encoded.Length)
+                _shared = new byte[encoded.Length];
+            Array.Copy(encoded, _shared, encoded.Length);
+            payload = _shared;
+            return true;
+        }
+
+        protected override RuntimeInputConsumptionAtomTestCommand ApplyCustomPatchTyped(RuntimeInputConsumptionAtomTestCommand baseline, byte[] payload, RuntimePatchCodecContext context) => (RuntimeInputConsumptionAtomTestCommand)DecodeCanonical(payload, context);
     }
 }

@@ -17,36 +17,6 @@ using UnityEngine.Scripting;
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
-    public struct RuntimeInputConsumptionTestMotion
-    {
-        public int Axes;
-        public int Look;
-        [NonSerialized] public int Local;
-    }
-
-    public enum RuntimeInputConsumptionTestTransitionKind : byte { Press, Release, Cancel }
-
-    [Serializable, Preserve]
-    public readonly struct RuntimeInputConsumptionTestTransition
-    {
-        public readonly RuntimeInputConsumptionTestTransitionKind Kind;
-        public readonly int Aim;
-        public readonly ulong OriginalTick;
-        public RuntimeInputConsumptionTestTransition(RuntimeInputConsumptionTestTransitionKind kind, int aim, ulong originalTick) { Kind = kind; Aim = aim; OriginalTick = originalTick; }
-    }
-
-    [Serializable, Preserve]
-    public class RuntimeInputConsumptionTestCommand : GameRuntimeComponent, ICommandLogic
-    {
-        public int Actor;
-        public RuntimeInputConsumptionTestMotion Motion;
-        public List<RuntimeInputConsumptionTestTransition> Transitions;
-        [NonSerialized] public Action Executor;
-        public int Computed => Actor;
-        public void Execute(GameRuntimeCommand command) => Executor?.Invoke();
-    }
-
-    [Serializable, Preserve]
     public class RuntimeInputConsumptionArrayTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeInputConsumptionTestTransition[] Transitions;
@@ -65,17 +35,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
     {
         [NonSerialized] public Action Executor;
         public void Execute(GameRuntimeCommand command) => Executor?.Invoke();
-    }
-
-    [Serializable, Preserve]
-    public class RuntimeInputConsumptionAtomTestCommand : GameRuntimeComponent, ICommandLogic
-    {
-        public Vector2Int Cell;
-        public int2 Grid;
-        public Hash128 Hash;
-        public float2 Motion;
-        public RuntimeInstance Target;
-        public void Execute(GameRuntimeCommand command) { }
     }
 
     public class RuntimeInputConsumptionRegistryTestCodec : RuntimeCommandSchemaTestCodec

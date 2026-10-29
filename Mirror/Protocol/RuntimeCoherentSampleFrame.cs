@@ -39,12 +39,16 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
             _references = references ?? throw new ArgumentNullException(nameof(references));
             _values = new RuntimeCoherentSampleValue[values.Count];
-            _index = new Dictionary<(NetStoreRef, long, uint), int>();
+            _index = new Dictionary<(NetStoreRef, long, uint), int>(values.Count);
+            var ordered = true;
             for (var i = 0; i < _values.Length; i++)
             {
                 _values[i] = values[i];
+                if (i > 0 && RuntimeCoherentSampleStateCanonical.CompareSlots(_values[i - 1].Slot, _values[i].Slot) > 0)
+                    ordered = false;
             }
-            Array.Sort(_values, (first, second) => RuntimeCoherentSampleStateCanonical.CompareSlots(first.Slot, second.Slot));
+            if (!ordered)
+                Array.Sort(_values, (first, second) => RuntimeCoherentSampleStateCanonical.CompareSlots(first.Slot, second.Slot));
             for (var i = 0; i < _values.Length; i++)
             {
                 var slot = _values[i].Slot;

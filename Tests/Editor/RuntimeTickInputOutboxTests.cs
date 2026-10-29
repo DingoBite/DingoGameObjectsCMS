@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using DingoGameObjectsCMS.Mirror.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using NUnit.Framework;
@@ -14,6 +15,161 @@ namespace DingoGameObjectsCMS.Tests.Editor
 {
     public class RuntimeTickInputOutboxTests
     {
+        [TestCase(0)]
+        [TestCase(-1)]
+        public void PacketSizePrecheckKeepsExactBoundaryAndTriesSmallerCandidatesAfterAnOversizedOrigin(int budgetAdjustment)
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            var groups = Groups(schema);
+            var inputs = new[] { Input(1), Input(2), Input(3), Input(4) };
+            inputs[1].Transitions = Enumerable.Range(0, 8).Select(value => new RuntimeInputConsumptionTestTransition(RuntimeInputConsumptionTestTransitionKind.Press, value, 100)).ToList();
+            RuntimeTickInputSubmission[] SubmitAll(RuntimeTickInputOutbox target)
+            {
+                var submissions = new RuntimeTickInputSubmission[inputs.Length];
+                for (var i = 0; i < inputs.Length; i++)
+                {
+                    submissions[i] = target.Submit(inputs[i], (ulong)i, 0, new[] { groups[i == 2 ? 0 : 1] });
+                    Assert.That(submissions[i].Accepted, Is.True);
+                }
+                return submissions;
+            }
+            using var reference = Box(schema, Limits(maxPacketBytes: RuntimeTickInputPacketCodec.MAX_BYTES));
+            var produced = SubmitAll(reference);
+            Assert.That(reference.TryReadOrigin(produced[0].Origin, out var first), Is.True);
+            Assert.That(reference.TryReadOrigin(produced[2].Origin, out var third), Is.True);
+            Assert.That(reference.TryReadOrigin(produced[3].Origin, out var fourth), Is.True);
+            var expected = new RuntimeTickInputPacket(new RuntimeTickInputPacketIdentity(reference.Binding, 1), reference.CommandTypeId, 4, 4, new[] { first, third, fourth });
+            var exactBytes = RuntimeTickInputPacketCodec.Encode(expected).Length;
+            var collecting = false;
+            var trace = new List<string>();
+            using var box = Box(schema, Limits(maxPacketBytes: exactBytes + budgetAdjustment), packet =>
+            {
+                if (collecting)
+                    trace.Add(string.Join(",", packet.Origins.SelectMany(origin => origin.Units).Select(unit => unit.Descriptor.Unit.Sequence)));
+                return true;
+            });
+            SubmitAll(box);
+            collecting = true;
+            var built = box.BuildPacket(0.1);
+            Assert.That(built.Ready, Is.True);
+            Assert.That(trace, Is.EqualTo(budgetAdjustment == 0 ? new[] { "3", "1,3", "1,3,4" } : new[] { "3", "1,3" }));
+            Assert.That(built.Packet.EncodedBytes, Is.LessThanOrEqualTo(exactBytes + budgetAdjustment));
+            if (budgetAdjustment == 0)
+                Assert.That(RuntimeTickInputPacketCodec.Encode(built.Packet), Is.EqualTo(RuntimeTickInputPacketCodec.Encode(expected)));
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(4));
+        }
+
+        [Test]
+        public void PacketTrialsPreserveCandidateOrderAndEscapedImmutablePacketsAcrossRefusedCandidate()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            var collecting = false;
+            var trials = new List<RuntimeTickInputPacket>();
+            var encoded = new List<byte[]>();
+            var trace = new List<string>();
+            using var box = Box(schema, Limits(maxPacketBytes: RuntimeTickInputPacketCodec.MAX_BYTES), packet =>
+            {
+                if (!collecting)
+                    return true;
+                var units = packet.Origins.SelectMany(origin => origin.Units).Select(unit => unit.Descriptor.Unit.Sequence).ToArray();
+                trials.Add(packet);
+                encoded.Add(RuntimeTickInputPacketCodec.Encode(packet));
+                trace.Add(string.Join(",", units));
+                var escapedPayload = packet.Origins[0].Payload;
+                Array.Clear(escapedPayload, 0, escapedPayload.Length);
+                return !units.Contains(3UL);
+            });
+            for (var i = 0; i < 3; i++)
+            {
+                Assert.That(box.Submit(Input(i), (ulong)i, 0, Groups(schema)).Accepted, Is.True);
+            }
+            collecting = true;
+            var build = box.BuildPacket(0.1);
+            Assert.That(build.Ready, Is.True);
+            Assert.That(trace, Is.EqualTo(new[] { "5", "1,5", "1,2,5", "1,2,3,5", "1,2,4,5", "1,2,4,5,6" }));
+            Assert.That(build.Packet, Is.SameAs(trials[trials.Count - 1]));
+            for (var i = 0; i < trials.Count; i++)
+            {
+                Assert.That(RuntimeTickInputPacketCodec.Encode(trials[i]), Is.EqualTo(encoded[i]));
+            }
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(6));
+        }
+
+        [Test]
+        public void PreparedReplayUsesExactHeldProofAndUnpreparedReplayStillRejectsUnsentCoverage()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var input = box.Submit(Input(31), 100, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            var proof = Proof(box.Binding, 1);
+            Assert.That(box.TryPrepareApplied(proof, out var prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            var equivalent = Proof(box.Binding, 1);
+            Assert.That(equivalent, Is.Not.SameAs(proof));
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out var replay, equivalent), Is.True);
+            Assert.That(replay.Units.Single().Unit, Is.EqualTo(input.Units[1].Unit));
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out _, Proof(box.Binding, 0)), Is.False);
+            prepared.Dispose();
+            var unsent = box.Submit(Input(32), 101, 0, Groups(schema));
+            Assert.That(unsent.Accepted, Is.True);
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out _, Proof(box.Binding, unsent.Units[0].Unit.Sequence)), Is.False);
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out replay), Is.True);
+            Assert.That(replay.Units.Count, Is.EqualTo(2));
+        }
+
+        [TestCase("cancel")]
+        [TestCase("commit")]
+        [TestCase("retire")]
+        public void PreparedReplayCannotEscapeAfterItsDecoderClosesTheHeldLifetime(string action)
+        {
+            var source = RuntimeInputConsumptionFixtureGenerated.CreateRegistry().GetConsumption(typeof(RuntimeInputConsumptionTestCommand));
+            var codec = new RuntimeTickInputOutboxReadProbe();
+            var schema = new RuntimeCommandSchemaRegistry();
+            schema.Register(codec, source.CommandVersion, source.CommandLayoutHash);
+            schema.RegisterConsumption(source);
+            schema.Seal();
+            using var box = Box(schema);
+            var input = box.Submit(Input(31), 100, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            var before = box.RetainedBytes;
+            Assert.That(box.TryPrepareApplied(Proof(box.Binding, 1), out var prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            codec.OnRead = () =>
+            {
+                codec.OnRead = null;
+                if (action == "cancel")
+                    prepared.Dispose();
+                else if (action == "commit")
+                    prepared.Commit();
+                else
+                    box.Dispose();
+            };
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.False);
+            Assert.That(replay, Is.Null);
+            Assert.That(prepared.IsCurrent, Is.False);
+            Assert.That(box.RetainedBytes, Is.EqualTo(action == "retire" ? 0 : before));
+            if (action != "retire")
+            {
+                Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out replay), Is.True);
+                Assert.That(replay.Units.Count, Is.EqualTo(action == "commit" ? 1 : 2));
+            }
+        }
+
+        [TestCase(RuntimeCommandRejectCode.None)]
+        [TestCase(RuntimeCommandRejectCode.ValidationFailed)]
+        public void ReceiptScalarsAgreeWithDefensiveReceiptCopy(RuntimeCommandRejectCode reject)
+        {
+            var unit = new RuntimeTickInputUnitIdentity(Binding(), 1);
+            var stores = reject == RuntimeCommandRejectCode.None ? new[] { new RuntimeInputStoreRevision(new NetStoreRef("tick-input", 1), 7) } : null;
+            var envelope = new RuntimeTickInputReceiptEnvelope(unit, new RuntimeInputReceipt(1, 0, reject, stores));
+            var copy = envelope.Receipt;
+            if (copy.Stores.Length != 0)
+                copy.Stores[0] = default;
+            Assert.That(envelope.Accepted, Is.EqualTo(reject == RuntimeCommandRejectCode.None));
+            Assert.That(envelope.RejectCode, Is.EqualTo(reject));
+            if (stores != null)
+                Assert.That(envelope.Receipt.Stores[0].StoreRevision, Is.EqualTo(7));
+        }
+
         [Test]
         public void RepetitionOwnsOriginalTypedPayloadTickIdentitiesAndFreshness()
         {
@@ -98,6 +254,102 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(Binding(2), 1)), Is.False);
             Assert.That(box.ReceiveReceipt(new RuntimeTickInputReceiptEnvelope(input.Units[1].Unit, new RuntimeInputReceipt(2, 0, RuntimeCommandRejectCode.ValidationFailed, null))), Is.False);
             Assert.That(box.BuildPacket(0.2).Ready, Is.True);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void MixedCustodyRejectsUnsentOrFutureSparseUnitsBeforeOwningItsValidPrefix(bool futureSparse)
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema, Limits(maxUnitsPerPacket: 1));
+            var input = box.Submit(Input(1), 100, 0, Groups(schema));
+            var first = box.BuildPacket(0.1).Packet;
+            Assert.That(first.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit.Sequence, Is.EqualTo(1));
+            var invalid = new RuntimeTickInputOwnershipAck(box.Binding, 1, new[] { futureSparse ? 3UL : 2UL });
+            Assert.That(box.ReceiveOwnershipAck(invalid), Is.False);
+            var repeat = box.BuildPacket(0.2).Packet;
+            Assert.That(repeat.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(input.Units[0].Unit), "Rejected sparse coverage must leave even the valid prefix in repair.");
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 1)), Is.True);
+            var remaining = box.BuildPacket(0.3).Packet;
+            Assert.That(remaining.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(input.Units[1].Unit));
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 2)), Is.True);
+            Assert.That(box.BuildPacket(0.4).Code, Is.EqualTo(RuntimeTickInputOutboxCode.NoPacket));
+        }
+
+        [Test]
+        public void CustodyCanRepeatRetiredCoverageWithoutOwningUnsentOrUnknownSuccessors()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var retired = box.Submit(Input(1), 100, 0, Groups(schema));
+            Assert.That(box.BuildPacket(0.1).Ready, Is.True);
+            foreach (var unit in retired.Units)
+            {
+                Assert.That(box.ReceiveReceipt(Receipt(unit.Unit)), Is.True);
+            }
+            Assert.That(box.ReleaseApplied(Proof(box.Binding, 2)), Is.True);
+            Assert.That(box.RetainedUnitCount, Is.Zero);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 0, new ulong[] { 1, 2 })), Is.True);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 0, new ulong[] { 3 })), Is.False);
+            var current = box.Submit(Input(2), 101, 0, Groups(schema));
+            var bytes = box.RetainedBytes;
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 0, new ulong[] { 1, 3 })), Is.False);
+            Assert.That(box.BuildPacket(0.2).Ready, Is.True);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 0, new ulong[] { 1, 2, 3 })), Is.True);
+            var remaining = box.BuildPacket(0.3).Packet;
+            Assert.That(remaining.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(current.Units[1].Unit));
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 4)), Is.True);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 1)), Is.True);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 0, new ulong[] { 5 })), Is.False);
+            Assert.That(box.BuildPacket(0.4).Code, Is.EqualTo(RuntimeTickInputOutboxCode.NoPacket));
+            Assert.That(box.RetainedBytes, Is.EqualTo(bytes));
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(2));
+            Assert.That(box.TryReadOrigin(current.Origin, out _), Is.True);
+        }
+
+        [Test]
+        public void CustodyAfterReceiptAndAppliedProofRemovesOnlyRemainingRepairNodes()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var first = box.Submit(Input(1), 100, 0, Groups(schema));
+            var second = box.Submit(Input(2), 101, 0, Groups(schema));
+            Assert.That(box.BuildPacket(0.1).Ready, Is.True);
+            Assert.That(box.ReceiveReceipt(Receipt(first.Units[0].Unit)), Is.True);
+            var consumed = RuntimeTickInputUnitConsumption.Consumed(new RuntimeTickInputServerAssignment(first.Units[1].Unit, 7, 8, 9, 106));
+            Assert.That(box.ReleaseApplied(Proof(box.Binding, 0, new[] { consumed })), Is.True);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 3)), Is.True);
+            var repair = box.BuildPacket(0.2).Packet;
+            Assert.That(repair.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(second.Units[1].Unit));
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 4)), Is.True);
+            Assert.That(box.BuildPacket(0.3).Code, Is.EqualTo(RuntimeTickInputOutboxCode.NoPacket));
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(4));
+            Assert.That(box.ReceiveReceipt(Receipt(first.Units[1].Unit)), Is.True, "A previous applied proof keeps its late receipt correlation after custody stops all remaining repair.");
+            Assert.That(box.ReleaseApplied(Proof(box.Binding, 2)), Is.True);
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(2));
+            Assert.That(box.TryReadOrigin(second.Origin, out _), Is.True);
+        }
+
+        [Test]
+        public void ReceiptRejectsUnsentPrefixThenFinalizesOnlyItsOwnUnitAfterThePrefixIsSent()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema, Limits(maxUnitsPerPacket: 1));
+            var input = box.Submit(Input(1), 100, 0, Groups(schema));
+            Assert.That(box.BuildPacket(0.1).Packet.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(input.Units[0].Unit));
+            var callbacks = 0;
+            box.ReceiptReceived += _ => callbacks++;
+            var receipt = new RuntimeTickInputReceiptEnvelope(input.Units[0].Unit, new RuntimeInputReceipt(1, 2, RuntimeCommandRejectCode.None, null));
+            Assert.That(box.ReceiveReceipt(receipt), Is.False);
+            Assert.That(callbacks, Is.Zero);
+            Assert.That(box.BuildPacket(0.2).Packet.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(input.Units[0].Unit), "An invalid cumulative prefix must not finalize or own even the receipt's sent unit.");
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 1)), Is.True);
+            Assert.That(box.BuildPacket(0.3).Packet.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(input.Units[1].Unit));
+            Assert.That(box.ReceiveReceipt(receipt), Is.True);
+            Assert.That(callbacks, Is.EqualTo(1));
+            Assert.That(box.BuildPacket(0.4).Packet.Origins.SelectMany(origin => origin.Units).Single().Descriptor.Unit, Is.EqualTo(input.Units[1].Unit), "A receipt prefix validates published coverage but does not acknowledge or finalize a sibling's transport ownership.");
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(2));
+            Assert.That(box.TryReadOrigin(input.Origin, out _), Is.True);
         }
 
         [Test]
@@ -589,6 +841,52 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(observed, Is.EqualTo(1));
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void SiblingSubmissionTrialsRemainIndependentAcrossCallbackMutationAndRefusal(bool rejectSecond)
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            var input = Input(31);
+            var trials = new List<RuntimeTickInputPacket>();
+            var encoded = new List<byte[]>();
+            using var box = Box(schema, fits: packet =>
+            {
+                trials.Add(packet);
+                encoded.Add(RuntimeTickInputPacketCodec.Encode(packet));
+                packet.Origins[0].Payload[0] ^= 0xff;
+                input.Actor = 99;
+                input.Transitions.Clear();
+                return !rejectSecond || trials.Count != 2;
+            });
+            var result = box.Submit(input, 100, 0, Groups(schema));
+            Assert.That(result.Accepted, Is.EqualTo(!rejectSecond));
+            Assert.That(trials.Count, Is.EqualTo(2));
+            for (var i = 0; i < trials.Count; i++)
+            {
+                CollectionAssert.AreEqual(encoded[i], RuntimeTickInputPacketCodec.Encode(trials[i]));
+                var decoded = schema.Decode(trials[i].CommandTypeId, trials[i].Origins[0].Payload, new RuntimeCommandSchemaTestContext()).Get<RuntimeInputConsumptionTestCommand>();
+                Assert.That(decoded.Actor, Is.EqualTo(7));
+                Assert.That(decoded.Transitions[0].Aim, Is.EqualTo(31));
+                Assert.That(trials[i].Origins[0].Units[0].Descriptor.Unit.Sequence, Is.EqualTo((ulong)i + 1));
+                Assert.That(trials[i].Origins[0].FirstUnitSequence, Is.EqualTo(1));
+                Assert.That(trials[i].Origins[0].LastUnitSequence, Is.EqualTo(2));
+            }
+            if (rejectSecond)
+            {
+                Assert.That(box.ProducedThrough, Is.Zero);
+                Assert.That(box.RetainedBytes, Is.Zero);
+                var retry = box.Submit(Input(42), 101, 0, Groups(schema));
+                Assert.That(retry.Accepted, Is.True);
+                Assert.That(retry.Origin.Sequence, Is.EqualTo(1));
+            }
+            else
+            {
+                Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(result.Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.True);
+                Assert.That(replay.Component.Actor, Is.EqualTo(7));
+                Assert.That(replay.Component.Transitions[0].Aim, Is.EqualTo(31));
+            }
+        }
+
         private RuntimeInputUnitSchema[] Groups(RuntimeCommandSchemaRegistry schema) => schema.GetConsumption(typeof(RuntimeInputConsumptionTestCommand)).Units.ToArray();
         private RuntimeInputUnitSchema[] SignalGroups(RuntimeCommandSchemaRegistry schema) => schema.GetConsumption(typeof(RuntimeInputConsumptionSignalTestCommand)).Units.ToArray();
         private RuntimeInputConsumptionTestCommand Input(int aim, RuntimeInputConsumptionTestTransitionKind kind = RuntimeInputConsumptionTestTransitionKind.Press) => new() { Actor = 7, Motion = new RuntimeInputConsumptionTestMotion { Axes = 3, Look = 9 }, Transitions = new List<RuntimeInputConsumptionTestTransition> { new(kind, aim, 100) } };
@@ -598,5 +896,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeTickInputOutbox SignalBox(RuntimeCommandSchemaRegistry schema, RuntimeTickInputOutboxLimits limits = null, Func<RuntimeTickInputPacket, bool> fits = null, RuntimeTickInputBindingIdentity? binding = null) => new(schema, typeof(RuntimeInputConsumptionSignalTestCommand), new RuntimeCommandSchemaTestContext(), binding ?? Binding(), limits ?? Limits(), fits);
         private RuntimeTickInputReceiptEnvelope Receipt(RuntimeTickInputUnitIdentity unit, RuntimeCommandRejectCode reject = RuntimeCommandRejectCode.None) => new(unit, new RuntimeInputReceipt(unit.Sequence, 0, reject, null));
         private RuntimeTickInputConsumptionProof Proof(RuntimeTickInputBindingIdentity binding, ulong through, RuntimeTickInputUnitConsumption[] sparse = null) => new(binding, new RuntimeCoherentSampleIdentity(new RuntimeCoherentStreamIdentity(binding.SessionId, 2, 3, 4), 1), new RuntimeCoherentSampleBoundary(7, 8, 9, 106), through, sparse);
+    }
+
+    public class RuntimeTickInputOutboxReadProbe : RuntimeInputConsumptionFixtureGenerated_CommandCodec_1
+    {
+        public Action OnRead;
+
+        protected override RuntimeInputConsumptionTestCommand ReadCanonicalTyped(CanonicalPatchBinaryReader reader, RuntimePatchCodecContext context)
+        {
+            var command = base.ReadCanonicalTyped(reader, context);
+            OnRead?.Invoke();
+            return command;
+        }
     }
 }

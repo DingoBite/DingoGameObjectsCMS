@@ -89,6 +89,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 RuntimePatchSchemaDiscovery.DescribeComponent(typeof(RuntimeSnapshotFixture_GRC), checked((int)COMPONENT_TYPE_ID)),
                 RuntimePatchSchemaDiscovery.DescribeComponent(typeof(RuntimeSnapshotReadonlyFixture_GRC), checked((int)READONLY_COMPONENT_TYPE_ID), allowReadonlyValueFields: true),
+                RuntimePatchSchemaDiscovery.DescribeComponent(typeof(RuntimeCanonicalRemapFixture_GRC), 9913),
             };
             var manifest = RuntimePatchSchemaReconciler.Reconcile(descriptors.Select(value => value.Schema).ToArray(), "owned-component-value-tests", 1, allowReadonlyValueFields: true);
             RuntimePatchSchemaGenerationCore.BindReconciledSchema(descriptors, manifest);

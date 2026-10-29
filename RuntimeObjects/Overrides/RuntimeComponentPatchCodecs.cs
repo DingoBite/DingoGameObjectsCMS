@@ -117,13 +117,21 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
 
         public byte[] EncodeCanonical(GameRuntimeComponent value, RuntimePatchCodecContext context)
         {
+            using var writer = new CanonicalPatchBinaryWriter();
+            WriteCanonicalTo(writer, value, context);
+            return writer.ToArray();
+        }
+
+        /// <summary>Appends the canonical value to a caller-owned writer without an intermediate payload array.</summary>
+        public void WriteCanonicalTo(CanonicalPatchBinaryWriter writer, GameRuntimeComponent value, RuntimePatchCodecContext context)
+        {
+            if (writer == null)
+                throw new ArgumentNullException(nameof(writer));
             if (value == null)
                 throw new ArgumentNullException(nameof(value));
             if (context == null)
                 throw new ArgumentNullException(nameof(context));
-            using var writer = new CanonicalPatchBinaryWriter();
             WriteCanonical(writer, value, context);
-            return writer.ToArray();
         }
 
         public GameRuntimeComponent DecodeCanonical(byte[] payload, RuntimePatchCodecContext context)
@@ -136,6 +144,23 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             var value = ReadCanonical(reader, context);
             reader.RequireEnd();
             return value;
+        }
+
+        /// <summary>Consumes an exclusively owned schema copy and returns canonical values in the target reference context. The owned graph must not be reused after this call, including failure.</summary>
+        public GameRuntimeComponent RemapCanonicalOwnedValues(GameRuntimeComponent owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            if (owned == null)
+                throw new ArgumentNullException(nameof(owned));
+            if (originalContext == null)
+                throw new ArgumentNullException(nameof(originalContext));
+            if (targetContext == null)
+                throw new ArgumentNullException(nameof(targetContext));
+            return RemapCanonicalOwnedValuesCore(owned, originalContext, targetContext);
+        }
+
+        protected virtual GameRuntimeComponent RemapCanonicalOwnedValuesCore(GameRuntimeComponent owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            return DecodeCanonical(EncodeCanonical(owned, originalContext), targetContext);
         }
 
         public virtual bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
@@ -327,6 +352,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         public override GameRuntimeComponent CreateDefault()
         {
             return new T();
+        }
+
+        protected override GameRuntimeComponent RemapCanonicalOwnedValuesCore(GameRuntimeComponent owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            return RemapCanonicalOwnedValuesTyped(RequireTyped(owned), originalContext, targetContext);
+        }
+
+        protected virtual T RemapCanonicalOwnedValuesTyped(T owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            return (T)base.RemapCanonicalOwnedValuesCore(owned, originalContext, targetContext);
         }
 
         protected override void WriteCanonical(

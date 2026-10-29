@@ -251,6 +251,8 @@ namespace DingoGameObjectsCMS.Editor
             builder.Line();
             EmitCanonicalRead(builder, component, componentType);
             builder.Line();
+            EmitCanonicalRemap(builder, component, componentType, codecClassName);
+            builder.Line();
             EmitDiff(builder, component, componentType);
             builder.Line();
             EmitApplyField(builder, component, componentType);
@@ -641,6 +643,13 @@ namespace DingoGameObjectsCMS.Editor
             builder.Line("return result;");
             builder.Close();
             builder.Line();
+            builder.Open($"private static {fieldType} RemapField_{id}({fieldType} value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)");
+            builder.Line($"var result = default({fieldType});");
+            var remapIndex = 0;
+            EmitRemapAssignments(builder, field.ValueType, "result", "value", ref remapIndex);
+            builder.Line("return result;");
+            builder.Close();
+            builder.Line();
             builder.Open(
                 $"private static byte[] EncodeField_{id}({fieldType} value, RuntimePatchCodecContext context)");
             builder.Line("using var writer = new CanonicalPatchBinaryWriter();");
@@ -655,6 +664,77 @@ namespace DingoGameObjectsCMS.Editor
             builder.Line("reader.RequireEnd();");
             builder.Line("return value;");
             builder.Close();
+        }
+
+        private static void EmitCanonicalRemap(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedComponentDescriptor component, string componentType, string codecClassName)
+        {
+            builder.Open($"protected override {componentType} RemapCanonicalOwnedValuesTyped({componentType} owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)");
+            builder.Line($"if (GetType() != typeof({codecClassName}) || !originalContext.SupportsIndependentCanonicalRemap || !targetContext.SupportsIndependentCanonicalRemap)");
+            builder.Line("    return base.RemapCanonicalOwnedValuesTyped(owned, originalContext, targetContext);");
+            foreach (var field in component.Fields)
+            {
+                builder.Line($"owned.{FieldAccess(field.Field.Name)} = RemapField_{field.Schema.FieldId}(owned.{FieldAccess(field.Field.Name)}, originalContext, targetContext);");
+            }
+            builder.Line("return owned;");
+            builder.Close();
+        }
+
+        private static void EmitRemapAssignments(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedTypeDescriptor descriptor, string target, string source, ref int temporaryIndex)
+        {
+            if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
+            {
+                if (descriptor.Members.Any(member => member.Field.IsInitOnly))
+                {
+                    var boxIndex = temporaryIndex++;
+                    builder.Line($"object boxed{boxIndex} = default({TypeName(descriptor.RuntimeType)});");
+                    foreach (var member in descriptor.Members)
+                    {
+                        var memberIndex = temporaryIndex++;
+                        var value = $"member{memberIndex}";
+                        builder.Line($"var {value} = default({TypeName(member.ValueType.RuntimeType)});");
+                        EmitRemapAssignments(builder, member.ValueType, value, $"{source}.{FieldAccess(member.Field.Name)}", ref temporaryIndex);
+                        builder.Line($"{BoxedMemberFieldName(member.Field)}.SetValue(boxed{boxIndex}, {value});");
+                    }
+                    builder.Line($"{target} = ({TypeName(descriptor.RuntimeType)})boxed{boxIndex};");
+                    return;
+                }
+                foreach (var member in descriptor.Members)
+                {
+                    EmitRemapAssignments(builder, member.ValueType, $"{target}.{FieldAccess(member.Field.Name)}", $"{source}.{FieldAccess(member.Field.Name)}", ref temporaryIndex);
+                }
+                return;
+            }
+            if (IsList(descriptor))
+            {
+                var index = temporaryIndex++;
+                var elementType = ListElementType(descriptor);
+                var count = CollectionCount(descriptor, source);
+                builder.Line($"if ({source} == null)");
+                builder.Line($"    {target} = null;");
+                builder.Line("else");
+                builder.Open("");
+                builder.Line($"RuntimePatchGeneratedValueCodec.RequireCollectionCountForWrite({count});");
+                builder.Open($"for (var itemIndex{index} = 0; itemIndex{index} < {count}; itemIndex{index}++)");
+                builder.Line($"var sourceItem{index} = {source}[itemIndex{index}];");
+                builder.Line($"var item{index} = default({TypeName(elementType.RuntimeType)});");
+                EmitRemapAssignments(builder, elementType, $"item{index}", $"sourceItem{index}", ref temporaryIndex);
+                builder.Line($"{source}[itemIndex{index}] = item{index};");
+                builder.Close();
+                builder.Line($"{target} = {source};");
+                builder.Close();
+                return;
+            }
+            var expression = descriptor.Kind switch
+            {
+                RuntimePatchGeneratedValueKind.Single => $"RuntimeCanonicalValueNormalization.Single({source})",
+                RuntimePatchGeneratedValueKind.Double => $"RuntimeCanonicalValueNormalization.Double({source})",
+                RuntimePatchGeneratedValueKind.Float2 => $"new global::Unity.Mathematics.float2(RuntimeCanonicalValueNormalization.Single({source}.x), RuntimeCanonicalValueNormalization.Single({source}.y))",
+                RuntimePatchGeneratedValueKind.String => $"RuntimeCanonicalValueNormalization.String({source})",
+                RuntimePatchGeneratedValueKind.RuntimeInstance => $"originalContext.RemapRuntimeInstance({source}, targetContext)",
+                RuntimePatchGeneratedValueKind.RuntimeObjectPatch => $"RuntimePatchGeneratedValueCodec.CloneRuntimeObjectPatch({source})",
+                _ => source,
+            };
+            builder.Line($"{target} = {expression};");
         }
 
         private static void EmitWriteValue(

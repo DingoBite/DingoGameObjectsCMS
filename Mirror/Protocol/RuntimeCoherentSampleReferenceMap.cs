@@ -58,7 +58,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             }
             Array.Sort(copy, (first, second) => RuntimeCoherentSampleCanonical.CompareStores(first.Store, second.Store));
             StoreEpochs = Array.AsReadOnly(copy);
-            Context = new RuntimeNetworkPatchCodecContext(Encode, Decode);
+            Context = new RuntimeNetworkPatchCodecContext(Encode, Decode, supportsIndependentCanonicalRemap: true);
         }
 
         public bool HasStore(NetStoreRef store) => _stores.TryGetValue(store.StoreId, out var value) && value.Store.Equals(store);
@@ -141,7 +141,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     throw new InvalidOperationException("A delta reference is outside its immutable old/new scopes.");
                 return reference.ToRuntimeInstance(current._stores[reference.Store.StoreId].Epoch);
             }
-            return new RuntimeNetworkPatchCodecContext(EncodeEither, DecodeEither);
+            return new RuntimeNetworkPatchCodecContext(EncodeEither, DecodeEither, supportsIndependentCanonicalRemap: true);
         }
     }
 }

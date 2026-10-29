@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using DingoGameObjectsCMS.Mirror.Protocol;
@@ -621,6 +622,59 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_receiver.RetirementReason, Is.EqualTo(RuntimeCoherentSampleRetirementReason.ContentConflict));
             Assert.That(_recoveries, Is.Empty);
             Assert.That(_box.IsActive, Is.True);
+            Assert.That(_box.TryReadOrigin(_submitted.Origin, out _), Is.True);
+            Assert.That(_applied, Is.Empty);
+            Assert.That(LiveValue(), Is.EqualTo(1));
+        }
+
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(3)]
+        public void DeltaWithIncompatibleClockBoundaryRetiresReceiverAndReleasesPendingAssembly(int field)
+        {
+            Submit(false);
+            var baseline = Deliver(1, 100, 100, 0);
+            Assert.That(_receiver.LastReceive.Code, Is.EqualTo(RuntimeCoherentSampleReceiveCode.Decoded));
+            _skipDelivery = true;
+            var current = DeliverFromBase(2, 101, 101, 0, baseline);
+            var encoded = _lastFragments.OrderBy(value => value.Index).SelectMany(value => value.CopyPayload()).ToArray();
+            var reader = new CanonicalPatchBinaryReader(encoded);
+            var magic = reader.ReadUInt32();
+            var version = reader.ReadUInt32();
+            var metadata = reader.ReadBytes();
+            var values = reader.ReadBytes();
+            var proofs = reader.ReadBytes();
+            reader.RequireEnd();
+            var header = new CanonicalPatchBinaryReader(metadata);
+            header.ReadUInt32(); header.ReadUInt32();
+            for (var i = 0; i < 5; i++)
+            {
+                header.ReadUInt64();
+            }
+            // The exact base identity/hash stay intact; each case violates one subsequent lifetime/clock check.
+            var boundaryOffset = header.Position;
+            if (field == 0)
+                BinaryPrimitives.WriteUInt64LittleEndian(metadata.AsSpan(boundaryOffset, sizeof(ulong)), 70);
+            else if (field == 1)
+                BinaryPrimitives.WriteUInt64LittleEndian(metadata.AsSpan(boundaryOffset + sizeof(ulong), sizeof(ulong)), 80);
+            else if (field == 2)
+                BinaryPrimitives.WriteUInt32LittleEndian(metadata.AsSpan(boundaryOffset + sizeof(ulong) * 2, sizeof(uint)), 90);
+            else
+                BinaryPrimitives.WriteUInt64LittleEndian(metadata.AsSpan(boundaryOffset + sizeof(ulong) * 2 + sizeof(uint), sizeof(ulong)), 99);
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteUInt32(magic); writer.WriteUInt32(version); writer.WriteBytes(metadata); writer.WriteBytes(values); writer.WriteBytes(proofs);
+            var before = _budget.RetainedBytes;
+            foreach (var fragment in RuntimeCoherentSampleFragmenter.Split(current.Frame.Manifest.Sample, current.Frame.Manifest.ManifestHash, writer.ToArray(), 128))
+            {
+                _receiver.Receive(fragment, 0);
+            }
+            Assert.That(_receiver.LastReceive.Code, Is.EqualTo(RuntimeCoherentSampleReceiveCode.InvalidSample));
+            Assert.That(_receiver.IsDisposed, Is.True);
+            Assert.That(_receiver.RetirementReason, Is.EqualTo(RuntimeCoherentSampleRetirementReason.ContentConflict));
+            Assert.That(_receiver.RetainedCount, Is.Zero);
+            Assert.That(_budget.RetainedBytes, Is.LessThan(before));
+            Assert.That(_decoded.Count, Is.EqualTo(1));
             Assert.That(_box.TryReadOrigin(_submitted.Origin, out _), Is.True);
             Assert.That(_applied, Is.Empty);
             Assert.That(LiveValue(), Is.EqualTo(1));

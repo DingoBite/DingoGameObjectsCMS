@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Text;
 using DingoGameObjectsCMS.Mirror.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using NUnit.Framework;
 using Unity.Collections;
@@ -15,6 +16,118 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private const int HEADER_FIXED_BYTES = 92;
         private const int ORIGIN_FIXED_BYTES = 40;
         private const int UNIT_BYTES = 20;
+
+        [TestCase("d")]
+        [TestCase("aaaaaaaaaaaaaaaaaaaaaaaaaaaé")]
+        public void ProspectiveUnitSizeMatchesActualFirstExistingAndNewOriginPackets(string storeId)
+        {
+            var binding = Binding(storeId);
+            var whole = Origin(binding, 1, 0, new byte[] { 3, 4, 5 }, Unit(binding, 1, 1, 1, 0), Unit(binding, 1, 2, 2, 0));
+            var partial = whole.WithUnits(new[] { whole.Units[0] });
+            var first = Packet(binding, 1, 3, 2, partial);
+            Assert.That(RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(null, partial.Origin, partial.PayloadLength), Is.EqualTo(RuntimeTickInputPacketCodec.Encode(first).Length));
+            var completed = Packet(binding, 1, 3, 2, whole);
+            Assert.That(RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(first, whole.Origin, whole.PayloadLength), Is.EqualTo(RuntimeTickInputPacketCodec.Encode(completed).Length));
+            var second = Origin(binding, 2, 0, new byte[17], Unit(binding, 2, 3, 1, 0));
+            var combined = Packet(binding, 1, 3, 2, partial, second);
+            Assert.That(RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(first, second.Origin, second.PayloadLength), Is.EqualTo(RuntimeTickInputPacketCodec.Encode(combined).Length));
+            Assert.That(first.Origins.Count, Is.EqualTo(1));
+            Assert.That(first.Origins[0].Units.Count, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void ProspectiveSizeReportsExactProtocolBoundaryWithoutBypassingConstructorLimits()
+        {
+            var binding = Binding("d");
+            var first = Origin(binding, 1, 0, new byte[RuntimeCommandSchemaRegistry.MAX_COMMAND_PAYLOAD_BYTES], Unit(binding, 1, 1, 1, 0));
+            var payloadLength = RuntimeTickInputPacketCodec.MAX_BYTES - HEADER_FIXED_BYTES - 1 - 2 * (ORIGIN_FIXED_BYTES + UNIT_BYTES) - first.PayloadLength;
+            var second = Origin(binding, 2, 0, new byte[payloadLength], Unit(binding, 2, 2, 1, 0));
+            var initial = Packet(binding, 1, 3, 0, first);
+            var full = Packet(binding, 1, 3, 0, first, second);
+            Assert.That(RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(initial, second.Origin, second.PayloadLength), Is.EqualTo(RuntimeTickInputPacketCodec.MAX_BYTES));
+            Assert.That(RuntimeTickInputPacketCodec.Encode(full).Length, Is.EqualTo(RuntimeTickInputPacketCodec.MAX_BYTES));
+            var third = Origin(binding, 3, 0, Array.Empty<byte>(), Unit(binding, 3, 3, 1, 0));
+            Assert.That(RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(full, third.Origin, third.PayloadLength), Is.GreaterThan(RuntimeTickInputPacketCodec.MAX_BYTES));
+            Assert.Throws<ArgumentException>(() => Packet(binding, 1, 3, 0, first, second, third));
+        }
+
+        [Test]
+        public void ProspectiveSizeRejectsForeignBindingAndChangedOriginalPayloadLength()
+        {
+            var binding = Binding();
+            var origin = Origin(binding, 1, 0, new byte[] { 1 }, Unit(binding, 1, 1, 1, 0));
+            var packet = Packet(binding, 1, 1, 0, origin);
+            Assert.Throws<ArgumentException>(() => RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(packet, new RuntimeTickInputOriginIdentity(Binding("other"), 2), 1));
+            Assert.Throws<ArgumentException>(() => RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(packet, origin.Origin, 2));
+            Assert.Throws<ArgumentException>(() => RuntimeTickInputPacketCodec.MeasureWithAdditionalUnit(null, origin.Origin, -1));
+        }
+
+        [Test]
+        public void CarriedUnitVariantsKeepOwnedPayloadAndEarlierPacketsIndependent()
+        {
+            var binding = Binding();
+            var payload = new byte[] { 1, 2, 3 };
+            var first = Unit(binding, 1, 1, 1, 9);
+            var second = Unit(binding, 1, 2, 2, 9, 1);
+            var original = Origin(binding, 1, 9, payload, first, second);
+            var earlier = Packet(binding, 1, 2, 2, original);
+            var before = RuntimeTickInputPacketCodec.Encode(earlier);
+            var selected = new[] { second };
+            var repaired = original.WithUnits(selected);
+            var restored = repaired.WithUnits(new[] { first, second });
+            payload[0] = 77;
+            selected[0] = default;
+            original.Payload[0] = 88;
+            repaired.Payload[0] = 99;
+            CollectionAssert.AreEqual(before, RuntimeTickInputPacketCodec.Encode(earlier));
+            CollectionAssert.AreEqual(before, RuntimeTickInputPacketCodec.Encode(Packet(binding, 1, 2, 2, restored)));
+            CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, repaired.Payload);
+            Assert.That(repaired.Units[0].Descriptor.Unit, Is.EqualTo(second.Descriptor.Unit));
+            Assert.That(repaired.FirstUnitSequence, Is.EqualTo(1));
+            Assert.That(repaired.LastUnitSequence, Is.EqualTo(2));
+            Assert.Throws<NotSupportedException>(() => ((IList<RuntimeTickInputWireUnit>)repaired.Units)[0] = default);
+        }
+
+        [TestCase("origin")]
+        [TestCase("tick")]
+        [TestCase("range")]
+        [TestCase("group")]
+        [TestCase("sequence")]
+        public void CarriedUnitVariantsValidateProvenanceRangeAndUniqueness(string violation)
+        {
+            var binding = Binding();
+            var first = Unit(binding, 1, 1, 1, 9);
+            var original = Origin(binding, 1, 9, new byte[] { 42 }, first, Unit(binding, 1, 2, 2, 9));
+            var invalid = violation switch
+            {
+                "origin" => new[] { Unit(binding, 2, 2, 2, 9) },
+                "tick" => new[] { Unit(binding, 1, 2, 2, 10) },
+                "range" => new[] { Unit(binding, 1, 3, 2, 9) },
+                "group" => new[] { first, Unit(binding, 1, 2, 1, 9) },
+                _ => new[] { first, Unit(binding, 1, 1, 2, 9) }
+            };
+            Assert.Throws<ArgumentException>(() => original.WithUnits(invalid));
+            Assert.That(original.Units.Count, Is.EqualTo(2));
+            CollectionAssert.AreEqual(new byte[] { 42 }, original.Payload);
+        }
+
+        [Test]
+        public void PayloadWriterPreservesLengthFramingAndNeverExposesSharedBytes()
+        {
+            var binding = Binding();
+            var original = Origin(binding, 1, 0, new byte[] { 3, 4 }, Unit(binding, 1, 1, 1, 0));
+            var carried = original.WithUnits(original.Units);
+            using var writer = new CanonicalPatchBinaryWriter();
+            carried.WritePayloadTo(writer);
+            var encoded = writer.ToArray();
+            var reader = new CanonicalPatchBinaryReader(encoded);
+            CollectionAssert.AreEqual(new byte[] { 3, 4 }, reader.ReadBytes(2, "test"));
+            reader.RequireEnd();
+            encoded[encoded.Length - 1] = 99;
+            CollectionAssert.AreEqual(new byte[] { 3, 4 }, original.Payload);
+            CollectionAssert.AreEqual(new byte[] { 3, 4 }, carried.Payload);
+            Assert.Throws<ArgumentNullException>(() => carried.WritePayloadTo(null));
+        }
 
         [Test]
         public void RoundTripPreservesPacketOriginUnitAndRequiredPredecessorNamespaces()
@@ -348,6 +461,30 @@ namespace DingoGameObjectsCMS.Tests.Editor
             WriteUInt64(bytes, HEADER_FIXED_BYTES + 1 + 16, 2);
             WriteUInt64(bytes, HEADER_FIXED_BYTES + 1 + 24, 2);
             Assert.Throws<ArgumentException>(() => RuntimeTickInputPacketCodec.Decode(bytes));
+        }
+
+        [Test]
+        public void SingleOriginCarriesFullUnitBudgetAndStillRejectsDuplicateAndForeignUnits()
+        {
+            var binding = Binding();
+            var units = new RuntimeTickInputWireUnit[RuntimeTickInputPacketCodec.MAX_UNITS];
+            for (var i = 0; i < units.Length; i++)
+            {
+                units[i] = Unit(binding, 1, (ulong)i + 1, (uint)i + 1, 7);
+            }
+            var origin = Origin(binding, 1, 7, Array.Empty<byte>(), units);
+            var packet = Packet(binding, 1, (ulong)units.Length, 0, origin);
+            var encoded = RuntimeTickInputPacketCodec.Encode(packet);
+            var decoded = RuntimeTickInputPacketCodec.Decode(encoded);
+            Assert.That(decoded.Origins.Count, Is.EqualTo(1));
+            Assert.That(decoded.Origins[0].Units.Count, Is.EqualTo(units.Length));
+            CollectionAssert.AreEqual(encoded, RuntimeTickInputPacketCodec.Encode(decoded));
+            Assert.Throws<ArgumentException>(() => Packet(binding, 2, (ulong)units.Length - 1, 0, origin));
+            Assert.Throws<ArgumentException>(() => Packet(Binding("foreign"), 2, (ulong)units.Length, 0, origin));
+            units[1] = units[0];
+            Assert.Throws<ArgumentException>(() => Origin(binding, 1, 7, Array.Empty<byte>(), units));
+            Assert.Throws<ArgumentException>(() => Origin(binding, 1, 7, Array.Empty<byte>(), Unit(binding, 2, 1, 1, 7)));
+            Assert.Throws<ArgumentException>(() => Origin(binding, 1, 7, Array.Empty<byte>(), Unit(binding, 1, 1, 1, 8)));
         }
 
         private static RuntimeTickInputBindingIdentity Binding(string store = "d") => new(1, 2, 3, 4, new NetObjectRef(new NetStoreRef(new FixedString32Bytes(store), 1), 1), 5);

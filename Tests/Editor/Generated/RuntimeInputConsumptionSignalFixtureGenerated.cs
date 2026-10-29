@@ -72,6 +72,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
             return result;
         }
 
+        protected override global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionSignalTestCommand RemapCanonicalOwnedValuesTyped(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionSignalTestCommand owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            if (GetType() != typeof(RuntimeInputConsumptionSignalFixtureGenerated_CommandCodec_1) || !originalContext.SupportsIndependentCanonicalRemap || !targetContext.SupportsIndependentCanonicalRemap)
+                return base.RemapCanonicalOwnedValuesTyped(owned, originalContext, targetContext);
+            return owned;
+        }
+
         protected override void CollectFieldPatchesTyped(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionSignalTestCommand baseline, global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionSignalTestCommand current, List<FieldPatch> fields, RuntimePatchCodecContext context)
         {
         }

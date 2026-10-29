@@ -105,6 +105,65 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void CustodyAckPreservesHolesAcrossAdvertisedTailRepairAndOlderDuplicateFrontiers()
+        {
+            using var registration = Register();
+            Assert.That(Receive(Packet(1, 1, 1, 1, 2, 0, 11)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(Receive(Packet(2, 3, 5, 3, 2, 2, 33)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(Receive(Packet(3, 1, 5, 1, 2, 0, 11, requiredFrontier: 3)), Is.EqualTo(RuntimeTickInputReceiveResult.Duplicate));
+            Assert.That(Receive(Packet(4, 2, 2, 2, 2, 1, 22)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(Receive(Packet(5, 5, 5, 5, 2, 4, 55)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(Receive(Packet(6, 4, 4, 4, 2, 3, 44)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(Receive(Packet(7, 1, 1, 1, 2, 0, 11)), Is.EqualTo(RuntimeTickInputReceiveResult.Duplicate));
+            Assert.That(_acks.Select(ack => ack.RetainedThrough), Is.EqualTo(new ulong[] { 1, 1, 1, 3, 3, 5, 5 }));
+            var expectedSparse = new[] { Array.Empty<ulong>(), new ulong[] { 3 }, new ulong[] { 3 }, Array.Empty<ulong>(), new ulong[] { 5 }, Array.Empty<ulong>(), Array.Empty<ulong>() };
+            for (var i = 0; i < _acks.Count; i++)
+            {
+                Assert.That(_acks[i].SparseRetainedSequences, Is.EqualTo(expectedSparse[i]), "Each retained ACK is a snapshot of custody at its own admission boundary.");
+            }
+            Assert.That(_executed.Select(value => value.Value), Is.EqualTo(new[] { 11, 22, 33, 44, 55 }));
+            Assert.That(_receipts, Is.Empty, "A complete custody prefix cannot confirm unfinished domain processing.");
+            Assert.That(_retirements, Is.Empty);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void CompletePrefixAckRemainsImmutableWhenItsCallbackAdmitsOrRetires(bool retire)
+        {
+            using var registration = Register();
+            var result = _server.Receive(Packet(1, 1, 1, 1, 2, 0, 11), Authority(), 0, ack =>
+            {
+                _acks.Add(ack);
+                if (retire)
+                    _server.RetireBinding(Binding(), 37, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+                else
+                    Assert.That(Receive(Packet(2, 2, 2, 2, 2, 1, 22)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            }, _receipts.Add, () => true);
+            Assert.That(_acks[0].RetainedThrough, Is.EqualTo(1));
+            Assert.That(_acks[0].SparseRetainedSequences, Is.Empty);
+            if (retire)
+            {
+                Assert.That(result, Is.EqualTo(RuntimeTickInputReceiveResult.Retired));
+                Assert.That(_executed, Is.Empty);
+                Assert.That(registration.IsActive, Is.False);
+                using var replacement = Register(binding: Binding(2));
+                Assert.That(Receive(Packet(1, 1, 1, 1, 2, 0, 33, binding: Binding(2))), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                Assert.That(_executed.Select(value => value.Value), Is.EqualTo(new[] { 33 }));
+                Assert.That(_acks.Last().Binding, Is.EqualTo(Binding(2)));
+                Assert.That(_acks.Last().RetainedThrough, Is.EqualTo(1));
+            }
+            else
+            {
+                Assert.That(result, Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                Assert.That(_executed.Select(value => value.Value), Is.EqualTo(new[] { 11, 22 }));
+                Assert.That(_acks.Last().RetainedThrough, Is.EqualTo(2));
+                Assert.That(_retirements, Is.Empty);
+            }
+            Assert.That(_acks.Last().SparseRetainedSequences, Is.Empty);
+            Assert.That(_receipts, Is.Empty);
+        }
+
+        [Test]
         public void OrderedCollectionPreservesTapReleaseCancelAndOriginalParametersAsOneUnit()
         {
             var transitions = new[] { new RuntimeInputConsumptionTestTransition(RuntimeInputConsumptionTestTransitionKind.Press, 11, 100), new RuntimeInputConsumptionTestTransition(RuntimeInputConsumptionTestTransitionKind.Release, 22, 100), new RuntimeInputConsumptionTestTransition(RuntimeInputConsumptionTestTransitionKind.Cancel, 33, 101) };
@@ -259,6 +318,38 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(commits, Is.Zero);
             Assert.That(_first.StoreRevision, Is.EqualTo(revision));
             Assert.That(_receipts.Single().Receipt.Stores.Single().StoreRevision, Is.EqualTo(revision));
+        }
+
+        [Test]
+        public void EmptyStoreNoOpInheritsEarlierCommitAfterLaterRejectionWithoutCompletingEarly()
+        {
+            using var registration = Register(validator: (in RuntimeInputConsumptionTestCommand component, in RuntimeCommandAuthority _) => component.Actor < 0 ? RuntimeCommandRejectCode.ValidationFailed : RuntimeCommandRejectCode.None);
+            Receive(Packet(1, 1, 1, 1, 1, 0, 1));
+            Mutate(_first, 11);
+            _pending.Single().Processed(_first);
+            _server.FlushCompletions();
+            var publishedRevision = _first.StoreRevision;
+            Assert.That(_receipts.Single().Receipt.Stores.Single().StoreRevision, Is.EqualTo(publishedRevision));
+            Receive(Packet(2, 2, 2, 2, 2, 0, 2));
+            var noOp = _pending.Last();
+            Receive(Packet(3, 3, 3, 3, 2, 2, -1));
+            var rejection = _receipts.Last().Receipt;
+            Assert.That(rejection.InputSequence, Is.EqualTo(3));
+            Assert.That(rejection.RejectCode, Is.EqualTo(RuntimeCommandRejectCode.ValidationFailed));
+            Assert.That(rejection.CommittedThrough, Is.Zero);
+            Assert.That(rejection.Stores, Is.Empty);
+            Assert.That(noOp.IsPending, Is.True);
+            noOp.Processed();
+            Assert.That(_receipts.Count, Is.EqualTo(2), "An empty domain result still waits for the shared completion boundary.");
+            _server.FlushCompletions();
+            var receipt = _receipts.Last().Receipt;
+            Assert.That(receipt.InputSequence, Is.EqualTo(2));
+            Assert.That(receipt.Accepted, Is.True);
+            Assert.That(receipt.CommittedThrough, Is.EqualTo(3));
+            Assert.That(receipt.Stores.Single().Store, Is.EqualTo(new NetStoreRef(_first.Id, _first.StoreGeneration)));
+            Assert.That(receipt.Stores.Single().StoreRevision, Is.EqualTo(publishedRevision));
+            Assert.That(_first.StoreRevision, Is.EqualTo(publishedRevision));
+            Assert.That(_retirements, Is.Empty);
         }
 
         [Test]
@@ -518,6 +609,31 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_server.CanAttachConsumptionJournal(registration), Is.False, "Pruning transport evidence must never make an already used registration fresh again.");
         }
 
+        [TestCase(0, false, true)]
+        [TestCase(255, true, false)]
+        [TestCase(256, true, true)]
+        public void ProcessedStoreReservationPrunesOnlyWhenTheAdditionalBytesExceedRetention(int headroom, bool touchesStore, bool retainsEarlierFact)
+        {
+            var first = Packet(1, 1, 1, 1, 1, 0, 1);
+            var retainedOriginAndUnit = first.Origins.Single().PayloadLength + 128 + 256;
+            using var registration = Register(policy: new RuntimeTickInputServerPolicy(8, 8, retainedOriginAndUnit * 2 + headroom, 64, 5));
+            Assert.That(Receive(first), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            _pending.Single().Processed();
+            _server.FlushCompletions();
+            Assert.That(Receive(Packet(2, 2, 2, 2, 1, 0, 2)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(_server.TryGetTerminalStatus(Unit(1), out _), Is.True);
+            var second = _pending.Last();
+            if (touchesStore)
+                second.Processed(_first);
+            else
+                second.Processed();
+            Assert.That(second.State, Is.EqualTo(RuntimeInputCompletionState.Processed));
+            Assert.That(_server.TryGetTerminalStatus(Unit(1), out _), Is.EqualTo(retainsEarlierFact));
+            Assert.That(registration.IsActive, Is.True);
+            Assert.That(_receipts.Count, Is.EqualTo(1), "Reserving a completion's stores cannot publish the pending result before flush.");
+            Assert.That(_retirements, Is.Empty);
+        }
+
         [Test]
         public void JournalFreshnessRejectsForeignRegistrationButAnUnauthorizedPacketDoesNotConsumeIt()
         {
@@ -666,6 +782,51 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void ContinuousAdmittedDuringRequiredDeliveryRunsBeforeTheNextRequiredUnit()
+        {
+            using var registration = Register(execute: (_, context, _) =>
+            {
+                if (context.Unit.Unit.Sequence == 1)
+                    Receive(Packet(3, 3, 3, 3, 1, 0, 33, requiredFrontier: 2));
+            });
+            Receive(Packet(2, 2, 2, 2, 2, 1, 22));
+            Assert.That(_executed, Is.Empty);
+            Receive(Packet(1, 1, 1, 1, 2, 0, 11));
+            Assert.That(_contexts.Select(context => context.Unit.Unit.Sequence), Is.EqualTo(new ulong[] { 1, 3, 2 }));
+            Assert.That(_executed.Select(value => value.Value), Is.EqualTo(new[] { 11, 33, 22 }));
+            Assert.That(_retirements, Is.Empty);
+        }
+
+        [Test]
+        public void ContinuousAdmittedDuringContinuousDeliveryDrainsWithoutAnotherPacketOrTick()
+        {
+            using var registration = Register(execute: (_, context, _) =>
+            {
+                if (context.Unit.Unit.Sequence == 1)
+                    Receive(Packet(2, 2, 2, 2, 1, 0, 22));
+            });
+            Receive(Packet(1, 1, 1, 1, 1, 0, 11));
+            Assert.That(_contexts.Select(context => context.Unit.Unit.Sequence), Is.EqualTo(new ulong[] { 1, 2 }));
+            Assert.That(_executed.Select(value => value.Value), Is.EqualTo(new[] { 11, 22 }));
+            Assert.That(_retirements, Is.Empty);
+        }
+
+        [Test]
+        public void RetirementDuringNewestContinuousDeliveryStopsOlderWorkAndDoesNotPoisonReplacement()
+        {
+            using var registration = Register(execute: (_, _, _) => _server.RetireBinding(Binding(), 37, RuntimeTickInputBindingRetirementReason.OwnerRetired));
+            var packet = new RuntimeTickInputPacket(new RuntimeTickInputPacketIdentity(Binding(), 1), _schema.GetTypeId(typeof(RuntimeInputConsumptionTestCommand)), 2, 0, new[] { Bundle(1, Command(11), 1, 1, 0), Bundle(2, Command(22), 2, 1, 0) });
+            Receive(packet);
+            Assert.That(_contexts.Select(context => context.Unit.Unit.Sequence), Is.EqualTo(new ulong[] { 2 }));
+            Assert.That(registration.IsActive, Is.False);
+            Assert.That(_server.BindingCount, Is.Zero);
+            using var replacement = Register(binding: Binding(2));
+            Receive(Packet(1, 1, 1, 1, 1, 0, 33, binding: Binding(2)));
+            Assert.That(_executed.Select(value => value.Value), Is.EqualTo(new[] { 22, 33 }));
+            Assert.That(_contexts.Last().Unit.Unit.Binding, Is.EqualTo(Binding(2)));
+        }
+
+        [Test]
         public void MixedOriginCertificateSurvivesContinuousEvictionUntilRequiredSiblingArrives()
         {
             using var registration = Register(policy: new RuntimeTickInputServerPolicy(4, 3, 2100, 64, 5));
@@ -686,6 +847,39 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void RepeatedMissingSiblingRepairReusesEvictedCertificatesAndKeepsRetentionAvailable()
+        {
+            using var registration = Register(policy: new RuntimeTickInputServerPolicy(4, 3, 2100, 64, 5));
+            for (ulong cycle = 0; cycle < 4; cycle++)
+            {
+                var firstUnit = cycle * 4 + 1;
+                var firstOrigin = cycle * 3 + 1;
+                var firstPacket = cycle * 4 + 1;
+                var original = Command((int)firstUnit);
+                Assert.That(Receive(PacketFromBundle(firstPacket, Bundle(firstOrigin, original, firstUnit, 1, 0, first: firstUnit, last: firstUnit + 1), firstUnit + 1, firstUnit + 1)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                _pending.Last().Processed(_first);
+                _server.FlushCompletions();
+                Assert.That(Receive(Packet(firstPacket + 1, firstOrigin + 1, firstUnit + 2, firstUnit + 2, 1, 0, (int)firstUnit + 2, requiredFrontier: firstUnit + 1)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                _pending.Last().Processed(_first);
+                _server.FlushCompletions();
+                Assert.That(Receive(Packet(firstPacket + 2, firstOrigin + 2, firstUnit + 3, firstUnit + 3, 1, 0, (int)firstUnit + 3, requiredFrontier: firstUnit + 1)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                _pending.Last().Processed(_first);
+                _server.FlushCompletions();
+                Assert.That(_server.TryGetTerminalStatus(Unit(firstUnit), out _), Is.False, "The first unit was evicted while its missing sibling still needs the original payload certificate.");
+                var previousRequired = cycle == 0 ? 0 : firstUnit - 3;
+                Assert.That(Receive(PacketFromBundle(firstPacket + 3, Bundle(firstOrigin, original, firstUnit + 1, 2, previousRequired, first: firstUnit, last: firstUnit + 1), firstUnit + 3, firstUnit + 1)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                Assert.That(_contexts.Last().Unit.Origin.Sequence, Is.EqualTo(firstOrigin));
+                Assert.That(_contexts.Last().Unit.Unit.Sequence, Is.EqualTo(firstUnit + 1));
+                _pending.Last().Processed();
+                _server.FlushCompletions();
+                Assert.That(_receipts.Last().Receipt.CommittedThrough, Is.EqualTo(firstUnit + 3));
+                Assert.That(registration.IsActive, Is.True);
+            }
+            Assert.That(_receipts.Count, Is.EqualTo(16));
+            Assert.That(_retirements, Is.Empty);
+        }
+
+        [Test]
         public void ChangedMissingSiblingPayloadCannotBypassRetainedOriginCertificate()
         {
             using var registration = Register(policy: new RuntimeTickInputServerPolicy(4, 3, 2100, 64, 5));
@@ -700,6 +894,247 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _server.FlushCompletions();
             Assert.That(Receive(PacketFromBundle(4, Bundle(1, Command(99), 2, 2, 0, first: 1, last: 2), 4, 2)), Is.EqualTo(RuntimeTickInputReceiveResult.Conflict));
             Assert.That(_executed.All(value => value.Group != 2), Is.True);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FlushCandidateValidationStopsAtFirstInvalidPendingConnection(bool sparse)
+        {
+            using var registration = Register();
+            SeedRetainedTerminalPrefix();
+            var checking = false;
+            var checkedUnits = new List<ulong>();
+            var first = sparse ? 3ul : 2ul;
+            for (var sequence = first; sequence < first + 3; sequence++)
+            {
+                var captured = sequence;
+                _server.Receive(Packet(sequence, sequence, sequence, sequence, 1, 0, (int)sequence), Authority(), 0, _acks.Add, _receipts.Add, () =>
+                {
+                    if (checking)
+                        checkedUnits.Add(captured);
+                    return !checking;
+                });
+            }
+            checking = true;
+            _server.FlushCompletions();
+            Assert.That(checkedUnits, Is.EqualTo(new[] { first }));
+            Assert.That(_pending.All(completion => completion.State == RuntimeInputCompletionState.Retired), Is.True);
+            Assert.That(_receipts, Is.Empty);
+            Assert.That(_retirements, Is.EqualTo(new[] { RuntimeTickInputBindingRetirementReason.OwnerRetired }));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FlushCandidateValidationRechecksTerminalAfterAnEarlierCallback(bool sparse)
+        {
+            using var registration = Register();
+            SeedRetainedTerminalPrefix();
+            var checking = false;
+            var armed = false;
+            var rejecting = false;
+            var laterChecks = 0;
+            var first = sparse ? 3ul : 2ul;
+            _server.Receive(Packet(first, first, first, first, 1, 0, 1), Authority(), 0, _acks.Add, _receipts.Add, () =>
+            {
+                if (armed)
+                {
+                    armed = false;
+                    rejecting = true;
+                    _pending[1].Reject(RuntimeCommandRejectCode.ValidationFailed);
+                    rejecting = false;
+                }
+                return true;
+            });
+            _server.Receive(Packet(first + 1, first + 1, first + 1, first + 1, 1, 0, 2), Authority(), 0, _acks.Add, _receipts.Add, () =>
+            {
+                if (checking && !rejecting)
+                    laterChecks++;
+                return true;
+            });
+            _pending[0].Processed();
+            checking = true;
+            armed = true;
+            _server.FlushCompletions();
+            Assert.That(laterChecks, Is.Zero, "An entry finalized by an earlier validation callback is skipped at its original snapshot position.");
+            Assert.That(_receipts.Select(receipt => receipt.Unit.Sequence), Is.EqualTo(new[] { first + 1, first }));
+            Assert.That(_receipts[0].Receipt.RejectCode, Is.EqualTo(RuntimeCommandRejectCode.ValidationFailed));
+            Assert.That(_receipts[1].Receipt.Accepted, Is.True);
+            Assert.That(_retirements, Is.Empty);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FlushValidationAdmissionIsVisibleToTheFollowingProcessedSelection(bool sparse)
+        {
+            using var registration = Register();
+            SeedRetainedTerminalPrefix();
+            var armed = false;
+            var first = sparse ? 3ul : 2ul;
+            _server.Receive(Packet(first, first, first, first, 1, 0, 1), Authority(), 0, _acks.Add, _receipts.Add, () =>
+            {
+                if (armed)
+                {
+                    armed = false;
+                    Assert.That(Receive(Packet(first + 1, first + 1, first + 1, first + 1, 1, 0, 2)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                    _pending.Last().Processed();
+                }
+                return true;
+            });
+            _pending.Single().Processed();
+            armed = true;
+            Assert.DoesNotThrow(_server.FlushCompletions);
+            Assert.That(_receipts.Select(receipt => receipt.Unit.Sequence), Is.EqualTo(new[] { first, first + 1 }));
+            Assert.That(_pending.All(completion => completion.State == RuntimeInputCompletionState.Finalized), Is.True);
+            Assert.That(_retirements, Is.Empty);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FlushValidationReplacementStopsRemainingOldConnectionCallbacks(bool sparse)
+        {
+            using var original = Register();
+            SeedRetainedTerminalPrefix();
+            RuntimeTickInputServerRegistration replacement = null;
+            var armed = false;
+            var checking = false;
+            var oldLaterChecks = 0;
+            var first = sparse ? 3ul : 2ul;
+            _server.Receive(Packet(first, first, first, first, 1, 0, 1), Authority(), 0, _acks.Add, _receipts.Add, () =>
+            {
+                if (armed)
+                {
+                    armed = false;
+                    original.Dispose();
+                    replacement = Register(binding: Binding(2));
+                    Receive(Packet(1, 1, 1, 1, 1, 0, 3, binding: Binding(2)));
+                    _pending.Last().Processed();
+                }
+                return true;
+            });
+            _server.Receive(Packet(first + 1, first + 1, first + 1, first + 1, 1, 0, 2), Authority(), 0, _acks.Add, _receipts.Add, () =>
+            {
+                if (checking)
+                    oldLaterChecks++;
+                return true;
+            });
+            _pending[0].Processed();
+            armed = true;
+            checking = true;
+            try
+            {
+                Assert.DoesNotThrow(_server.FlushCompletions);
+                Assert.That(oldLaterChecks, Is.Zero);
+                Assert.That(_pending.Take(2).All(completion => completion.State == RuntimeInputCompletionState.Retired), Is.True);
+                Assert.That(_receipts.Single().Unit.Binding, Is.EqualTo(Binding(2)));
+                Assert.That(_receipts.Single().Receipt.Accepted, Is.True);
+            }
+            finally { replacement?.Dispose(); }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ProcessedDuringPublicationWaitsForTheNextCompletionBoundary(bool duringStoreFlush)
+        {
+            using var registration = Register();
+            SeedRetainedTerminalPrefix();
+            RuntimeTickInputCompletion later = null;
+            _server.Receive(Packet(2, 2, 2, 2, 1, 0, 1), Authority(), 0, _acks.Add, receipt =>
+            {
+                _receipts.Add(receipt);
+                if (!duringStoreFlush)
+                    later.Processed();
+            }, () => true);
+            Receive(Packet(3, 3, 3, 3, 1, 0, 2));
+            later = _pending[1];
+            _first.DirtyPublishCompleted += _ =>
+            {
+                if (duringStoreFlush)
+                    later.Processed();
+            };
+            Mutate(_first, 1);
+            _pending[0].Processed(_first);
+            _server.FlushCompletions();
+            Assert.That(_receipts.Select(receipt => receipt.Unit.Sequence), Is.EqualTo(new ulong[] { 2 }));
+            Assert.That(later.State, Is.EqualTo(RuntimeInputCompletionState.Processed));
+            _server.FlushCompletions();
+            Assert.That(_receipts.Select(receipt => receipt.Unit.Sequence), Is.EqualTo(new ulong[] { 2, 3 }));
+            Assert.That(_receipts.Last().Receipt.CommittedThrough, Is.EqualTo(3));
+            Assert.That(_receipts.Last().Receipt.Stores.Single().StoreRevision, Is.EqualTo(_first.StoreRevision));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void CompletePrefixOriginAdmissionKeepsAppendOverlapAndReverseOrderChecks(bool appendOverlap)
+        {
+            using var registration = Register();
+            Receive(Packet(1, 10, 1, 1, 1, 0, 1));
+            var next = appendOverlap ? Bundle(11, Command(2), 2, 1, 0, first: 1, last: 2) : Bundle(9, Command(2), 2, 1, 0);
+            Assert.That(Receive(PacketFromBundle(2, next, 2, 0)), Is.EqualTo(RuntimeTickInputReceiveResult.Conflict));
+            Assert.That(_executed.Count, Is.EqualTo(1));
+            Assert.That(_acks.Count, Is.EqualTo(1));
+            Assert.That(_retirements.Single(), Is.EqualTo(RuntimeTickInputBindingRetirementReason.Conflict));
+        }
+
+        [Test]
+        public void ProcessedSelectionReplacementDefersTheNewBindingAndFencesTheOldSnapshot()
+        {
+            RuntimeTickInputServerRegistration second = null;
+            RuntimeTickInputServerRegistration replacement = null;
+            var checking = false;
+            var ownerChecks = 0;
+            using var first = Register(current: () =>
+            {
+                if (checking && ++ownerChecks == 2)
+                {
+                    checking = false;
+                    second.Dispose();
+                    replacement = Register(binding: Binding(3));
+                    Receive(Packet(1, 1, 1, 1, 1, 0, 3, binding: Binding(3)));
+                    _pending.Last().Processed();
+                }
+                return true;
+            });
+            SeedRetainedTerminalPrefix();
+            second = Register(binding: Binding(2));
+            try
+            {
+                Receive(Packet(2, 2, 2, 2, 1, 0, 1));
+                Receive(Packet(1, 1, 1, 1, 1, 0, 2, binding: Binding(2)));
+                _pending[0].Processed();
+                _pending[1].Processed();
+                checking = true;
+                Assert.DoesNotThrow(_server.FlushCompletions);
+                Assert.That(replacement, Is.Not.Null);
+                Assert.That(_receipts.Select(receipt => receipt.Unit.Binding.RegistrationEpoch), Is.EqualTo(new ulong[] { 1 }));
+                Assert.That(_pending[1].State, Is.EqualTo(RuntimeInputCompletionState.Retired));
+                Assert.That(_pending[2].State, Is.EqualTo(RuntimeInputCompletionState.Processed));
+                _server.FlushCompletions();
+                Assert.That(_receipts.Select(receipt => receipt.Unit.Binding.RegistrationEpoch), Is.EqualTo(new ulong[] { 1, 3 }));
+            }
+            finally { second.Dispose(); replacement?.Dispose(); }
+        }
+
+        [Test]
+        public void OriginAdmissionPreservesSparseRepairAndReversedCarrierOrderBeforeAppend()
+        {
+            using var registration = Register();
+            Assert.That(Receive(Packet(1, 30, 3, 3, 1, 0, 3)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            var repair = new RuntimeTickInputPacket(new RuntimeTickInputPacketIdentity(Binding(), 2), _schema.GetTypeId(typeof(RuntimeInputConsumptionTestCommand)), 3, 0, new[] { Bundle(20, Command(2), 2, 1, 0), Bundle(10, Command(1), 1, 1, 0) });
+            Assert.That(Receive(repair), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(_acks.Last().RetainedThrough, Is.EqualTo(3));
+            var append = new RuntimeTickInputPacket(new RuntimeTickInputPacketIdentity(Binding(), 3), _schema.GetTypeId(typeof(RuntimeInputConsumptionTestCommand)), 5, 0, new[] { Bundle(50, Command(5), 5, 1, 0), Bundle(40, Command(4), 4, 1, 0) });
+            Assert.That(Receive(append), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            Assert.That(_acks.Last().RetainedThrough, Is.EqualTo(5));
+            Assert.That(_executed.Select(value => value.Value), Is.EqualTo(new[] { 3, 5 }));
+            Assert.That(_retirements, Is.Empty);
+        }
+
+        private void SeedRetainedTerminalPrefix()
+        {
+            Assert.That(Receive(Packet(1, 1, 1, 1, 1, 0, 0)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            _pending.Single().Processed();
+            _server.FlushCompletions();
+            _executed.Clear(); _contexts.Clear(); _pending.Clear(); _acks.Clear(); _receipts.Clear(); _facts.Clear(); _retirements.Clear();
         }
 
         private RuntimeTickInputServerRegistration Register(RuntimeTickInputBindingIdentity? binding = null, Action<RuntimeInputConsumptionTestCommand, RuntimeTickInputExecutionContext, RuntimeTickInputCompletion> execute = null, RuntimeCommandValidator<RuntimeInputConsumptionTestCommand> validator = null, RuntimeTickInputServerPolicy? policy = null, Func<bool> current = null)

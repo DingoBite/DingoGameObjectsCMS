@@ -82,7 +82,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return;
             if (!_owner.TryOwnProcessedStores(this, stores, out var owned))
                 return;
-            Stores = Array.AsReadOnly(owned);
+            Stores = owned.Length == 0 ? Array.Empty<RuntimeStore>() : Array.AsReadOnly(owned);
             State = RuntimeInputCompletionState.Processed;
             _owner.ScheduleCompletion();
         }
@@ -192,6 +192,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public ulong RequiredFrontier;
         public ulong PrunedOriginThrough;
         public int RetainedBytes;
+        public int PendingContinuousCount;
+        public int ZeroReferenceOriginCount;
         public double GapStarted;
         public bool HasGap;
         public bool HasAdmittedPacket;
@@ -336,7 +338,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 }
                 else
                 {
-                    if (origin.Identity.Sequence <= state.PrunedOriginThrough || state.Origins.Values.Concat(origins.Values).Any(other => other.Identity.Sequence < origin.Identity.Sequence ? other.LastUnitSequence >= origin.FirstUnitSequence : origin.LastUnitSequence >= other.FirstUnitSequence))
+                    if (origin.Identity.Sequence <= state.PrunedOriginThrough || ConflictsWithOrigin(state, origins, origin))
                         return Conflict(state);
                     origins.Add(bundle.Origin.Sequence, origin);
                 }
@@ -375,14 +377,18 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             foreach (var origin in origins.Values)
             {
                 state.Origins.Add(origin.Identity.Sequence, origin);
+                state.ZeroReferenceOriginCount++;
                 state.RetainedBytes += origin.Payload.Length + ORIGIN_RETAINED_BYTES;
             }
             foreach (var addition in additions)
             {
                 var unit = new RuntimeTickInputServerUnit(addition.Wire, addition.Schema, addition.Origin, scoped, receipt, connectionCurrent, nowSeconds);
                 state.Units.Add(addition.Wire.Descriptor.Unit.Sequence, unit);
+                if (addition.Schema.Kind == RuntimeInputConsumptionKind.Continuous)
+                    state.PendingContinuousCount++;
                 state.RetainedBytes += UNIT_RETAINED_BYTES;
-                addition.Origin.References++;
+                if (addition.Origin.References++ == 0)
+                    state.ZeroReferenceOriginCount--;
                 if (addition.Schema.Kind == RuntimeInputConsumptionKind.OrderedTransition)
                     state.RequiredSuccessors.Add(addition.Wire.PreviousRequiredUnitSequence, addition.Wire.Descriptor.Unit.Sequence);
             }
@@ -393,7 +399,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             {
                 state.RetainedThrough++;
             }
-            try { ownershipAck(new RuntimeTickInputOwnershipAck(registration.Binding, state.RetainedThrough, state.Units.Keys.Where(value => value > state.RetainedThrough).ToArray())); }
+            try { ownershipAck(new RuntimeTickInputOwnershipAck(registration.Binding, state.RetainedThrough, state.RetainedThrough == state.ProducedThrough ? Array.Empty<ulong>() : state.Units.Keys.Where(value => value > state.RetainedThrough).ToArray())); }
             catch (Exception error) { Debug.LogException(error); Retire(state, RuntimeTickInputBindingRetirementReason.HandlerFailed); return RuntimeTickInputReceiveResult.Retired; }
             if (!Current(state))
                 return RuntimeTickInputReceiveResult.Retired;
@@ -450,9 +456,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 Retire(state, RuntimeTickInputBindingRetirementReason.WindowExceeded);
                 return false;
             }
-            owned = stores == null ? Array.Empty<RuntimeStore>() : stores.Distinct().ToArray();
+            owned = stores == null || stores.Length == 0 ? Array.Empty<RuntimeStore>() : stores.Distinct().ToArray();
             var bytes = checked(owned.Length * STORE_RETAINED_BYTES);
-            Prune(state, 0, 0, bytes, new HashSet<RuntimeTickInputServerOrigin>());
+            Prune(state, 0, 0, bytes, null);
             if ((long)state.RetainedBytes + bytes > state.Registration.Policy.MaximumRetainedBytes)
             {
                 Retire(state, RuntimeTickInputBindingRetirementReason.WindowExceeded);
@@ -510,10 +516,33 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             {
                 foreach (var state in _bindings.Values.ToArray())
                 {
-                    if (!Current(state) || state.Units.Values.Any(entry => !entry.Terminal && !CallbackCurrent(entry.ConnectionCurrent)))
+                    if (!Current(state))
+                    {
                         Retire(state, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+                        continue;
+                    }
+                    foreach (var entry in UncommittedCandidates(state).ToArray())
+                    {
+                        if (!_bindings.TryGetValue(state.Registration.Binding, out var current) || !ReferenceEquals(current, state) || !state.Registration.IsActive)
+                            break;
+                        if (!entry.Terminal && !CallbackCurrent(entry.ConnectionCurrent))
+                        {
+                            Retire(state, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+                            break;
+                        }
+                    }
                 }
-                var processed = _bindings.Values.SelectMany(state => state.Units.Values).Where(entry => entry.Completion?.State == RuntimeInputCompletionState.Processed && IsCurrent(entry.Completion)).ToArray();
+                var processed = new List<RuntimeTickInputServerUnit>();
+                foreach (var state in _bindings.Values.ToArray())
+                {
+                    if (!_bindings.TryGetValue(state.Registration.Binding, out var current) || !ReferenceEquals(current, state))
+                        continue;
+                    foreach (var entry in UncommittedCandidates(state).ToArray())
+                    {
+                        if (entry.Completion?.State == RuntimeInputCompletionState.Processed && IsCurrent(entry.Completion))
+                            processed.Add(entry);
+                    }
+                }
                 var stores = processed.SelectMany(entry => entry.Completion.Stores).Where(store => store != null).Distinct().ToArray();
                 var failures = new HashSet<RuntimeStore>();
                 var quiescent = false;
@@ -550,7 +579,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     var completion = entry.Completion;
                     if (!IsCurrent(completion))
                         continue;
-                    if (completion.Stores.Any(store => !Active(store) || failures.Contains(store)))
+                    if (completion.Stores.Count == 0)
+                        FinishUnit(_bindings[completion.Registration.Binding], completion.Unit.Unit.Sequence, RuntimeCommandRejectCode.None, Array.Empty<RuntimeInputStoreRevision>());
+                    else if (completion.Stores.Any(store => !Active(store) || failures.Contains(store)))
                         Retire(_bindings[completion.Registration.Binding], RuntimeTickInputBindingRetirementReason.HandlerFailed);
                     else
                         FinishUnit(_bindings[completion.Registration.Binding], completion.Unit.Unit.Sequence, RuntimeCommandRejectCode.None, completion.Stores.Distinct().Select(store => new RuntimeInputStoreRevision(new NetStoreRef(store.Id, store.StoreGeneration), store.StoreRevision)).ToArray());
@@ -559,7 +590,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             finally
             {
                 _flushing = false;
-                var again = _reschedule || _bindings.Values.Any(state => state.Units.Values.Any(entry => entry.Completion?.State == RuntimeInputCompletionState.Processed && !entry.Terminal));
+                var again = _reschedule || _bindings.Values.Any(state => UncommittedCandidates(state).Any(entry => entry.Completion?.State == RuntimeInputCompletionState.Processed && !entry.Terminal));
                 _reschedule = false;
                 if (!_disposed && again)
                     ScheduleCompletion();
@@ -630,13 +661,16 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 while (progress && Current(state))
                 {
                     progress = false;
-                    var continuous = state.Units.Values.Where(entry => !entry.Delivered && entry.Schema.Kind == RuntimeInputConsumptionKind.Continuous).OrderByDescending(entry => entry.Origin.Identity.Sequence).ToArray();
-                    foreach (var entry in continuous)
+                    if (state.PendingContinuousCount > 0)
                     {
-                        if (!Current(state))
-                            break;
-                        Deliver(state, entry, nowSeconds);
-                        progress = true;
+                        var continuous = UncommittedCandidates(state).Where(entry => !entry.Delivered && entry.Schema.Kind == RuntimeInputConsumptionKind.Continuous).OrderByDescending(entry => entry.Origin.Identity.Sequence).ToArray();
+                        foreach (var entry in continuous)
+                        {
+                            if (!Current(state))
+                                break;
+                            Deliver(state, entry, nowSeconds);
+                            progress = true;
+                        }
                     }
                     if (Current(state) && state.RequiredSuccessors.TryGetValue(state.RequiredDeliveredThrough, out var sequence) && state.Units.TryGetValue(sequence, out var required))
                     {
@@ -658,6 +692,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (entry.Delivered || !Current(state))
                 return;
             entry.Delivered = true;
+            if (entry.Schema.Kind == RuntimeInputConsumptionKind.Continuous)
+                state.PendingContinuousCount--;
             if (!CallbackCurrent(entry.ConnectionCurrent) || !entry.Authority.SessionReady || !entry.Authority.AllowsStoreGeneration(state.Registration.Binding.Actor.Store.StoreGeneration) || !entry.Authority.CanAccessObject(state.Registration.Binding.Actor))
             {
                 Retire(state, RuntimeTickInputBindingRetirementReason.OwnerRetired);
@@ -722,7 +758,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (!state.Units.TryGetValue(sequence, out var entry) || !OwnsEntry(state, entry) || entry.Terminal)
                 return;
-            var newStores = stores.Select(value => value.Store).Where(store => !state.RetainedStoreReferences.Contains(store)).Distinct().Count();
+            var newStores = stores.Length == 0 ? 0 : stores.Select(value => value.Store).Where(store => !state.RetainedStoreReferences.Contains(store)).Distinct().Count();
             if (state.RetainedStoreReferences.Count + newStores > RuntimeProtocol.MAX_INPUT_RECEIPT_STORES || (long)state.RetainedBytes + newStores * STORE_RETAINED_BYTES > state.Registration.Policy.MaximumRetainedBytes)
             {
                 Retire(state, RuntimeTickInputBindingRetirementReason.WindowExceeded);
@@ -746,13 +782,18 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 }
                 state.TerminalThrough++;
             }
-            var dependencies = new Dictionary<NetStoreRef, ulong>(state.CommittedStores);
-            foreach (var dependency in stores)
+            RuntimeInputStoreRevision[] receiptStores = null;
+            if (code == RuntimeCommandRejectCode.None && (state.CommittedStores.Count > 0 || stores.Length > 0))
             {
-                if (!dependencies.TryGetValue(dependency.Store, out var revision) || revision < dependency.StoreRevision)
-                    dependencies[dependency.Store] = dependency.StoreRevision;
+                var dependencies = new Dictionary<NetStoreRef, ulong>(state.CommittedStores);
+                foreach (var dependency in stores)
+                {
+                    if (!dependencies.TryGetValue(dependency.Store, out var revision) || revision < dependency.StoreRevision)
+                        dependencies[dependency.Store] = dependency.StoreRevision;
+                }
+                receiptStores = dependencies.Select(pair => new RuntimeInputStoreRevision(pair.Key, pair.Value)).ToArray();
             }
-            entry.FinalReceipt = new RuntimeTickInputReceiptEnvelope(entry.Wire.Descriptor.Unit, new RuntimeInputReceipt(sequence, code == RuntimeCommandRejectCode.None ? state.TerminalThrough : 0, code, code == RuntimeCommandRejectCode.None ? dependencies.Select(pair => new RuntimeInputStoreRevision(pair.Key, pair.Value)).ToArray() : null));
+            entry.FinalReceipt = new RuntimeTickInputReceiptEnvelope(entry.Wire.Descriptor.Unit, new RuntimeInputReceipt(sequence, code == RuntimeCommandRejectCode.None ? state.TerminalThrough : 0, code, receiptStores));
             if (OwnsEntry(state, entry) && UnitFinalized != null)
             {
                 foreach (Action<RuntimeTickInputServerRegistration, RuntimeTickInputUnitConsumption> callback in UnitFinalized.GetInvocationList())
@@ -781,30 +822,67 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private void Prune(RuntimeTickInputServerBinding state, int additionalUnits, int additionalOrigins, int additionalBytes, HashSet<RuntimeTickInputServerOrigin> reusedOrigins)
         {
-            foreach (var origin in state.Origins.Values.Where(origin => origin.References == 0 && state.TerminalThrough >= origin.LastUnitSequence && !reusedOrigins.Contains(origin)).ToArray())
+            // Zero-reference certificates can still protect missing siblings. Clean them at the same boundary, even without budget pressure.
+            if (state.ZeroReferenceOriginCount > 0)
             {
-                PruneOrigin(state, origin);
+                foreach (var origin in state.Origins.Values.Where(origin => origin.References == 0 && state.TerminalThrough >= origin.LastUnitSequence && (reusedOrigins == null || !reusedOrigins.Contains(origin))).ToArray())
+                {
+                    PruneOrigin(state, origin);
+                }
             }
+            if (FitsRetention(state, additionalUnits, additionalOrigins, additionalBytes))
+                return;
             foreach (var pair in state.Units.ToArray())
             {
-                var policy = state.Registration.Policy;
-                if (state.Units.Count + additionalUnits <= policy.MaximumRetainedUnits && state.Origins.Count + additionalOrigins <= policy.MaximumRetainedOrigins && (long)state.RetainedBytes + additionalBytes <= policy.MaximumRetainedBytes)
+                if (FitsRetention(state, additionalUnits, additionalOrigins, additionalBytes))
                     break;
                 var entry = pair.Value;
                 if (!entry.Terminal || pair.Key > state.TerminalThrough || entry.Schema.Kind == RuntimeInputConsumptionKind.OrderedTransition && pair.Key > state.RequiredDeliveredThrough)
                     continue;
                 state.Units.Remove(pair.Key);
                 state.RetainedBytes -= UNIT_RETAINED_BYTES + entry.StoreBudgetBytes;
-                if (--entry.Origin.References == 0 && state.TerminalThrough >= entry.Origin.LastUnitSequence && !reusedOrigins.Contains(entry.Origin))
+                if (--entry.Origin.References == 0)
                 {
-                    PruneOrigin(state, entry.Origin);
+                    state.ZeroReferenceOriginCount++;
+                    if (state.TerminalThrough >= entry.Origin.LastUnitSequence && (reusedOrigins == null || !reusedOrigins.Contains(entry.Origin)))
+                        PruneOrigin(state, entry.Origin);
                 }
             }
         }
 
+        private static IEnumerable<RuntimeTickInputServerUnit> UncommittedCandidates(RuntimeTickInputServerBinding state)
+        {
+            var through = state.TerminalThrough;
+            var produced = state.ProducedThrough;
+            if (state.RetainedThrough != produced || produced - through == (ulong)state.Units.Count)
+            {
+                foreach (var entry in state.Units.Values)
+                {
+                    yield return entry;
+                }
+                yield break;
+            }
+            // Complete custody has no holes above the terminal prefix; pruning cannot remove these candidates.
+            for (var sequence = through; sequence < produced;)
+            {
+                sequence++;
+                yield return state.Units[sequence];
+            }
+        }
+
+        private static bool ConflictsWithOrigin(RuntimeTickInputServerBinding state, Dictionary<ulong, RuntimeTickInputServerOrigin> staged, RuntimeTickInputServerOrigin origin)
+        {
+            // The retained complete-prefix tail owns the maximum known range. Out-of-order recovery keeps the full check.
+            var conflict = state.RetainedThrough == state.ProducedThrough && state.Units.TryGetValue(state.RetainedThrough, out var tail) && tail.Origin.Identity.Sequence < origin.Identity.Sequence ? tail.Origin.LastUnitSequence >= origin.FirstUnitSequence : state.Origins.Values.Any(other => other.Identity.Sequence < origin.Identity.Sequence ? other.LastUnitSequence >= origin.FirstUnitSequence : origin.LastUnitSequence >= other.FirstUnitSequence);
+            return conflict || staged.Values.Any(other => other.Identity.Sequence < origin.Identity.Sequence ? other.LastUnitSequence >= origin.FirstUnitSequence : origin.LastUnitSequence >= other.FirstUnitSequence);
+        }
+
+        private static bool FitsRetention(RuntimeTickInputServerBinding state, int additionalUnits, int additionalOrigins, int additionalBytes) => state.Units.Count + additionalUnits <= state.Registration.Policy.MaximumRetainedUnits && state.Origins.Count + additionalOrigins <= state.Registration.Policy.MaximumRetainedOrigins && (long)state.RetainedBytes + additionalBytes <= state.Registration.Policy.MaximumRetainedBytes;
+
         private static void PruneOrigin(RuntimeTickInputServerBinding state, RuntimeTickInputServerOrigin origin)
         {
             state.Origins.Remove(origin.Identity.Sequence);
+            state.ZeroReferenceOriginCount--;
             state.RetainedBytes -= origin.Payload.Length + ORIGIN_RETAINED_BYTES;
             state.PrunedOriginThrough = Math.Max(state.PrunedOriginThrough, origin.Identity.Sequence);
         }
@@ -871,6 +949,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             state.CommittedStores.Clear();
             state.RetainedStoreReferences.Clear();
             state.RetainedBytes = 0;
+            state.PendingContinuousCount = 0;
+            state.ZeroReferenceOriginCount = 0;
             state.Registration.Dispose();
             return true;
         }

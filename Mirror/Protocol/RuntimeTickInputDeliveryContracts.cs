@@ -34,19 +34,21 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public byte[] Payload => (byte[])_payload.Clone();
         public int PayloadLength => _payload.Length;
 
-        public RuntimeTickInputOriginBundle(RuntimeTickInputOriginIdentity origin, ulong clientTick, byte[] commandPayload, IReadOnlyList<RuntimeTickInputWireUnit> units, ulong firstUnitSequence = 0, ulong lastUnitSequence = 0)
+        public RuntimeTickInputOriginBundle(RuntimeTickInputOriginIdentity origin, ulong clientTick, byte[] commandPayload, IReadOnlyList<RuntimeTickInputWireUnit> units, ulong firstUnitSequence = 0, ulong lastUnitSequence = 0) : this(origin, clientTick, commandPayload, units, firstUnitSequence, lastUnitSequence, true) { }
+
+        private RuntimeTickInputOriginBundle(RuntimeTickInputOriginIdentity origin, ulong clientTick, byte[] commandPayload, IReadOnlyList<RuntimeTickInputWireUnit> units, ulong firstUnitSequence, ulong lastUnitSequence, bool copyPayload)
         {
             if (!origin.IsValid || commandPayload == null || commandPayload.Length > RuntimeCommandSchemaRegistry.MAX_COMMAND_PAYLOAD_BYTES || units == null || units.Count == 0 || units.Count > RuntimeTickInputPacketCodec.MAX_UNITS)
                 throw new ArgumentException("A command origin requires bounded canonical data and produced units.");
             var copy = new RuntimeTickInputWireUnit[units.Count];
-            var sequences = new HashSet<ulong>();
-            var groups = new HashSet<uint>();
+            var sequences = copy.Length > 1 ? new HashSet<ulong>() : null;
+            var groups = copy.Length > 1 ? new HashSet<uint>() : null;
             var minimum = ulong.MaxValue;
             ulong maximum = 0;
             for (var i = 0; i < copy.Length; i++)
             {
                 var unit = units[i];
-                if (!unit.Descriptor.IsValid || !unit.Descriptor.Origin.Equals(origin) || unit.Descriptor.ClientTick != clientTick || !sequences.Add(unit.Descriptor.Unit.Sequence) || !groups.Add(unit.Descriptor.GroupId))
+                if (!unit.Descriptor.IsValid || !unit.Descriptor.Origin.Equals(origin) || unit.Descriptor.ClientTick != clientTick || sequences != null && !sequences.Add(unit.Descriptor.Unit.Sequence) || groups != null && !groups.Add(unit.Descriptor.GroupId))
                     throw new ArgumentException("Origin units must have unique identities/groups and exactly match the original command provenance.");
                 copy[i] = unit;
                 minimum = Math.Min(minimum, unit.Descriptor.Unit.Sequence);
@@ -63,32 +65,45 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             ClientTick = clientTick;
             FirstUnitSequence = firstUnitSequence;
             LastUnitSequence = lastUnitSequence;
-            _payload = (byte[])commandPayload.Clone();
+            _payload = copyPayload ? (byte[])commandPayload.Clone() : commandPayload;
             Units = Array.AsReadOnly(copy);
+        }
+
+        /// <summary>Freezes another validated carried-unit selection over this immutable original payload and issued range.</summary>
+        public RuntimeTickInputOriginBundle WithUnits(IReadOnlyList<RuntimeTickInputWireUnit> units) => new(Origin, ClientTick, _payload, units, FirstUnitSequence, LastUnitSequence, false);
+
+        /// <summary>Writes the length-prefixed canonical payload without exposing its owned bytes.</summary>
+        public void WritePayloadTo(CanonicalPatchBinaryWriter writer)
+        {
+            if (writer == null)
+                throw new ArgumentNullException(nameof(writer));
+            writer.WriteBytes(_payload);
         }
     }
 
     /// <summary>A bounded carrier. Packet order is not logical input order and never proves consumption.</summary>
     public class RuntimeTickInputPacket
     {
+        private readonly int _encodedBytes;
         public readonly RuntimeTickInputPacketIdentity Identity;
         public readonly uint CommandTypeId;
         public readonly ulong ProducedThrough;
         public readonly ulong RequiredFrontier;
         public readonly IReadOnlyList<RuntimeTickInputOriginBundle> Origins;
-        public int EncodedBytes => RuntimeTickInputPacketCodec.Measure(this);
+        public int EncodedBytes => _encodedBytes;
 
         public RuntimeTickInputPacket(RuntimeTickInputPacketIdentity identity, uint commandTypeId, ulong producedThrough, ulong requiredFrontier, IReadOnlyList<RuntimeTickInputOriginBundle> origins)
         {
             if (!identity.IsValid || commandTypeId == 0 || producedThrough == 0 || requiredFrontier > producedThrough || origins == null || origins.Count == 0 || origins.Count > RuntimeTickInputPacketCodec.MAX_ORIGINS)
                 throw new ArgumentException("An input packet requires a binding, produced frontier and bounded origins.");
             var copy = new RuntimeTickInputOriginBundle[origins.Count];
-            var originIds = new HashSet<ulong>();
-            var unitIds = new HashSet<ulong>();
+            var originIds = copy.Length > 1 ? new HashSet<ulong>() : null;
+            var unitIds = copy.Length > 1 ? new HashSet<ulong>() : null;
+            var unitCount = 0;
             for (var i = 0; i < copy.Length; i++)
             {
                 var origin = origins[i];
-                if (origin == null || !origin.Origin.Binding.Equals(identity.Binding) || !originIds.Add(origin.Origin.Sequence))
+                if (origin == null || !origin.Origin.Binding.Equals(identity.Binding) || originIds != null && !originIds.Add(origin.Origin.Sequence))
                     throw new ArgumentException("Packet origins require unique identities in the exact binding.");
                 if (origin.LastUnitSequence > producedThrough)
                     throw new ArgumentException("An origin range cannot exceed the produced frontier.");
@@ -99,7 +114,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 }
                 foreach (var unit in origin.Units)
                 {
-                    if (unit.Descriptor.Unit.Sequence > producedThrough || !unitIds.Add(unit.Descriptor.Unit.Sequence) || unitIds.Count > RuntimeTickInputPacketCodec.MAX_UNITS)
+                    // A single immutable origin already owns a validated unique unit set.
+                    if (unit.Descriptor.Unit.Sequence > producedThrough || unitIds != null && !unitIds.Add(unit.Descriptor.Unit.Sequence) || ++unitCount > RuntimeTickInputPacketCodec.MAX_UNITS)
                         throw new ArgumentException("Packet units exceed the produced frontier or bounded unique unit count.");
                 }
                 copy[i] = origin;
@@ -109,6 +125,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             ProducedThrough = producedThrough;
             RequiredFrontier = requiredFrontier;
             Origins = Array.AsReadOnly(copy);
+            _encodedBytes = RuntimeTickInputPacketCodec.Measure(this);
             if (EncodedBytes > RuntimeTickInputPacketCodec.MAX_BYTES)
                 throw new ArgumentException("Input packet exceeds the protocol framing budget.");
         }
@@ -125,13 +142,34 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public static int Measure(RuntimeTickInputPacket packet)
         {
-            var bytes = 4 + 32 + 4 + Encoding.UTF8.GetByteCount(packet.Identity.Binding.Actor.Store.StoreId.ToString()) + 4 + 8 + 8 + 8 + 4 + 8 + 8 + 4;
+            var bytes = MeasureHeader(packet.Identity.Binding);
             foreach (var origin in packet.Origins)
             {
-                bytes = checked(bytes + 8 + 8 + 8 + 8 + 4 + origin.PayloadLength + 4 + origin.Units.Count * UNIT_BYTES);
+                bytes = checked(bytes + MeasureOrigin(origin.PayloadLength, origin.Units.Count));
             }
             return bytes;
         }
+
+        /// <summary>Exact framing size for one additional carried unit. Packet constructors still validate provenance, ranges and limits.</summary>
+        public static int MeasureWithAdditionalUnit(RuntimeTickInputPacket packet, RuntimeTickInputOriginIdentity origin, int payloadLength)
+        {
+            if (!origin.IsValid || payloadLength < 0 || payloadLength > RuntimeCommandSchemaRegistry.MAX_COMMAND_PAYLOAD_BYTES || packet != null && !packet.Identity.Binding.Equals(origin.Binding))
+                throw new ArgumentException("Prospective input sizing requires an exact binding and bounded original payload.");
+            if (packet == null)
+                return checked(MeasureHeader(origin.Binding) + MeasureOrigin(payloadLength, 1));
+            foreach (var existing in packet.Origins)
+            {
+                if (!existing.Origin.Equals(origin))
+                    continue;
+                if (existing.PayloadLength != payloadLength)
+                    throw new ArgumentException("A carried origin cannot change its original payload size.");
+                return checked(packet.EncodedBytes + UNIT_BYTES);
+            }
+            return checked(packet.EncodedBytes + MeasureOrigin(payloadLength, 1));
+        }
+
+        private static int MeasureHeader(RuntimeTickInputBindingIdentity binding) => 4 + 32 + 4 + Encoding.UTF8.GetByteCount(binding.Actor.Store.StoreId.ToString()) + 4 + 8 + 8 + 8 + 4 + 8 + 8 + 4;
+        private static int MeasureOrigin(int payloadLength, int unitCount) => checked(8 + 8 + 8 + 8 + 4 + payloadLength + 4 + unitCount * UNIT_BYTES);
 
         public static byte[] Encode(RuntimeTickInputPacket packet)
         {
@@ -151,7 +189,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 writer.WriteUInt64(origin.ClientTick);
                 writer.WriteUInt64(origin.FirstUnitSequence);
                 writer.WriteUInt64(origin.LastUnitSequence);
-                writer.WriteBytes(origin.Payload);
+                origin.WritePayloadTo(writer);
                 writer.WriteInt32(origin.Units.Count);
                 foreach (var unit in origin.Units)
                 {

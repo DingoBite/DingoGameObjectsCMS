@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using Unity.Profiling;
 
 namespace DingoGameObjectsCMS.Mirror.Protocol
 {
@@ -8,6 +9,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     public static class RuntimeCoherentSampleStateCanonical
     {
         public const uint FORMAT_VERSION = 1;
+        private static readonly ProfilerMarker HASH_MARKER = new("DingoCMS.CoherentSample.CanonicalHash");
 
         /// <summary>Declared conservative working graph for schema copies, canonical buffers and hashing, not measured GC bytes.</summary>
         public static long EstimateWorkspace(IReadOnlyList<RuntimeCoherentObjectPresence> objects, IReadOnlyList<RuntimeCoherentSampleValue> values)
@@ -22,32 +24,46 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public static string CalculateHash(RuntimePatchCodecRegistry registry, RuntimePatchCodecContext context, RuntimeCoherentSampleManifest manifest, IReadOnlyList<RuntimeCoherentSampleValue> values)
         {
+            using var marker = HASH_MARKER.Auto();
             if (manifest == null || values == null || manifest.Components.Count != values.Count)
                 throw new ArgumentException("Canonical sample values must cover every explicit selected component slot.");
+            if (registry == null || context == null)
+                throw new ArgumentNullException("Canonical sample hashing requires codecs and reference interpretation.");
             var sorted = CopyValues(values);
             for (var i = 0; i < sorted.Length; i++)
             {
                 if (!SamePresence(sorted[i].Slot, manifest.Components[i]))
                     throw new ArgumentException("Canonical sample values differ from the manifest's exact component presence.");
             }
-            return CalculateHash(registry, context, manifest.Objects, sorted);
+            // The immutable manifest already owns canonical object ordering. Values are sorted once above.
+            return CalculateSortedHash(registry, context, manifest.Objects, sorted);
         }
 
         public static string CalculateHash(RuntimePatchCodecRegistry registry, RuntimePatchCodecContext context, IReadOnlyList<RuntimeCoherentObjectPresence> objects, IReadOnlyList<RuntimeCoherentSampleValue> values)
         {
+            using var marker = HASH_MARKER.Auto();
             if (registry == null || context == null || objects == null || values == null)
                 throw new ArgumentNullException("Canonical sample hashing requires codecs, reference interpretation and explicit immutable values.");
             var sortedObjects = new RuntimeCoherentObjectPresence[objects.Count];
+            var ordered = true;
             for (var i = 0; i < sortedObjects.Length; i++)
             {
                 sortedObjects[i] = objects[i];
+                if (i > 0 && CompareObjects(sortedObjects[i - 1], sortedObjects[i]) > 0)
+                    ordered = false;
             }
-            Array.Sort(sortedObjects, CompareObjects);
-            var objectSlots = new Dictionary<(NetStoreRef, long), RuntimeCoherentObjectPresence>();
+            if (!ordered)
+                Array.Sort(sortedObjects, CompareObjects);
+            return CalculateSortedHash(registry, context, sortedObjects, CopyValues(values));
+        }
+
+        private static string CalculateSortedHash(RuntimePatchCodecRegistry registry, RuntimePatchCodecContext context, IReadOnlyList<RuntimeCoherentObjectPresence> sortedObjects, RuntimeCoherentSampleValue[] sortedValues)
+        {
+            var objectSlots = new Dictionary<(NetStoreRef, long), RuntimeCoherentObjectPresence>(sortedObjects.Count);
             using var writer = new CanonicalPatchBinaryWriter();
             writer.WriteUInt32(FORMAT_VERSION);
             writer.WriteString(registry.SchemaHash);
-            writer.WriteInt32(sortedObjects.Length);
+            writer.WriteInt32(sortedObjects.Count);
             foreach (var value in sortedObjects)
             {
                 if (!value.IsValid || !objectSlots.TryAdd((value.Store, value.ObjectId), value))
@@ -57,7 +73,6 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 writer.WriteUInt64(value.Incarnation);
                 writer.WriteByte((byte)value.Presence);
             }
-            var sortedValues = CopyValues(values);
             writer.WriteInt32(sortedValues.Length);
             for (var i = 0; i < sortedValues.Length; i++)
             {
@@ -74,7 +89,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 writer.WriteUInt64(slot.Incarnation);
                 writer.WriteByte((byte)slot.Presence);
                 if (present)
-                    writer.WriteBytes(registry.Get(slot.ComponentTypeId).EncodeCanonical(value.Values.Copy(), context));
+                {
+                    var block = writer.BeginLengthPrefixedBlock();
+                    registry.Get(slot.ComponentTypeId).WriteCanonicalTo(writer, value.Values.Copy(), context);
+                    writer.EndLengthPrefixedBlock(block);
+                }
             }
             return RuntimeCoherentSampleCanonical.Hash(writer);
         }
@@ -98,11 +117,15 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private static RuntimeCoherentSampleValue[] CopyValues(IReadOnlyList<RuntimeCoherentSampleValue> values)
         {
             var copy = new RuntimeCoherentSampleValue[values.Count];
+            var ordered = true;
             for (var i = 0; i < copy.Length; i++)
             {
                 copy[i] = values[i];
+                if (i > 0 && CompareSlots(copy[i - 1].Slot, copy[i].Slot) > 0)
+                    ordered = false;
             }
-            Array.Sort(copy, (first, second) => CompareSlots(first.Slot, second.Slot));
+            if (!ordered)
+                Array.Sort(copy, (first, second) => CompareSlots(first.Slot, second.Slot));
             return copy;
         }
     }

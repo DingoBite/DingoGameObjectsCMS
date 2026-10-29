@@ -112,17 +112,44 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public RuntimeCoherentSampleManifest Decode(CanonicalPatchBinaryReader reader, RuntimeCoherentSampleManifest exactBase = null)
         {
-            if (reader == null || reader.Length > MAX_MANIFEST_BYTES)
-                throw new FormatException("Coherent manifest framing exceeds its byte budget.");
-            try { return DecodeCore(reader, exactBase); }
-            catch (ArgumentException error) { throw new FormatException("Malformed coherent manifest metadata or exact base.", error); }
-            catch (InvalidOperationException error) { throw new FormatException("Incompatible coherent manifest schema.", error); }
+            return BeginRead(reader).ReadManifest(exactBase);
         }
 
-        private RuntimeCoherentSampleManifest DecodeCore(CanonicalPatchBinaryReader reader, RuntimeCoherentSampleManifest exactBase)
+        /// <summary>Parses the bounded header once. The caller owns the reader and keeps its bytes unchanged until materialization finishes.</summary>
+        public ReadSession BeginRead(CanonicalPatchBinaryReader reader) => new(this, reader);
+
+        public class ReadSession
         {
-            var header = ReadHeader(reader);
-            ValidateBase(header.Sample, header.Boundary, header.SampleBase, header.Profile, exactBase);
+            private readonly RuntimeCoherentSampleManifestCodec _owner;
+            private readonly CanonicalPatchBinaryReader _reader;
+            private RuntimeCoherentSampleManifest _manifest;
+            private bool _failed;
+            public readonly RuntimeCoherentSampleEnvelopeHeader Header;
+
+            public ReadSession(RuntimeCoherentSampleManifestCodec owner, CanonicalPatchBinaryReader reader)
+            {
+                _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+                Header = owner.ReadHeader(reader);
+                _reader = reader;
+            }
+
+            public RuntimeCoherentSampleManifest ReadManifest(RuntimeCoherentSampleManifest exactBase = null)
+            {
+                if (_failed)
+                    throw new FormatException("A failed manifest read cannot be resumed from partial metadata.");
+                try
+                {
+                    ValidateBase(Header.Sample, Header.Boundary, Header.SampleBase, Header.Profile, exactBase);
+                    return _manifest ??= _owner.DecodeCore(_reader, Header, exactBase);
+                }
+                catch (ArgumentException error) { _failed = true; throw new FormatException("Malformed coherent manifest metadata or exact base.", error); }
+                catch (InvalidOperationException error) { _failed = true; throw new FormatException("Incompatible coherent manifest schema.", error); }
+                catch { _failed = true; throw; }
+            }
+        }
+
+        private RuntimeCoherentSampleManifest DecodeCore(CanonicalPatchBinaryReader reader, RuntimeCoherentSampleEnvelopeHeader header, RuntimeCoherentSampleManifest exactBase)
+        {
             var stores = RuntimeCoherentManifestCollections.ReadChanges(reader, exactBase?.Stores, value => value.Store, MAX_STORES, 10, upsert =>
             {
                 var store = ReadStore(reader);

@@ -84,6 +84,25 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void AdmissionUsesTheSameFrozenSlotsForCanonicalValidationAndStoredValues()
+        {
+            var codec = InstallEncodeProbe();
+            var cache = Cache();
+            var original = Describe(1, Value(10));
+            var replacement = new RuntimeCoherentSampleValue(original.Values[0].Slot, new RuntimeComponentValueSnapshot(_registry, Value(99)));
+            codec.OnEncode = () => original.Values[0] = replacement;
+
+            Success(cache.TryStoreDecoded(original.Manifest, original.References, original.Values, out var lease));
+            Own(lease);
+
+            Assert.That(original.Values[0].Values.Copy<RuntimeSnapshotFixture_GRC>().Count, Is.EqualTo(99));
+            Assert.That(lease.Frame.Copy<RuntimeSnapshotFixture_GRC>(StoreRef(), 1).Count, Is.EqualTo(10));
+            Assert.That(lease.Frame.Manifest.CanonicalStateHash, Is.EqualTo(original.Manifest.CanonicalStateHash));
+            original.Values[0] = new RuntimeCoherentSampleValue(original.Values[0].Slot, new RuntimeComponentValueSnapshot(_registry, Value(200)));
+            Assert.That(lease.Frame.Copy<RuntimeSnapshotFixture_GRC>(StoreRef(), 1).Count, Is.EqualTo(10));
+        }
+
+        [Test]
         public void EvictedPinnedBaseRetainsItsValuesAndBudgetButCannotBeRediscovered()
         {
             var budget = new RuntimeTemporalHistoryBudget(1_000_000, 16);
@@ -277,6 +296,164 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void CompletedCaptureCanonicalizesEachSelectedValueOnlyOnce()
+        {
+            var codec = InstallEncodeProbe();
+            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-single-pass");
+            var first = CreateObject(store, 10);
+            var second = CreateObject(store, 20);
+            var history = History(store);
+            Enrol(history, store, first);
+            Enrol(history, store, second);
+            Success(history.CaptureCompleted(9, out var capture));
+            var cache = Cache();
+            codec.EncodeCalls = 0;
+
+            Success(cache.TryCaptureCompleted(history, capture, new RuntimeCoherentSampleIdentity(_stream, 1), new RuntimeCoherentSampleBoundary(7, 1, 1, 9), new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), HASH, out var lease));
+            Own(lease);
+
+            Assert.That(codec.EncodeCalls, Is.EqualTo(2), "Each immutable selected value contributes to the canonical commitment once, including cache admission.");
+            Assert.That(lease.Frame.Count, Is.EqualTo(2));
+            Assert.That(lease.Frame.Copy<RuntimeSnapshotFixture_GRC>(new NetStoreRef(store.Id, store.StoreGeneration), first.InstanceId).Count, Is.EqualTo(10));
+            Assert.That(lease.Frame.Copy<RuntimeSnapshotFixture_GRC>(new NetStoreRef(store.Id, store.StoreGeneration), second.InstanceId).Count, Is.EqualTo(20));
+        }
+
+        [Test]
+        public void CompletedCaptureFreezesDependenciesBeforeCanonicalCodecCallbacks()
+        {
+            var codec = InstallEncodeProbe();
+            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-frozen-dependency");
+            var live = CreateObject(store, 10);
+            var history = History(store);
+            Enrol(history, store, live);
+            Success(history.CaptureCompleted(9, out var capture));
+            var cache = Cache();
+            var storeRef = new NetStoreRef(store.Id, store.StoreGeneration);
+            var original = new RuntimeCoherentDependency(storeRef, live.InstanceId + 100, _type, 11, HASH, RuntimeCoherentDependencyStage.Decode);
+            var replacement = new RuntimeCoherentDependency(storeRef, live.InstanceId + 200, _type, 12, HASH, RuntimeCoherentDependencyStage.Decode);
+            var dependencies = new List<RuntimeCoherentDependency> { original };
+            codec.OnEncode = () => dependencies[0] = replacement;
+
+            Success(cache.TryCaptureCompleted(history, capture, new RuntimeCoherentSampleIdentity(_stream, 1), new RuntimeCoherentSampleBoundary(7, 1, 1, 9), new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), dependencies, HASH, out var lease));
+            Own(lease);
+
+            Assert.That(dependencies[0].ObjectId, Is.EqualTo(replacement.ObjectId));
+            Assert.That(lease.Frame.Manifest.Dependencies.Count, Is.EqualTo(1));
+            Assert.That(lease.Frame.Manifest.Dependencies[0].ObjectId, Is.EqualTo(original.ObjectId));
+            Assert.That(lease.Frame.Manifest.Dependencies[0].Version, Is.EqualTo(original.Version));
+            Assert.That(lease.Frame.ReferenceMap.Allows(new NetObjectRef(storeRef, original.ObjectId)), Is.True);
+            Assert.That(lease.Frame.ReferenceMap.Allows(new NetObjectRef(storeRef, replacement.ObjectId)), Is.False);
+        }
+
+        [Test]
+        public void CompletedCaptureBlocksReentrantCaptureAndDecodedAdmission()
+        {
+            var codec = InstallEncodeProbe();
+            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-reentrant-capture");
+            var live = CreateObject(store, 10);
+            var history = History(store);
+            Enrol(history, store, live);
+            Success(history.CaptureCompleted(9, out var capture));
+            var cache = Cache();
+            var other = Describe(3, Value(30));
+            var captureResult = RuntimeTemporalHistoryResult.Success;
+            var admissionResult = RuntimeTemporalHistoryResult.Success;
+            codec.OnEncode = () =>
+            {
+                codec.OnEncode = null;
+                captureResult = cache.TryCaptureCompleted(history, capture, new RuntimeCoherentSampleIdentity(_stream, 2), new RuntimeCoherentSampleBoundary(7, 1, 1, 9), new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), HASH, out var nestedCapture);
+                nestedCapture?.Dispose();
+                admissionResult = cache.TryStoreDecoded(other.Manifest, other.References, other.Values, out var nestedAdmission);
+                nestedAdmission?.Dispose();
+            };
+
+            Success(cache.TryCaptureCompleted(history, capture, new RuntimeCoherentSampleIdentity(_stream, 1), new RuntimeCoherentSampleBoundary(7, 1, 1, 9), new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), HASH, out var lease));
+            Own(lease);
+
+            Assert.That(captureResult, Is.EqualTo(RuntimeTemporalHistoryResult.Busy));
+            Assert.That(admissionResult, Is.EqualTo(RuntimeTemporalHistoryResult.Busy));
+            Assert.That(cache.IndexedCount, Is.EqualTo(1));
+            Assert.That(cache.RetainedCount, Is.EqualTo(1));
+            Assert.That(lease.Frame.Manifest.Sample.Sequence, Is.EqualTo(1));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void CompletedCaptureCannotPublishAfterCodecRetiresItsHistoryOrCache(bool retireHistory)
+        {
+            var codec = InstallEncodeProbe();
+            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-retired-capture");
+            var live = CreateObject(store, 10);
+            var history = History(store);
+            Enrol(history, store, live);
+            Success(history.CaptureCompleted(9, out var capture));
+            var cache = Cache();
+            codec.OnEncode = () =>
+            {
+                if (retireHistory)
+                    history.Dispose();
+                else
+                    cache.Dispose();
+            };
+
+            Assert.That(cache.TryCaptureCompleted(history, capture, new RuntimeCoherentSampleIdentity(_stream, 1), new RuntimeCoherentSampleBoundary(7, 1, 1, 9), new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), HASH, out var lease), Is.EqualTo(RuntimeTemporalHistoryResult.StaleOwner));
+
+            Assert.That(lease, Is.Null);
+            Assert.That(cache.IndexedCount, Is.Zero);
+            Assert.That(cache.RetainedCount, Is.Zero);
+            Assert.That(cache.Budget.ActiveReadLeases, Is.Zero);
+            Assert.That(cache.Budget.RetainedBytes, Is.EqualTo(retireHistory ? RuntimeCoherentSampleCache.OWNER_BYTES : 0));
+        }
+
+        [Test]
+        public void CompletedCaptureCannotAdmitASequenceRetiredInsideCanonicalCodec()
+        {
+            var codec = InstallEncodeProbe();
+            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-retired-sequence");
+            var live = CreateObject(store, 10);
+            var history = History(store);
+            Enrol(history, store, live);
+            Success(history.CaptureCompleted(9, out var capture));
+            var cache = Cache();
+            codec.OnEncode = () => cache.RetireThrough(1);
+
+            Assert.That(cache.TryCaptureCompleted(history, capture, new RuntimeCoherentSampleIdentity(_stream, 1), new RuntimeCoherentSampleBoundary(7, 1, 1, 9), new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), HASH, out var lease), Is.EqualTo(RuntimeTemporalHistoryResult.HistoryUnavailable));
+
+            Assert.That(lease, Is.Null);
+            Assert.That(cache.IndexedCount, Is.Zero);
+            Assert.That(cache.RetainedCount, Is.Zero);
+            Assert.That(cache.Budget.ActiveReadLeases, Is.Zero);
+            Assert.That(cache.Budget.RetainedBytes, Is.EqualTo(RuntimeCoherentSampleCache.OWNER_BYTES));
+        }
+
+        [Test]
+        public void CompletedCaptureRechecksSourceAfterAdmissionEstimatorRetiresHistory()
+        {
+            var codec = InstallEncodeProbe();
+            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-estimate-retirement");
+            var live = CreateObject(store, 10);
+            var history = History(store);
+            Enrol(history, store, live);
+            Success(history.CaptureCompleted(9, out var capture));
+            var cache = Cache();
+            var retiredAfterHash = false;
+            codec.OnEncode = () => codec.OnEstimate = () =>
+            {
+                retiredAfterHash = true;
+                history.Dispose();
+            };
+
+            Assert.That(cache.TryCaptureCompleted(history, capture, new RuntimeCoherentSampleIdentity(_stream, 1), new RuntimeCoherentSampleBoundary(7, 1, 1, 9), new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), HASH, out var lease), Is.EqualTo(RuntimeTemporalHistoryResult.StaleOwner));
+
+            Assert.That(retiredAfterHash, Is.True);
+            Assert.That(lease, Is.Null);
+            Assert.That(cache.IndexedCount, Is.Zero);
+            Assert.That(cache.RetainedCount, Is.Zero);
+            Assert.That(cache.Budget.ActiveReadLeases, Is.Zero);
+            Assert.That(cache.Budget.RetainedBytes, Is.EqualTo(RuntimeCoherentSampleCache.OWNER_BYTES));
+        }
+
+        [Test]
         public void IncompleteLifecycleCohortCannotPublishAComponentOnlyCapture()
         {
             var store = RuntimeStores.GetOrAddRuntimeStore("coherent-incomplete");
@@ -355,6 +532,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(other.IndexedCount, Is.Zero);
         }
 
+        private RuntimeCoherentCacheEncodeProbe InstallEncodeProbe()
+        {
+            var codec = new RuntimeCoherentCacheEncodeProbe(_registry.Get(typeof(RuntimeSnapshotFixture_GRC)));
+            _registry = new RuntimePatchCodecRegistry(_registry.SchemaHash);
+            _registry.Register(codec);
+            return codec;
+        }
+
         private RuntimeCoherentSampleCache Cache(RuntimeTemporalHistoryBudget budget = null, int indexed = 2, int retained = 4)
         {
             var cache = new RuntimeCoherentSampleCache(_registry, _profile, _stream, budget ?? new RuntimeTemporalHistoryBudget(10_000_000, 64), indexed, retained);
@@ -419,15 +604,23 @@ namespace DingoGameObjectsCMS.Tests.Editor
     {
         private readonly RuntimeComponentPatchCodec _generated;
         public Action OnEncode;
+        public Action OnEstimate;
+        public int EncodeCalls;
         public override uint FieldCount => _generated.FieldCount;
         public override bool SupportsPreparedSchemaRestore => true;
         public override bool SupportsSchemaValueEstimate => true;
 
         public RuntimeCoherentCacheEncodeProbe(RuntimeComponentPatchCodec generated) : base(generated.ComponentTypeId) => _generated = generated;
         protected override RuntimeSnapshotFixture_GRC CloneTyped(RuntimeSnapshotFixture_GRC value) => (RuntimeSnapshotFixture_GRC)_generated.CloneOwnedSchemaValues(value);
-        protected override long EstimateSchemaValueBytesTyped(RuntimeSnapshotFixture_GRC value) => _generated.EstimateSchemaValueBytes(value);
+        protected override long EstimateSchemaValueBytesTyped(RuntimeSnapshotFixture_GRC value)
+        {
+            var estimate = _generated.EstimateSchemaValueBytes(value);
+            OnEstimate?.Invoke();
+            return estimate;
+        }
         protected override void WriteCanonicalTyped(CanonicalPatchBinaryWriter writer, RuntimeSnapshotFixture_GRC value, RuntimePatchCodecContext context)
         {
+            EncodeCalls++;
             writer.WriteRawBytes(_generated.EncodeCanonical(value, context));
             OnEncode?.Invoke();
         }

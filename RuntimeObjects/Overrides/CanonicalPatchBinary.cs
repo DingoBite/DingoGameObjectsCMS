@@ -138,6 +138,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             return offset;
         }
 
+        /// <summary>Backpatches a reserved count or length in this writer; the existing buffer bounds are enforced.</summary>
+        public void WriteInt32At(int offset, int value) => BinaryPrimitives.WriteInt32LittleEndian(_buffer.AsSpan().Slice(offset, sizeof(int)), value);
+
         public void EndLengthPrefixedBlock(int offset)
         {
             BinaryPrimitives.WriteInt32LittleEndian(_buffer.AsSpan().Slice(offset, sizeof(int)), Length - offset - sizeof(int));

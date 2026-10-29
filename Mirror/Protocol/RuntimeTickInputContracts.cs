@@ -280,6 +280,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     {
         private readonly RuntimeInputReceipt _receipt;
         public readonly RuntimeTickInputUnitIdentity Unit;
+        public bool Accepted => _receipt.Accepted;
+        public RuntimeCommandRejectCode RejectCode => _receipt.RejectCode;
         public RuntimeInputReceipt Receipt => new(_receipt.InputSequence, _receipt.CommittedThrough, _receipt.RejectCode, _receipt.Stores);
 
         public RuntimeTickInputReceiptEnvelope(RuntimeTickInputUnitIdentity unit, RuntimeInputReceipt receipt)

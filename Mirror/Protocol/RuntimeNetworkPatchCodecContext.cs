@@ -2,6 +2,7 @@ using System;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.Stores;
+using Unity.Collections;
 
 namespace DingoGameObjectsCMS.Mirror.Protocol
 {
@@ -9,13 +10,16 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     {
         private readonly Func<RuntimeInstance, NetObjectRef> _encode;
         private readonly Func<NetObjectRef, RuntimeInstance> _decode;
+        private readonly bool _supportsIndependentCanonicalRemap;
 
-        public RuntimeNetworkPatchCodecContext(
-            Func<RuntimeInstance, NetObjectRef> encode,
-            Func<NetObjectRef, RuntimeInstance> decode)
+        public override bool SupportsIndependentCanonicalRemap => _supportsIndependentCanonicalRemap;
+
+        /// <summary>Opt into independent remapping only when both callbacks use immutable mappings and do not depend on callback order.</summary>
+        public RuntimeNetworkPatchCodecContext(Func<RuntimeInstance, NetObjectRef> encode, Func<NetObjectRef, RuntimeInstance> decode, bool supportsIndependentCanonicalRemap = false)
         {
             _encode = encode ?? throw new ArgumentNullException(nameof(encode));
             _decode = decode ?? throw new ArgumentNullException(nameof(decode));
+            _supportsIndependentCanonicalRemap = supportsIndependentCanonicalRemap;
         }
 
         public static RuntimeNetworkPatchCodecContext ForActiveRealm(StoreRealm realm)
@@ -88,6 +92,25 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (firstDefault || secondDefault)
                 return firstDefault == secondDefault;
             return _encode(first).Equals(_encode(second));
+        }
+
+        public override RuntimeInstance RemapRuntimeInstance(in RuntimeInstance value, RuntimePatchCodecContext targetContext)
+        {
+            if (targetContext is not RuntimeNetworkPatchCodecContext target)
+                return base.RemapRuntimeInstance(value, targetContext);
+            if (IsDefault(value))
+                return default;
+            var reference = _encode(value);
+            if (!reference.IsValid)
+                throw new InvalidOperationException($"Runtime reference encoder returned invalid NetObjectRef '{reference}'.");
+            // Preserve the exact string round trip and validation performed by Write/ReadRuntimeInstance.
+            var storeId = reference.Store.StoreId.ToString();
+            if (string.IsNullOrWhiteSpace(storeId))
+                throw new FormatException("Network RuntimeInstance reference has an empty StoreId.");
+            var decoded = new NetObjectRef(new NetStoreRef(new FixedString32Bytes(storeId), reference.Store.StoreGeneration), reference.ObjectId);
+            if (!decoded.IsValid)
+                throw new FormatException($"Network RuntimeInstance reference '{decoded}' is invalid.");
+            return target._decode(decoded);
         }
 
         private static bool IsDefault(in RuntimeInstance value)

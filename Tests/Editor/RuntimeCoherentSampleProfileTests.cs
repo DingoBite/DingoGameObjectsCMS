@@ -12,6 +12,24 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private const string HASH_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
         [Test]
+        public void StoreOrderingKeepsOrdinalUnicodeAndGenerationSemantics()
+        {
+            var names = new[] { "same", "same", "a", "z", "\uE000", "\U00010000", "\u00E9", "e\u0301" };
+            for (var i = 0; i < names.Length; i++)
+            {
+                for (var j = 0; j < names.Length; j++)
+                {
+                    var first = new NetStoreRef(names[i], (uint)(i % 2 + 1));
+                    var second = new NetStoreRef(names[j], (uint)(j % 2 + 1));
+                    var expected = string.Compare(names[i], names[j], StringComparison.Ordinal);
+                    if (expected == 0)
+                        expected = first.StoreGeneration.CompareTo(second.StoreGeneration);
+                    Assert.That(Math.Sign(RuntimeCoherentSampleCanonical.CompareStores(first, second)), Is.EqualTo(Math.Sign(expected)));
+                }
+            }
+        }
+
+        [Test]
         public void ProfileOwnsSelectedExistingSchemaIdsAndHasCanonicalOrder()
         {
             var ids = new uint[] { 8, 7 };

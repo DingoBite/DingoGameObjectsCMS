@@ -12,14 +12,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         public static RuntimeCommandSchemaGenerationProfile CreateProfile()
         {
-            var output = Path.Combine(SourceDirectory(), "Generated", "RuntimeInputConsumptionFixtureGenerated.cs");
+            var output = Path.GetFullPath(Path.Combine(SourceDirectory(), "..", "Runtime", "Generated", "RuntimeInputConsumptionFixtureGenerated.cs"));
             var consumption = new RuntimeInputConsumptionDeclaration<RuntimeInputConsumptionTestCommand>().Shared(value => value.Actor).Continuous(value => value.Motion.Axes, value => value.Motion.Look).OrderedTransition(value => value.Transitions);
             return new RuntimeCommandSchemaGenerationProfile(output, "DingoGameObjectsCMS.Tests.Editor.Generated", "RuntimeInputConsumptionFixtureGenerated", RuntimeCommandSchemaRegistry.CreateEmptySealed, RuntimeCommandSchemaDeclaration.For(consumption));
         }
 
         public static RuntimeCommandSchemaGenerationProfile CreateAtomProfile()
         {
-            var output = Path.Combine(SourceDirectory(), "Generated", "RuntimeInputConsumptionAtomFixtureGenerated.cs");
+            var output = Path.GetFullPath(Path.Combine(SourceDirectory(), "..", "Runtime", "Generated", "RuntimeInputConsumptionAtomFixtureGenerated.cs"));
             var atoms = new RuntimeInputConsumptionDeclaration<RuntimeInputConsumptionAtomTestCommand>().Continuous(value => value.Cell, value => value.Grid, value => value.Hash, value => value.Motion, value => value.Target);
             return new RuntimeCommandSchemaGenerationProfile(output, "DingoGameObjectsCMS.Tests.Editor.Generated", "RuntimeInputConsumptionAtomFixtureGenerated", RuntimeCommandSchemaRegistry.CreateEmptySealed, RuntimeCommandSchemaDeclaration.For(atoms));
         }

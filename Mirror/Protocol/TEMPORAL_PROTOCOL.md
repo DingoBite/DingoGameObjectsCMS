@@ -174,6 +174,26 @@ another frame updater. Fair scheduling prioritizes fresh continuous values while
 repairing all still-unowned units. Packet IDs change on repetition; original
 payload, tick, origin/unit IDs and required predecessors do not.
 
+Packet candidates remain immutable when a transport budget callback retains them.
+`RuntimeTickInputOriginBundle.WithUnits` validates and copies the new unit selection
+while sharing only its source bundle's private immutable payload. The public
+payload getter still returns a copy. Packet building reuses unaffected bundles
+from the last accepted candidate; a refused candidate cannot alter that packet.
+`EncodedBytes` is computed once from the completed immutable packet. Encoding
+writes private payload bytes directly to the writer without exposing their buffer.
+The codec also measures a prospective carried unit before allocating its trial
+packet. A candidate exceeding the local byte limit is skipped; later smaller
+candidates remain eligible. Fitting trials still pass constructor validation and
+the original transport callbacks in their original order.
+
+Submission checks each sibling unit in its own transport trial. The first trial
+freezes the encoded payload; later siblings use `WithUnits` to share those private
+bytes while owning separate validated unit selections. Retained trials cannot be
+changed by later trials or a refusal. A single-unit bundle needs no duplicate
+sets. A single-origin packet uses the bundle's already validated unit uniqueness;
+provenance, issued ranges, frontiers and total unit/byte limits are still checked.
+Multiple-unit and multiple-origin construction retains its duplicate checks.
+
 All OrderedTransition groups in a binding form one required causal chain in
 produced order. A later required unit waits for its predecessor even when an
 intermediate unit is rejected. Continuous groups and other bindings proceed
@@ -190,6 +210,37 @@ refusal cannot suppress a valid older repair. A later asynchronous domain
 refusal does not revive old continuous data or rewrite already terminal no-ops;
 the domain owns its accepted control state and any resulting correction.
 
+The server's `PendingContinuousCount` counts admitted, undelivered continuous
+units. Admission increments it, the first delivery decrements it, and detachment
+clears it. A callback admitting more input updates the same count. An empty count
+avoids rescanning retained units during an ordered-only drain; delivery ordering
+and checks after callbacks remain unchanged.
+
+When `RetainedThrough == ProducedThrough`, all unfinished candidates lie in the
+dense interval above `TerminalThrough`. They cannot have been pruned. Delivery
+and completion traversal can read that interval directly from the existing unit
+dictionary, skipping terminal history. A custody hole uses the original sorted
+traversal; so does an interval covering every retained unit, where there is no
+history to skip. Continuous delivery preserves descending origin order and
+ascending unit order within an origin. This adds no retained index or metadata
+and does not change retention charges.
+
+`ZeroReferenceOriginCount` counts retained origin certificates with no retained
+units. New certificates enter that count until their first unit is admitted;
+reference transitions update it, certificate removal decrements it, and binding
+detachment clears it. A zero count avoids the origin cleanup scan. A certificate
+with no units still survives while an original sibling is missing. Cleanup keeps
+its existing terminal-prefix and incoming-reuse conditions and runs before the
+budget check. The server snapshots retained units for eviction only when the
+prospective unit, origin or byte total exceeds its configured limit.
+
+In a complete custody prefix, a still-retained frontier unit identifies the
+greatest retained origin: origin ranges are strictly ordered and cannot exceed
+`ProducedThrough`. A later origin therefore needs only the frontier origin's
+range comparison plus the existing checks against this packet's staged origins.
+Missing frontier evidence, custody holes and out-of-order origins retain the
+full check, including the `PrunedOriginThrough` rejection fence.
+
 Custody ACK is issued only after immutable bounded queue ownership. It stops
 retransmission without proving domain processing, Store publication or native
 application. Mirror carries data and custody on Unreliable; sparse custody may be
@@ -200,12 +251,52 @@ remaining bytes are checked before allocation. Packet sizing includes Mirror's
 message identifier, length prefix and batching overhead; oversize inputs fail
 explicitly rather than relying on unreliable fragmentation.
 
+The server's `ProducedThrough` is the maximum admitted frontier for the binding,
+including earlier packets. When `RetainedThrough` reaches that frontier, every
+retained unit is already in the custody prefix and the sparse ACK is empty. If
+the frontiers differ, sparse custody is still collected from the retained units.
+An older duplicate packet cannot lower the binding's produced frontier. The ACK
+is frozen before its callback; owner checks after the callback still fence
+retirement, replacement and reentrant admission.
+
+The outbox's repair list contains every unowned unit. ACK, receipt and applied
+proof admission establish that a unit was sent before marking it owned and
+removing its repair node. Custody validation therefore checks unsent coverage in
+that existing list while retaining the full sparse-ID existence, bounds and
+binding checks. All validation finishes before any node is removed. Repeated
+coverage of owned or retired units does not change their state or release their
+prediction history. A receipt's cumulative-prefix check uses the same repair
+index, but receipt handling still finalizes only the envelope's unit. Applied
+proof validation continues to inspect retained receipt/status facts, including
+owned units outside the repair list.
+
 `Processed(stores)` schedules shared Store quiescence before success. Unit receipts
 may complete out of order and have a cumulative prefix below their own sequence.
 A reject completes only its exact unit and never confirms an unfinished lower
 unit. Ordinary reliable Input receipt behavior is unchanged. UnitFinalized exposes
 the exact consumption fact/assignment for `RuntimeTickInputConsumptionJournal`;
 the completed-sample owner captures that evidence after domain processing.
+
+Flush takes fresh ordered candidate snapshots for connection validation and then
+processed selection. Validation rechecks terminal state at each visit, stops at
+the first invalid connection, and stops old callbacks if a binding is detached
+or replaced. Selection refreshes the binding snapshot after validation, so work
+admitted during validation is visible. The selected publication list is frozen
+before Store flush and receipt callbacks; work processed during publication or
+new bindings created during selection wait for the next boundary. Existing
+owner fences still apply. These snapshots also allow callback admission and
+retirement without invalidating an in-progress dictionary enumerator.
+
+`Processed()` with no Stores uses the same scheduled completion boundary and
+owner checks as a result with dependencies. Empty results avoid temporary Store
+collections and dependency aggregation. A successful no-op still includes any
+previously accumulated Store barriers covered by its cumulative prefix. A reject
+still carries no Store dependencies and confirms only its exact unit; it cannot
+complete an earlier pending unit.
+
+`RuntimeTickInputReceiptEnvelope.Accepted` and `RejectCode` read immutable scalar
+status without copying Store dependencies. The existing `Receipt` getter still
+returns its defensive Store-array copy for consumers that need the full receipt.
 
 Outbox payload/trace survives custody and successful receipts until an explicitly
 applied consumption proof releases it. Sample-before-receipt remains correlatable;
@@ -355,6 +446,14 @@ confirmed independently of the old head. K1 recovery failure blocks publication
 but still admits newer confirmed values; failed native recovery is not declared
 Ready by a successful decode.
 
+`TryPrepareApplied` validates the complete proof before holding the outbox's
+mutation lock. Replay under that exact release transaction reuses the held proof
+instead of validating all retained units for each origin. An explicitly supplied
+proof must match the held proof hash and is replaced by the held immutable proof.
+Unprepared replay still performs full validation. The decode boundary rechecks
+the outbox and release identity: cancellation, commit or retirement during a
+codec callback prevents that replay result from escaping its former lifetime.
+
 `ReconciliationRequested`/`NeedsReconciliation` report a new confirmed anchor or
 an exact rejected unit. Replaying the same anchor again is permitted: a late
 reject can remove a previously replayed edge without touching its siblings.
@@ -466,3 +565,136 @@ Authorization, Store generation, schema/scope or scene-owner replacement require
 a new stream lifetime. Retirement floors only discard transport history; they do
 not retire Input units or authorize a broader scope. Accepted confirmed values
 remain distinct from an operational native head, including during RecoveryFailed.
+
+## Canonical pipeline ownership and performance
+
+An authoritative capture computes its canonical state commitment once. The cache
+freezes the dependency list before custom codec callbacks, retains the immutable
+history values, and admits the result through a private owner-local path. The
+source history state/generation and cache lifetime are checked after callbacks.
+Reentrant capture/admission returns `Busy`; callbacks cannot publish into a
+replacement or retired owner.
+
+Decoded values have one canonical check at the public cache admission boundary.
+Admission freezes the caller's component-slot list before estimators or writers
+run and uses exactly those snapshots for both validation and storage. Every public
+entry point still validates the state commitment. The additional output
+`canonicalStateMismatch` distinguishes corrupted values from a conflicting
+already retained identity, preserving the decoder's `FormatException` versus
+`BaselineMismatch` behavior. It is diagnostic output, not validation authority.
+
+Canonical writers append directly to bounded length-prefixed blocks. Each custom
+patch is serialized before another codec callback can reuse its mutable payload.
+The sample wire format, SHA-256 commitment, Unicode ordinal Store ordering and
+float/reference canonicalization are unchanged. Sorted input takes a linear
+ordering check; arbitrary declaration order still takes the sorting fallback.
+
+Profiler markers cover `DingoCMS.CoherentSample.CanonicalHash`, `CacheAdmission`,
+`CaptureCompleted`, `Encode`, and `Decode`. These are nested inclusive scopes.
+The technical menu **DingoCMS → Technical Tests → Measure Coherent Sample
+Performance** runs a deterministic 32-scenario codec/cache matrix at
+1/32/256/1024 components with reference-bearing and variable-collection schemas,
+absolute/sparse/unchanged/dense deltas, three warmups and fifteen measured
+iterations. Results and XML are written under `Temp/K2Performance257`.
+The fixture records its source hash and per-envelope SHA-256 to support exact
+before/after comparisons. Stopwatch timings measure Editor elapsed time; they
+do not qualify Player/native physics performance. Managed allocation values are
+reported only when the allocation counter passes calibration.
+
+## Tick input measurement in Editor and Player
+
+The Editor adapter and isolated technical Player execute the same
+`RuntimeTickInputPerformanceWorkload`. The explicit entry points are:
+
+- **DingoCMS → Technical Tests → Measure Tick Input and Replay Performance**
+  runs the EditMode adapter and writes `input-replay.json` plus Test Runner XML
+  under `Temp/K2Performance257Phase4`.
+- **DingoCMS → Technical Tests → Build Tick Input Benchmark → Mono Release**
+  queues a StandaloneWindows64 build of the technical scene. The target and Mono
+  backend must already be configured; the builder does not change them. Normal
+  project build hooks run, with their changes recorded. **Mono Development** is
+  a separate configuration and requires its own baseline.
+
+The current project's Unity CLI may invoke these menus or use `eval` to call
+`RuntimeTickInputPlayerBenchmarkMenu.QueueRelease(outputRoot)` with a fresh child
+directory of `Temp/K2Performance257Phase4`. Wait for `build-status.json` to report
+`Succeeded`; retain the manifest, build summary and settings/hook records.
+Archive the Editor report and XML before another run overwrites them.
+
+The task's `Run-Player.ps1` validates build status, manifest and executable hashes,
+then starts the Player hidden and preserves its exit status, log and fresh report.
+The equivalent executable arguments are:
+
+```text
+DingoCMSBenchmark.exe -batchmode -nographics -logFile "<absolute log path>"
+  --dingocms-benchmark-manifest "<absolute build-manifest.json path>"
+  --dingocms-benchmark-manifest-sha256 "<manifest SHA-256>"
+  --dingocms-benchmark-output "<fresh absolute report path>"
+```
+
+Pass those arguments together. The runner checks manifest/build identity;
+successful measurement requires exit code zero, a `Succeeded` status sidecar and
+a complete report. Building alone does not run the workload.
+
+There are 16 configurations: windows, replay depths, server gap drains and steady
+streams at 1/32/256/1024; each stage has three warmups and fifteen measured samples.
+Before/after pairs must use the same fixture hash, input trace and environment:
+Editor with Editor, or matching Player backend, options, launch arguments and
+platform. Record and match `CompilationPipeline.codeOptimization`; a Mono Release
+Player does not imply release optimization in the Editor. Validate wire/outcome
+and cleanup evidence before interpreting timing.
+
+Steady receive/completion rows sum separate brackets over N carriers, each with
+one mixed origin and two units; they are not one-input latency. Completion uses
+`Processed()` without Stores and measures finalization/listeners/receipts, not
+Store quiescence. Replay reads scan 1024 retained origins and decode the surviving
+depth. Setup, verification, packet evidence and report writing are outside
+operation stamps but included in total run duration.
+
+Allocation events are not bytes; metrics require their own successful calibration
+and remain null when unsupported. Allocation and timing use separate passes.
+Process CPU and GC observations do not attribute pauses to individual operations.
+With fifteen samples, nearest-rank p95 is the maximum; timing is not a correctness
+gate.
+
+This synchronous CMS workload measures neither RTT, native physics, FPS nor game
+feel. Gameplay acceptance remains with the user.
+
+## Owned envelope reads and generated canonical remapping
+
+`RuntimeCoherentSampleCodec.TryOpenRead` makes one private, budgeted copy of its
+caller buffer or completed assembly. Its `ReadSession` exposes only immutable
+header/manifest/input evidence, never its backing memory or mutable readers.
+`TryPrepare(exactBase)` retains and validates the exact base before materializing
+the manifest and proofs once. Missing input proofs remain valid for standalone
+value decoding; the receiver still requires matching evidence for its bindings.
+An outer assembly identity mismatch returns `BaselineMismatch` from opening,
+which the existing assembly decoder maps to `FormatException` and receiver to
+`Conflict`. Invalid clock lifetime metadata still rejects and retires reception.
+
+The receiver shares this read session with value decoding for one attempt.
+Retries open a fresh session and preserve the original assembly deadline; no
+unbudgeted persistent parsed graph is added. Admission, dependency, generation,
+input and owner checks remain live after callbacks and at the K1 publication
+barrier. An active synchronous decode owns its workspace until it returns even
+if a callback disposes the session; disposal immediately rejects new operations.
+Recursive use of the same session returns `Busy`. Each decode has its own values
+cursor, and final disposal releases the base pin, buffers, metadata and charges.
+`OpenRead` and `PrepareRead` profiler markers cover the new parsing stages;
+`Decode` now covers value reconstruction and admission. The benchmark's external
+decode stamp still includes opening, preparation, decoding and disposal.
+
+`RemapCanonicalOwnedValues` consumes an exclusive schema copy. Generated codecs
+normalize that copy and transform references without a whole-component binary
+round trip. They preserve exact canonical NaN and zero bits, strict UTF-8 string
+validation, collection bounds, null/order, readonly struct reconstruction and
+the canonical nested `RuntimeObjectPatch` path. Snapshot values are copied before
+this call and remain inaccessible to mutable custom callbacks.
+
+Custom codecs and subclasses use the original encode/decode fallback. Custom
+reference contexts also default to that fallback: independent mapping must be
+declared by `SupportsIndependentCanonicalRemap`. The network context constructor
+defaults to false because arbitrary mapping delegates may depend on encode/read
+ordering. Only the frozen coherent reference maps opt in; live Store contexts
+retain the old ordering. This capability changes execution strategy, not schema,
+wire identities, validation rules or reference permissions.

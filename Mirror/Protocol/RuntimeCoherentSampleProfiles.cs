@@ -144,6 +144,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public static int CompareStores(NetStoreRef first, NetStoreRef second)
         {
+            if (first.StoreId.Equals(second.StoreId))
+                return first.StoreGeneration.CompareTo(second.StoreGeneration);
             var result = string.Compare(first.StoreId.ToString(), second.StoreId.ToString(), StringComparison.Ordinal);
             return result != 0 ? result : first.StoreGeneration.CompareTo(second.StoreGeneration);
         }

@@ -128,27 +128,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
         protected override void ApplyFieldPatchTyped(RuntimeCommandSchemaOtherTestCommand target, FieldPatch patch, RuntimePatchCodecContext context) => throw new NotSupportedException();
     }
 
-    public class RuntimeCommandSchemaTestContext : RuntimePatchCodecContext
-    {
-        public int Writes, Reads;
-
-        public override void WriteRuntimeInstance(CanonicalPatchBinaryWriter writer, in RuntimeInstance value)
-        {
-            Writes++;
-            writer.WriteString(value.StoreId.ToString());
-            writer.WriteInt64(value.Id);
-            writer.WriteUInt32(value.Epoch);
-        }
-
-        public override RuntimeInstance ReadRuntimeInstance(CanonicalPatchBinaryReader reader)
-        {
-            Reads++;
-            return new RuntimeInstance { StoreId = new FixedString32Bytes(reader.ReadString()), Id = reader.ReadInt64(), Epoch = reader.ReadUInt32() };
-        }
-
-        public override bool RuntimeInstancesEqual(in RuntimeInstance first, in RuntimeInstance second) => first.Equals(second);
-    }
-
     public class RuntimeCommandSchemaTestCodec : RuntimeComponentPatchCodec<RuntimeCommandSchemaTestCommand>
     {
         public override uint FieldCount => 2;

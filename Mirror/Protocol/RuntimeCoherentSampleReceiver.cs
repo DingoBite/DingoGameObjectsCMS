@@ -478,10 +478,13 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         staging = 0;
                         return Result(RuntimeCoherentSampleReceiveCode.BudgetExceeded, entry.Sample);
                     }
-                    var encoded = entry.Assembly.CopyPayload();
-                    var header = _codec.ReadHeader(encoded);
-                    if (!header.Sample.Equals(entry.Sample) || header.ManifestHash != entry.ManifestHash)
+                    var opened = _codec.TryOpenRead(entry.Assembly, out var read);
+                    if (opened == RuntimeTemporalHistoryResult.BaselineMismatch)
                         return Reject(entry, RuntimeCoherentSampleReceiveCode.Conflict);
+                    if (opened != RuntimeTemporalHistoryResult.Success)
+                        return Result(MapHistory(opened), entry.Sample);
+                    using var readScope = read;
+                    var header = read.Header;
                     if (header.SampleBase.Encoding == RuntimeCoherentSampleEncoding.Delta)
                     {
                         if (header.SampleBase.Sample.Sequence <= RetiredThrough)
@@ -495,8 +498,13 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         else
                             return Result(RuntimeCoherentSampleReceiveCode.MissingBase, entry.Sample);
                     }
-                    var manifest = _codec.ReadManifest(encoded, baseline);
-                    var inputs = _codec.ReadInputProofs(encoded);
+                    var prepared = read.TryPrepare(baseline);
+                    if (prepared == RuntimeTemporalHistoryResult.BaselineMismatch)
+                        return Reject(entry, RuntimeCoherentSampleReceiveCode.InvalidSample);
+                    if (prepared != RuntimeTemporalHistoryResult.Success)
+                        return Result(MapHistory(prepared), entry.Sample);
+                    var manifest = read.Manifest;
+                    var inputs = read.InputProofs;
                     if (inputs == null || !inputs.Matches(manifest))
                         return Reject(entry, RuntimeCoherentSampleReceiveCode.InvalidSample);
                     var validation = ValidateInputs(inputs);
@@ -514,7 +522,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         epochs[i] = new RuntimeCoherentStoreEpoch(new NetStoreRef(selection.Store.Id, selection.StoreGeneration), selection.Epoch);
                     }
                     var references = new RuntimeCoherentSampleReferenceMap(epochs, manifest.Objects, manifest.Dependencies);
-                    var decoded = _codec.Decode(encoded, references, baseline, out var values);
+                    var decoded = read.Decode(references, out var values);
                     if (!Current() || !_entries.TryGetValue(entry.Sample.Sequence, out var current) || !ReferenceEquals(current, entry))
                     {
                         values?.Dispose();

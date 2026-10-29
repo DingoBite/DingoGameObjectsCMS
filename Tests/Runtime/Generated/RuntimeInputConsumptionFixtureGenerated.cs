@@ -30,9 +30,9 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
 
     public class RuntimeInputConsumptionFixtureGenerated_CommandCodec_1 : RuntimeComponentPatchCodec<global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestCommand>
     {
-        private static readonly FieldInfo BOXED_FIELD_ddc1dcc0dd1388058238821808f15a58 = typeof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition).GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition.@Aim));
-        private static readonly FieldInfo BOXED_FIELD_e5b32616143020a0d3b10121c5e1e714 = typeof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition).GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition.@Kind));
-        private static readonly FieldInfo BOXED_FIELD_855a207c4adacbb7d43d12d1f80ec2bb = typeof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition).GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition.@OriginalTick));
+        private static readonly FieldInfo BOXED_FIELD_f94946e8d61d634113c281e55ec6c99e = typeof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition).GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition.@Aim));
+        private static readonly FieldInfo BOXED_FIELD_a2e30654c8a0b388e26a7d4cbbd91f2f = typeof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition).GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition.@Kind));
+        private static readonly FieldInfo BOXED_FIELD_dfc754e982328b8495c7ed0ce65d393c = typeof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition).GetField(nameof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition.@OriginalTick));
         public const uint FIELD_0_ID = 0u;
         public const uint FIELD_1_ID = 1u;
         public const uint FIELD_2_ID = 2u;
@@ -109,6 +109,16 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
             return result;
         }
 
+        protected override global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestCommand RemapCanonicalOwnedValuesTyped(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestCommand owned, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            if (GetType() != typeof(RuntimeInputConsumptionFixtureGenerated_CommandCodec_1) || !originalContext.SupportsIndependentCanonicalRemap || !targetContext.SupportsIndependentCanonicalRemap)
+                return base.RemapCanonicalOwnedValuesTyped(owned, originalContext, targetContext);
+            owned.@Actor = RemapField_0(owned.@Actor, originalContext, targetContext);
+            owned.@Motion = RemapField_1(owned.@Motion, originalContext, targetContext);
+            owned.@Transitions = RemapField_2(owned.@Transitions, originalContext, targetContext);
+            return owned;
+        }
+
         protected override void CollectFieldPatchesTyped(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestCommand baseline, global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestCommand current, List<FieldPatch> fields, RuntimePatchCodecContext context)
         {
         }
@@ -166,6 +176,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
             return result;
         }
 
+        private static global::System.Int32 RemapField_0(global::System.Int32 value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            var result = default(global::System.Int32);
+            result = value;
+            return result;
+        }
+
         private static byte[] EncodeField_0(global::System.Int32 value, RuntimePatchCodecContext context)
         {
             using var writer = new CanonicalPatchBinaryWriter();
@@ -205,6 +222,14 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
         }
 
         private static global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestMotion CloneField_1(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestMotion value)
+        {
+            var result = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestMotion);
+            result.@Axes = value.@Axes;
+            result.@Look = value.@Look;
+            return result;
+        }
+
+        private static global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestMotion RemapField_1(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestMotion value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
         {
             var result = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestMotion);
             result.@Axes = value.@Axes;
@@ -261,13 +286,13 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
                     object boxed1 = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition);
                     var member2 = default(global::System.Int32);
                     member2 = reader.ReadInt32();
-                    BOXED_FIELD_ddc1dcc0dd1388058238821808f15a58.SetValue(boxed1, member2);
+                    BOXED_FIELD_f94946e8d61d634113c281e55ec6c99e.SetValue(boxed1, member2);
                     var member3 = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransitionKind);
                     member3 = (global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransitionKind)(reader.ReadByte());
-                    BOXED_FIELD_e5b32616143020a0d3b10121c5e1e714.SetValue(boxed1, member3);
+                    BOXED_FIELD_a2e30654c8a0b388e26a7d4cbbd91f2f.SetValue(boxed1, member3);
                     var member4 = default(global::System.UInt64);
                     member4 = reader.ReadUInt64();
-                    BOXED_FIELD_855a207c4adacbb7d43d12d1f80ec2bb.SetValue(boxed1, member4);
+                    BOXED_FIELD_dfc754e982328b8495c7ed0ce65d393c.SetValue(boxed1, member4);
                     item0 = (global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition)boxed1;
                     list0.Add(item0);
                 }
@@ -310,17 +335,48 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
                     object boxed1 = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition);
                     var member2 = default(global::System.Int32);
                     member2 = value[itemIndex0].@Aim;
-                    BOXED_FIELD_ddc1dcc0dd1388058238821808f15a58.SetValue(boxed1, member2);
+                    BOXED_FIELD_f94946e8d61d634113c281e55ec6c99e.SetValue(boxed1, member2);
                     var member3 = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransitionKind);
                     member3 = value[itemIndex0].@Kind;
-                    BOXED_FIELD_e5b32616143020a0d3b10121c5e1e714.SetValue(boxed1, member3);
+                    BOXED_FIELD_a2e30654c8a0b388e26a7d4cbbd91f2f.SetValue(boxed1, member3);
                     var member4 = default(global::System.UInt64);
                     member4 = value[itemIndex0].@OriginalTick;
-                    BOXED_FIELD_855a207c4adacbb7d43d12d1f80ec2bb.SetValue(boxed1, member4);
+                    BOXED_FIELD_dfc754e982328b8495c7ed0ce65d393c.SetValue(boxed1, member4);
                     item0 = (global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition)boxed1;
                     list0.Add(item0);
                 }
                 result = list0;
+            }
+            return result;
+        }
+
+        private static global::System.Collections.Generic.List<global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition> RemapField_2(global::System.Collections.Generic.List<global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition> value, RuntimePatchCodecContext originalContext, RuntimePatchCodecContext targetContext)
+        {
+            var result = default(global::System.Collections.Generic.List<global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition>);
+            if (value == null)
+                result = null;
+            else
+
+            {
+                RuntimePatchGeneratedValueCodec.RequireCollectionCountForWrite(value.Count);
+                for (var itemIndex0 = 0; itemIndex0 < value.Count; itemIndex0++)
+                {
+                    var sourceItem0 = value[itemIndex0];
+                    var item0 = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition);
+                    object boxed1 = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition);
+                    var member2 = default(global::System.Int32);
+                    member2 = sourceItem0.@Aim;
+                    BOXED_FIELD_f94946e8d61d634113c281e55ec6c99e.SetValue(boxed1, member2);
+                    var member3 = default(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransitionKind);
+                    member3 = sourceItem0.@Kind;
+                    BOXED_FIELD_a2e30654c8a0b388e26a7d4cbbd91f2f.SetValue(boxed1, member3);
+                    var member4 = default(global::System.UInt64);
+                    member4 = sourceItem0.@OriginalTick;
+                    BOXED_FIELD_dfc754e982328b8495c7ed0ce65d393c.SetValue(boxed1, member4);
+                    item0 = (global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionTestTransition)boxed1;
+                    value[itemIndex0] = item0;
+                }
+                result = value;
             }
             return result;
         }

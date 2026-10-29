@@ -54,8 +54,24 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
 
     public abstract class RuntimePatchCodecContext
     {
+        /// <summary>True only when reference mappings are independent of stream position and of the order of other reference mappings.</summary>
+        public virtual bool SupportsIndependentCanonicalRemap => false;
+
         public abstract void WriteRuntimeInstance(CanonicalPatchBinaryWriter writer, in RuntimeInstance value);
         public abstract RuntimeInstance ReadRuntimeInstance(CanonicalPatchBinaryReader reader);
         public abstract bool RuntimeInstancesEqual(in RuntimeInstance first, in RuntimeInstance second);
+
+        /// <summary>Preserves this context's canonical reference encoding and the destination's decoding rules.</summary>
+        public virtual RuntimeInstance RemapRuntimeInstance(in RuntimeInstance value, RuntimePatchCodecContext targetContext)
+        {
+            if (targetContext == null)
+                throw new ArgumentNullException(nameof(targetContext));
+            using var writer = new CanonicalPatchBinaryWriter();
+            WriteRuntimeInstance(writer, value);
+            var reader = new CanonicalPatchBinaryReader(writer.AsArray());
+            var result = targetContext.ReadRuntimeInstance(reader);
+            reader.RequireEnd();
+            return result;
+        }
     }
 }
