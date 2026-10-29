@@ -53,6 +53,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimePatchCodecRegistry PatchCodecs;
         public readonly RuntimeReplicationPolicyRegistry ReplicationPolicies;
         public readonly RuntimeStateStreamProfileRegistry StateStreamProfiles;
+        public readonly RuntimeCoherentSampleProfileRegistry CoherentSampleProfiles;
         public readonly World World;
         public readonly RuntimeCommandsBus CommandsBus;
         public readonly RuntimeCommandRegistry CommandRegistry;
@@ -93,7 +94,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeTypedCommandCoordinator typedCommands = null,
             RuntimeCommandSchemaRegistry commandSchema = null,
             RuntimeServerCommandCoordinator serverCommands = null,
-            RuntimeCommandSchemaRegistry serverCommandSchema = null)
+            RuntimeCommandSchemaRegistry serverCommandSchema = null,
+            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles = null)
             : this(
                 manifestTemplate,
                 RuntimeSessionClientExpectation.FromServerTemplate(manifestTemplate),
@@ -118,7 +120,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 typedCommands,
                 commandSchema,
                 serverCommands,
-                serverCommandSchema) { }
+                serverCommandSchema,
+                coherentSampleProfiles) { }
 
         public RuntimeProtocolContext(
             RuntimeSessionClientExpectation clientExpectation,
@@ -143,7 +146,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeTypedCommandCoordinator typedCommands = null,
             RuntimeCommandSchemaRegistry commandSchema = null,
             RuntimeServerCommandCoordinator serverCommands = null,
-            RuntimeCommandSchemaRegistry serverCommandSchema = null)
+            RuntimeCommandSchemaRegistry serverCommandSchema = null,
+            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles = null)
             : this(
                 null,
                 clientExpectation,
@@ -168,7 +172,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 typedCommands,
                 commandSchema,
                 serverCommands,
-                serverCommandSchema) { }
+                serverCommandSchema,
+                coherentSampleProfiles) { }
 
         private RuntimeProtocolContext(
             RuntimeSessionManifestTemplate manifestTemplate,
@@ -194,7 +199,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeTypedCommandCoordinator typedCommands,
             RuntimeCommandSchemaRegistry commandSchema,
             RuntimeServerCommandCoordinator serverCommands,
-            RuntimeCommandSchemaRegistry serverCommandSchema)
+            RuntimeCommandSchemaRegistry serverCommandSchema,
+            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles)
         {
             if (manifestTemplate == null && clientExpectation == null)
                 throw new ArgumentException("Protocol context requires a server manifest or client expectation.");
@@ -224,9 +230,19 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new InvalidOperationException("Protocol requires a sealed input schema registry.");
             if (!string.Equals(descriptor.InputCatalogHash ?? string.Empty, inputSchema?.CatalogHash ?? string.Empty, StringComparison.Ordinal))
                 throw new InvalidOperationException("Protocol descriptor does not match the sealed input catalog.");
+            var consumptionHash = inputSchema != null && inputSchema.ConsumptionCount > 0 ? inputSchema.ConsumptionCatalogHash : string.Empty;
+            if (!string.Equals(descriptor.InputConsumptionCatalogHash ?? string.Empty, consumptionHash, StringComparison.Ordinal))
+                throw new InvalidOperationException("Protocol descriptor does not match the sealed input consumption catalog.");
+            CoherentSampleProfiles = coherentSampleProfiles ?? RuntimeCoherentSampleProfileRegistry.CreateEmptySealed();
+            if (!CoherentSampleProfiles.IsSealed)
+                throw new InvalidOperationException("Protocol requires a sealed coherent sample profile registry.");
+            var coherentHash = CoherentSampleProfiles.Count == 0 ? string.Empty : CoherentSampleProfiles.CatalogHash;
+            if (!string.Equals(descriptor.CoherentSampleCatalogHash ?? string.Empty, coherentHash, StringComparison.Ordinal))
+                throw new InvalidOperationException("Protocol descriptor does not match the sealed coherent sample catalog.");
+            CoherentSampleProfiles.ValidateComponentSchema(patchCodecs);
             if (inputs != null && (manifestTemplate == null || inputSchema == null))
                 throw new InvalidOperationException("Input processing requires an authoritative protocol context and an input schema.");
-            if (inputs != null && !string.Equals(inputs.Schema.CatalogHash, inputSchema.CatalogHash, StringComparison.Ordinal))
+            if (inputs != null && (!string.Equals(inputs.Schema.CatalogHash, inputSchema.CatalogHash, StringComparison.Ordinal) || !string.Equals(inputs.Schema.ConsumptionCatalogHash, inputSchema.ConsumptionCatalogHash, StringComparison.Ordinal)))
                 throw new InvalidOperationException("Input processing and protocol encoding require the same input catalog.");
             ValidateCommandSchema(descriptor.CommandCatalogHash, commandSchema, typedCommands?.Schema, "ordinary");
             ValidateCommandSchema(descriptor.ServerCommandCatalogHash, serverCommandSchema, serverCommands?.Schema, "server");

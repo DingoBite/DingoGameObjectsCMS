@@ -77,6 +77,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             IEnumerable<RuntimeAssetCatalogEntry> assets,
             IEnumerable<RuntimeStoreCatalogEntry> stores)
         {
+            RuntimeProtocolCapabilities.RequireImplemented(descriptor);
             if (descriptor.ProtocolVersion != RuntimeProtocol.VERSION)
             {
                 throw new InvalidOperationException(
@@ -339,6 +340,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             IEnumerable<RuntimeAssetCatalogEntry> assets,
             IEnumerable<string> requiredStoreIds)
         {
+            RuntimeProtocolCapabilities.RequireImplemented(descriptor);
             if (descriptor.ProtocolVersion != RuntimeProtocol.VERSION)
                 throw new InvalidOperationException($"Client protocol version must be {RuntimeProtocol.VERSION}.");
             if (string.IsNullOrWhiteSpace(descriptor.BuildId)

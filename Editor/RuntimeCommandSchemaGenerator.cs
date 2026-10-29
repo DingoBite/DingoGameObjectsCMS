@@ -12,23 +12,33 @@ namespace DingoGameObjectsCMS.Editor
         public readonly uint TypeId;
         public readonly Type ComponentType;
         public readonly int Version;
+        public readonly RuntimeInputConsumptionDeclaration Consumption;
 
-        public RuntimeCommandSchemaDeclaration(uint typeId, Type componentType, int version = 1) : this(componentType, version)
+        public RuntimeCommandSchemaDeclaration(uint typeId, Type componentType, int version = 1) : this(typeId, componentType, version, null) { }
+
+        public RuntimeCommandSchemaDeclaration(uint typeId, Type componentType, int version, RuntimeInputConsumptionDeclaration consumption) : this(componentType, version, consumption)
         {
             if (typeId == 0)
                 throw new ArgumentOutOfRangeException(nameof(typeId));
             TypeId = typeId;
         }
 
-        public RuntimeCommandSchemaDeclaration(Type componentType, int version = 1)
+        public RuntimeCommandSchemaDeclaration(Type componentType, int version = 1) : this(componentType, version, null) { }
+
+        public RuntimeCommandSchemaDeclaration(Type componentType, int version, RuntimeInputConsumptionDeclaration consumption)
         {
             if (version <= 0)
                 throw new ArgumentOutOfRangeException(nameof(version));
             ComponentType = componentType ?? throw new ArgumentNullException(nameof(componentType));
             if (!componentType.IsClass || componentType.IsAbstract || !componentType.IsVisible || componentType.ContainsGenericParameters || !typeof(GameRuntimeComponent).IsAssignableFrom(componentType) || !typeof(ICommandLogic).IsAssignableFrom(componentType) || componentType.GetConstructor(Type.EmptyTypes) == null)
                 throw new ArgumentException("A command schema requires a visible concrete ICommandLogic component with a public parameterless constructor.", nameof(componentType));
+            if (consumption != null && consumption.ComponentType != componentType)
+                throw new ArgumentException("Input consumption must belong to the exact declared command component.", nameof(consumption));
             Version = version;
+            Consumption = consumption;
         }
+
+        public static RuntimeCommandSchemaDeclaration For<T>(RuntimeInputConsumptionDeclaration<T> consumption, int version = 1) where T : GameRuntimeComponent, ICommandLogic => new(typeof(T), version, consumption?.Freeze() ?? throw new ArgumentNullException(nameof(consumption)));
     }
 
     public class RuntimeCommandSchemaGenerationProfile
@@ -90,6 +100,7 @@ namespace DingoGameObjectsCMS.Editor
             var types = new HashSet<Type>();
             var descriptors = new List<RuntimePatchGeneratedComponentDescriptor>(commands.Length);
             var schemas = new List<RuntimeCommandSchemaDescriptor>(commands.Length);
+            var consumptions = new List<RuntimeInputConsumptionSchema>();
             for (var i = 0; i < commands.Length; i++)
             {
                 var command = commands[i] ?? throw new InvalidOperationException("A command schema profile contains a null declaration.");
@@ -102,6 +113,8 @@ namespace DingoGameObjectsCMS.Editor
                 var layout = RuntimePatchSchemaReconciler.Reconcile(new[] { descriptor.Schema }, "command-component-layout", 1, allowReadonlyValueFields: true);
                 descriptors.Add(descriptor);
                 schemas.Add(new RuntimeCommandSchemaDescriptor(command.TypeId, command.Version, layout.SchemaHash, MaximumCanonicalBytes(descriptor)));
+                if (command.Consumption != null)
+                    consumptions.Add(command.Consumption.Resolve(descriptor, command.TypeId, command.Version, layout.SchemaHash));
             }
             var catalogHash = RuntimeCommandSchemaCatalog.CalculateHash(schemas);
             var builder = new RuntimePatchSourceBuilder();
@@ -116,6 +129,8 @@ namespace DingoGameObjectsCMS.Editor
             builder.Open($"namespace {profile.GeneratedNamespace}");
             builder.Open($"public static class {profile.RegistryClassName}");
             builder.Line($"public const string CATALOG_HASH = \"{catalogHash}\";");
+            if (consumptions.Count > 0)
+                builder.Line($"public const string CONSUMPTION_CATALOG_HASH = \"{RuntimeInputConsumptionCatalog.CalculateHash(consumptions)}\";");
             for (var i = 0; i < schemas.Count; i++)
             {
                 builder.Line($"public const int COMMAND_{schemas[i].TypeId}_VERSION = {schemas[i].Version};");
@@ -133,8 +148,19 @@ namespace DingoGameObjectsCMS.Editor
                 var schema = schemas[i];
                 builder.Line($"registry.Register(new {profile.RegistryClassName}_CommandCodec_{schema.TypeId}(), COMMAND_{schema.TypeId}_VERSION, COMMAND_{schema.TypeId}_LAYOUT_HASH, {schema.MaximumCanonicalBytes});");
             }
+            foreach (var consumption in consumptions)
+            {
+                var shared = EmitFields(consumption.SharedFields);
+                var units = string.Join(", ", consumption.Units.Select(unit => $"new RuntimeInputUnitSchema({unit.UnitId}u, RuntimeInputConsumptionKind.{unit.Kind}, {EmitFields(unit.Fields)})"));
+                builder.Line($"registry.RegisterConsumption(new RuntimeInputConsumptionSchema({consumption.TypeId}u, COMMAND_{consumption.TypeId}_VERSION, COMMAND_{consumption.TypeId}_LAYOUT_HASH, {shared}, {units}));");
+            }
             builder.Line("if (!string.Equals(registry.Seal(), CATALOG_HASH, StringComparison.Ordinal))");
             builder.Line("    throw new InvalidOperationException(\"Generated command catalog does not match its registered schemas.\");");
+            if (consumptions.Count > 0)
+            {
+                builder.Line("if (!string.Equals(registry.ConsumptionCatalogHash, CONSUMPTION_CATALOG_HASH, StringComparison.Ordinal))");
+                builder.Line("    throw new InvalidOperationException(\"Generated input consumption catalog does not match its registered schemas.\");");
+            }
             builder.Line("return registry;");
             builder.Close();
             builder.Close();
@@ -188,10 +214,12 @@ namespace DingoGameObjectsCMS.Editor
                     id = (uint)++next;
                     used.Add(id);
                 }
-                resolved.Add(new RuntimeCommandSchemaDeclaration(id, command.ComponentType, command.Version));
+                resolved.Add(new RuntimeCommandSchemaDeclaration(id, command.ComponentType, command.Version, command.Consumption));
             }
             return resolved.ToArray();
         }
+
+        private static string EmitFields(IReadOnlyList<RuntimeInputFieldPath> fields) => fields.Count == 0 ? "Array.Empty<RuntimeInputFieldPath>()" : "new RuntimeInputFieldPath[] { " + string.Join(", ", fields.Select(field => "new RuntimeInputFieldPath(" + string.Join(", ", field.Segments.Select(segment => segment + "u")) + ")")) + " }";
 
         private static int MaximumCanonicalBytes(RuntimePatchGeneratedComponentDescriptor descriptor)
         {

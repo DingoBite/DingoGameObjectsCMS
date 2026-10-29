@@ -78,8 +78,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
         private readonly List<RuntimeCommandSchemaEntry> _entries = new();
         private readonly Dictionary<uint, RuntimeCommandSchemaDescriptor> _descriptors = new();
         private readonly List<uint> _reservedTypeIds = new();
+        private readonly Dictionary<uint, RuntimeInputConsumptionSchema> _consumptions = new();
 
         public string CatalogHash { get; private set; }
+        public string ConsumptionCatalogHash { get; private set; }
+        public int ConsumptionCount => _consumptions.Count;
         public bool IsSealed { get; private set; }
         public int Count => _codecs.Count;
         public IReadOnlyList<RuntimeCommandSchemaEntry> Entries => _entries.AsReadOnly();
@@ -122,11 +125,35 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
             _reservedTypeIds.Add(typeId);
         }
 
+        public void RegisterConsumption(RuntimeInputConsumptionSchema consumption)
+        {
+            if (IsSealed)
+                throw new InvalidOperationException("A sealed command schema registry cannot change.");
+            if (consumption == null)
+                throw new ArgumentNullException(nameof(consumption));
+            if (!_descriptors.TryGetValue(consumption.TypeId, out var command) || command.Version != consumption.CommandVersion || !string.Equals(command.LayoutHash, consumption.CommandLayoutHash, StringComparison.Ordinal))
+                throw new ArgumentException("Input consumption must match an existing exact command schema.", nameof(consumption));
+            RuntimeInputConsumptionValidation.Validate(_codecs[consumption.TypeId], consumption);
+            if (!_consumptions.TryAdd(consumption.TypeId, consumption))
+                throw new InvalidOperationException("Input consumption is already registered for this command schema.");
+        }
+
+        public RuntimeInputConsumptionSchema GetConsumption(Type componentType)
+        {
+            var id = GetTypeId(componentType);
+            if (_consumptions.TryGetValue(id, out var consumption))
+                return consumption;
+            throw new NotSupportedException($"Command component '{componentType.FullName}' has no input consumption schema.");
+        }
+
+        public bool TryGetConsumption(uint typeId, out RuntimeInputConsumptionSchema consumption) => _consumptions.TryGetValue(typeId, out consumption);
+
         public string Seal()
         {
             if (IsSealed)
                 return CatalogHash;
             CatalogHash = RuntimeCommandSchemaCatalog.CalculateHash(_schemas);
+            ConsumptionCatalogHash = RuntimeInputConsumptionCatalog.CalculateHash(_consumptions.Values);
             IsSealed = true;
             return CatalogHash;
         }

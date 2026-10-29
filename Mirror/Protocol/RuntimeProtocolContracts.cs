@@ -4,6 +4,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using Unity.Collections;
 using UnityEngine.Scripting;
 
@@ -11,7 +12,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 {
     public static class RuntimeProtocol
     {
-        public const ushort VERSION = 6;
+        public const ushort VERSION = 7;
         public const int BASELINE_CHUNK_BYTES = 32 * 1024;
         public const int MAX_BASELINE_BYTES = 16 * 1024 * 1024;
         public const int MAX_BASELINE_CHUNKS = ushort.MaxValue;
@@ -25,6 +26,36 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public const int MAX_RELIABLE_DELTA_BATCH_BYTES = 32 * 1024;
         public const int MAX_INPUT_RECEIPT_STORES = 1_024;
         public const int MAX_SERVER_COMMAND_BYTES = RuntimeCommandSchemaRegistry.MAX_COMMAND_PAYLOAD_BYTES;
+    }
+
+    [Flags]
+    public enum RuntimeProtocolFeatures : uint { None = 0, TickInput = 1, CoherentSamples = 2 }
+
+    public static class RuntimeProtocolCapabilities
+    {
+        public const RuntimeProtocolFeatures KNOWN_FEATURES = RuntimeProtocolFeatures.TickInput | RuntimeProtocolFeatures.CoherentSamples;
+        public const RuntimeProtocolFeatures IMPLEMENTED_FEATURES = RuntimeProtocolFeatures.None;
+
+        public static bool IsDeclarationValid(in RuntimeSessionDescriptor descriptor)
+        {
+            if (((descriptor.SupportedFeatures | descriptor.RequiredFeatures) & ~KNOWN_FEATURES) != 0 || (descriptor.RequiredFeatures & ~descriptor.SupportedFeatures) != 0)
+                return false;
+            if (!IsCatalogHash(descriptor.InputConsumptionCatalogHash) || !IsCatalogHash(descriptor.CoherentSampleCatalogHash))
+                return false;
+            if ((descriptor.RequiredFeatures & RuntimeProtocolFeatures.TickInput) != 0 && (string.IsNullOrEmpty(descriptor.InputCatalogHash) || string.IsNullOrEmpty(descriptor.InputConsumptionCatalogHash)))
+                return false;
+            if ((descriptor.RequiredFeatures & RuntimeProtocolFeatures.CoherentSamples) != 0 && string.IsNullOrEmpty(descriptor.CoherentSampleCatalogHash))
+                return false;
+            return true;
+        }
+
+        public static void RequireImplemented(in RuntimeSessionDescriptor descriptor)
+        {
+            if (!IsDeclarationValid(descriptor) || (descriptor.SupportedFeatures & ~IMPLEMENTED_FEATURES) != 0)
+                throw new InvalidOperationException("Local protocol descriptor advertises invalid or unimplemented capabilities.");
+        }
+
+        private static bool IsCatalogHash(string value) => string.IsNullOrEmpty(value) || RuntimeReplayHash.IsSha256Hex(value);
     }
 
     public readonly struct RuntimeReliableDeltaTransportEnvelope
@@ -81,6 +112,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public string InputCatalogHash;
         public string CommandCatalogHash;
         public string ServerCommandCatalogHash;
+        public string InputConsumptionCatalogHash;
+        public string CoherentSampleCatalogHash;
+        public RuntimeProtocolFeatures SupportedFeatures;
+        public RuntimeProtocolFeatures RequiredFeatures;
     }
 
     [Serializable, Preserve]
@@ -114,6 +149,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         CommandRejected = 10,
         InputCatalogMismatch = 11,
         CommandCatalogMismatch = 12,
+        FeatureMismatch = 13,
+        InputConsumptionCatalogMismatch = 14,
+        CoherentSampleCatalogMismatch = 15,
     }
 
     public static class RuntimeSessionDescriptorValidator
@@ -122,6 +160,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (actual.ProtocolVersion != RuntimeProtocol.VERSION || actual.ProtocolVersion != expected.ProtocolVersion)
                 return RuntimeProtocolRejectCode.ProtocolVersionMismatch;
+            if (!RuntimeProtocolCapabilities.IsDeclarationValid(expected) || !RuntimeProtocolCapabilities.IsDeclarationValid(actual) || (expected.RequiredFeatures & ~actual.SupportedFeatures) != 0 || (actual.RequiredFeatures & ~expected.SupportedFeatures) != 0)
+                return RuntimeProtocolRejectCode.FeatureMismatch;
             if (!EqualsRequired(expected.BuildId, actual.BuildId))
                 return RuntimeProtocolRejectCode.BuildMismatch;
             if (!EqualsRequired(expected.RuntimeSchemaHash, actual.RuntimeSchemaHash))
@@ -136,6 +176,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return RuntimeProtocolRejectCode.InputCatalogMismatch;
             if (!EqualsOptionalExact(expected.CommandCatalogHash, actual.CommandCatalogHash) || !EqualsOptionalExact(expected.ServerCommandCatalogHash, actual.ServerCommandCatalogHash))
                 return RuntimeProtocolRejectCode.CommandCatalogMismatch;
+            if (!EqualsOptionalExact(expected.InputConsumptionCatalogHash, actual.InputConsumptionCatalogHash))
+                return RuntimeProtocolRejectCode.InputConsumptionCatalogMismatch;
+            if (!EqualsOptionalExact(expected.CoherentSampleCatalogHash, actual.CoherentSampleCatalogHash))
+                return RuntimeProtocolRejectCode.CoherentSampleCatalogMismatch;
             return RuntimeProtocolRejectCode.None;
         }
 

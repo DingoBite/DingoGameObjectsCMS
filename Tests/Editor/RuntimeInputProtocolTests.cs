@@ -1,7 +1,9 @@
 #if UNITY_EDITOR && MIRROR
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
+using DingoGameObjectsCMS.Tests.Editor.Generated;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.Mirror.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
@@ -169,6 +171,55 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             var empty = RuntimeCommandSchemaRegistry.CreateEmptySealed();
             Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: empty));
+        }
+
+        [Test]
+        public void ContextCannotBorrowSemanticOrCoherentHashesFromUnregisteredCatalogs()
+        {
+            var descriptor = _manifest.Descriptor;
+            descriptor.InputConsumptionCatalogHash = new string('b', 64);
+            var manifest = new RuntimeSessionManifestTemplate(descriptor, _manifest.Assets, _manifest.Stores);
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema));
+            descriptor = _manifest.Descriptor;
+            descriptor.CoherentSampleCatalogHash = new string('c', 64);
+            manifest = new RuntimeSessionManifestTemplate(descriptor, _manifest.Assets, _manifest.Stores);
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema));
+        }
+
+        [Test]
+        public void EmptyCoherentCatalogIsMetadataOnlyAndRequiresSealing()
+        {
+            var profiles = new RuntimeCoherentSampleProfileRegistry();
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema, coherentSampleProfiles: profiles));
+            profiles.Seal();
+            var context = new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema, coherentSampleProfiles: profiles);
+            Assert.That(context.CoherentSampleProfiles, Is.SameAs(profiles));
+            Assert.That(context.ManifestTemplate.Descriptor.SupportedFeatures, Is.EqualTo(RuntimeProtocolFeatures.None));
+        }
+
+        [Test]
+        public void ContextRequiresExactConsumptionSemanticsEvenWhenCanonicalCommandCatalogMatches()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            var original = schema.GetConsumption(typeof(RuntimeInputConsumptionTestCommand));
+            var command = schema.Entries.Single().Descriptor;
+            var changed = new RuntimeCommandSchemaRegistry();
+            changed.Register(new RuntimeInputConsumptionFixtureGenerated_CommandCodec_1(), command.Version, command.LayoutHash, command.MaximumCanonicalBytes);
+            var units = original.Units.Select((unit, index) => new RuntimeInputUnitSchema(unit.UnitId, index == 0 ? RuntimeInputConsumptionKind.OrderedTransition : unit.Kind, unit.Fields.ToArray())).ToArray();
+            changed.RegisterConsumption(new RuntimeInputConsumptionSchema(command.TypeId, command.Version, command.LayoutHash, original.SharedFields.ToArray(), units));
+            changed.Seal();
+            Assert.That(changed.CatalogHash, Is.EqualTo(schema.CatalogHash));
+            Assert.That(changed.ConsumptionCatalogHash, Is.Not.EqualTo(schema.ConsumptionCatalogHash));
+            var descriptor = _manifest.Descriptor;
+            descriptor.InputCatalogHash = schema.CatalogHash;
+            descriptor.InputConsumptionCatalogHash = schema.ConsumptionCatalogHash;
+            var manifest = new RuntimeSessionManifestTemplate(descriptor, _manifest.Assets, _manifest.Stores);
+            var context = new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: schema);
+            Assert.That(context.InputSchema, Is.SameAs(schema));
+            Assert.That(context.ManifestTemplate.Descriptor.SupportedFeatures, Is.EqualTo(RuntimeProtocolFeatures.None));
+            using var inputs = new RuntimeInputCoordinator(changed);
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: changed));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputs: inputs, inputSchema: schema));
         }
 
         [Test]
