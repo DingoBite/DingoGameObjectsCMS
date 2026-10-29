@@ -11,7 +11,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     public class RuntimeCoherentSampleCodec
     {
         public const uint FORMAT_MAGIC = 0x33565343;
-        public const uint FORMAT_VERSION = 1;
+        public const uint FORMAT_VERSION = 2;
         public const int MAX_ENCODED_BYTES = 16 * 1024 * 1024;
         public const int MAX_COMPONENT_BYTES = 4 * 1024 * 1024;
         private const long DECODE_HEADER_WORKSPACE_BYTES = 4096;
@@ -19,6 +19,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private readonly RuntimeCoherentSampleCache _cache;
         private readonly RuntimeCoherentSampleManifestCodec _manifests;
         private readonly RuntimeObjectPatchNetworkCodec _patches;
+        public RuntimeCoherentSampleCache Cache => _cache;
 
         public RuntimeCoherentSampleCodec(RuntimePatchCodecRegistry registry, RuntimeCoherentSampleProfileRegistry profiles, RuntimeCoherentSampleCache cache)
         {
@@ -42,7 +43,13 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             return _manifests.Decode(blocks.Manifest, exactBase?.Frame.Manifest);
         }
 
-        public byte[] Encode(RuntimeCoherentSampleLease current, RuntimeCoherentSampleLease exactBase = null)
+        public RuntimeCoherentSampleInputProofSet ReadInputProofs(byte[] encoded)
+        {
+            var blocks = ReadBlocks(encoded);
+            return blocks.InputProofs.HasValue ? RuntimeCoherentSampleInputProofCodec.Decode(blocks.InputProofs.Value) : null;
+        }
+
+        public byte[] Encode(RuntimeCoherentSampleLease current, RuntimeCoherentSampleLease exactBase = null, RuntimeCoherentSampleInputProofSet inputProofs = null)
         {
             if (_cache.IsDisposed)
                 throw new ObjectDisposedException(nameof(RuntimeCoherentSampleCache));
@@ -55,10 +62,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 if (exactBase != null && (exactBase.IsReleased || exactBase.TryRetain(out baseline) != RuntimeTemporalHistoryResult.Success))
                     throw new ArgumentException("Encoding requires an independently retained exact baseline.", nameof(exactBase));
                 var frame = retained.Frame;
+                if (inputProofs != null && !inputProofs.Matches(frame.Manifest))
+                    throw new ArgumentException("Input evidence must match this exact sample's canonical manifest.", nameof(inputProofs));
                 var before = baseline?.Frame;
                 RuntimeCoherentSampleManifestCodec.ValidateBase(frame.Manifest.Sample, frame.Manifest.Boundary, frame.Manifest.Base, frame.Manifest.Profile, before?.Manifest);
                 var values = Values(frame);
                 workspace = RuntimeCoherentSampleStateCanonical.EstimateWorkspace(frame.Manifest.Objects, values);
+                if (inputProofs != null)
+                    workspace = checked(workspace + inputProofs.EstimatedBytes * 2L);
                 if (before != null)
                     workspace = checked(workspace + RuntimeCoherentSampleStateCanonical.EstimateWorkspace(before.Manifest.Objects, Values(before)));
                 if (!_cache.Budget.TryReserve(workspace))
@@ -97,7 +108,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         throw new InvalidOperationException("Coherent sample values exceed the bounded protocol frame.");
                 }
                 using var writer = new CanonicalPatchBinaryWriter();
-                writer.WriteUInt32(FORMAT_MAGIC); writer.WriteUInt32(FORMAT_VERSION); writer.WriteBytes(manifestBytes); writer.WriteBytes(valueWriter.ToArray());
+                writer.WriteUInt32(FORMAT_MAGIC); writer.WriteUInt32(FORMAT_VERSION); writer.WriteBytes(manifestBytes); writer.WriteBytes(valueWriter.ToArray()); writer.WriteBytes(inputProofs == null ? null : RuntimeCoherentSampleInputProofCodec.Encode(inputProofs));
                 if (writer.Length > MAX_ENCODED_BYTES)
                     throw new InvalidOperationException("Coherent sample exceeds the bounded protocol frame.");
                 if (_cache.IsDisposed)
@@ -165,6 +176,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     return RuntimeTemporalHistoryResult.BudgetExceeded;
                 reservation = checked(reservation + staging);
                 var manifest = _manifests.Decode(ReadBlocks(encoded).Manifest, before?.Manifest);
+                if (blocks.InputProofs.HasValue && !RuntimeCoherentSampleInputProofCodec.Decode(blocks.InputProofs.Value).Matches(manifest))
+                    throw new FormatException("Input evidence does not match the coherent sample commitment.");
                 references.ValidateStores(manifest.Stores);
                 var scoped = references.WithScope(manifest.Objects, manifest.Dependencies);
                 var context = before == null ? scoped.Context : RuntimeCoherentSampleReferenceMap.CreateComparisonContext(before.ReferenceMap, scoped);
@@ -259,7 +272,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             return result;
         }
 
-        private static (CanonicalPatchBinaryReader Manifest, CanonicalPatchBinaryReader Values) ReadBlocks(byte[] encoded)
+        private static (CanonicalPatchBinaryReader Manifest, CanonicalPatchBinaryReader Values, ReadOnlyMemory<byte>? InputProofs) ReadBlocks(byte[] encoded)
         {
             if (encoded == null || encoded.Length > MAX_ENCODED_BYTES)
                 throw new FormatException("Coherent sample exceeds its bounded protocol frame.");
@@ -268,10 +281,13 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new FormatException("Unsupported coherent sample framing.");
             var manifest = reader.ReadBytesReader(RuntimeCoherentSampleManifestCodec.MAX_MANIFEST_BYTES, "coherent manifest");
             var values = reader.ReadBytesReader(MAX_ENCODED_BYTES, "coherent values");
+            var hasProofs = reader.TryReadBytesMemory(out var proofs);
+            if (hasProofs && proofs.Length > RuntimeCoherentSampleInputProofCodec.MAX_BYTES)
+                throw new FormatException("Input proof body exceeds its bounded metadata budget.");
             reader.RequireEnd();
             if (manifest == null || values == null)
                 throw new FormatException("Coherent sample requires both manifest and values blocks.");
-            return (manifest, values);
+            return (manifest, values, hasProofs ? proofs : (ReadOnlyMemory<byte>?)null);
         }
     }
 }

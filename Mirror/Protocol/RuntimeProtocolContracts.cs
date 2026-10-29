@@ -34,7 +34,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     public static class RuntimeProtocolCapabilities
     {
         public const RuntimeProtocolFeatures KNOWN_FEATURES = RuntimeProtocolFeatures.TickInput | RuntimeProtocolFeatures.CoherentSamples;
-        public const RuntimeProtocolFeatures IMPLEMENTED_FEATURES = RuntimeProtocolFeatures.TickInput;
+        public const RuntimeProtocolFeatures IMPLEMENTED_FEATURES = RuntimeProtocolFeatures.TickInput | RuntimeProtocolFeatures.CoherentSamples;
 
         public static bool IsDeclarationValid(in RuntimeSessionDescriptor descriptor)
         {

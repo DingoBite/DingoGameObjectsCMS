@@ -287,7 +287,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalHistoryResult BeginConfirmed(RuntimeTemporalConfirmedHandle expected, ulong boundary, RuntimeTemporalStoreRevision[] dependencies, out RuntimeTemporalWorkspace workspace)
         {
             workspace = null;
-            var result = Admit(expected);
+            var result = Admit(expected, true);
             if (result != RuntimeTemporalHistoryResult.Success)
                 return result;
             if (dependencies == null || dependencies.Length != _stores.Length)
@@ -680,14 +680,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             return RuntimeTemporalHistoryResult.Success;
         }
 
-        private RuntimeTemporalHistoryResult Admit(RuntimeTemporalConfirmedHandle expected)
+        private RuntimeTemporalHistoryResult Admit(RuntimeTemporalConfirmedHandle expected, bool confirmedIngest = false)
         {
             var result = ValidateCurrent();
             if (result != RuntimeTemporalHistoryResult.Success)
                 return result;
-            if (Status == RuntimeTemporalStateStatus.RecoveryFailed)
+            if (Status == RuntimeTemporalStateStatus.RecoveryFailed && !confirmedIngest)
                 return RuntimeTemporalHistoryResult.RecoveryFailed;
-            if (!_initialized || _write != null || _candidate != null || _plan != null || Status != RuntimeTemporalStateStatus.Ready)
+            if (!_initialized || _write != null || _candidate != null || _plan != null || Status != RuntimeTemporalStateStatus.Ready && !(confirmedIngest && Status == RuntimeTemporalStateStatus.RecoveryFailed))
                 return RuntimeTemporalHistoryResult.Busy;
             return expected.Equals(Confirmed) ? RuntimeTemporalHistoryResult.Success : RuntimeTemporalHistoryResult.BaselineMismatch;
         }

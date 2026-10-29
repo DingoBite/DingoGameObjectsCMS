@@ -1,0 +1,533 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using DingoGameObjectsCMS.RuntimeObjects.Temporal;
+using UnityEngine;
+
+namespace DingoGameObjectsCMS.Mirror.Protocol
+{
+    public enum RuntimeCoherentSampleReceiveCode : byte { Staged, Decoded, Duplicate, MissingBase, MissingDependencies, BudgetExceeded, LeaseLimitExceeded, InvalidSample, StaleOwner, StaleStream, Conflict, Expired, Busy, RecoveryRequired }
+
+    public readonly struct RuntimeCoherentSampleReceiveResult
+    {
+        public readonly RuntimeCoherentSampleReceiveCode Code;
+        public readonly RuntimeCoherentSampleIdentity Sample;
+        public readonly string Detail;
+        public RuntimeCoherentSampleReceiveResult(RuntimeCoherentSampleReceiveCode code, RuntimeCoherentSampleIdentity sample = default, string detail = "") { Code = code; Sample = sample; Detail = detail; }
+    }
+
+    /// <summary>One bounded transport/confirmed admission. Buffers and decoded pins have independent ownership.</summary>
+    public class RuntimeCoherentSampleReceivedEntry : IDisposable
+    {
+        private readonly RuntimeTemporalHistoryBudget _budget;
+        private long _charge;
+        public readonly RuntimeCoherentSampleIdentity Sample;
+        public readonly string ManifestHash;
+        public readonly double FirstSeen;
+        public RuntimeCoherentSampleAssemblyLease Assembly;
+        public RuntimeCoherentSampleLease Values;
+        public RuntimeCoherentSampleInputProofSet Inputs;
+        public bool Accepted;
+
+        public RuntimeCoherentSampleReceivedEntry(RuntimeTemporalHistoryBudget budget, RuntimeCoherentSampleAssemblyLease assembly, double firstSeen, long charge)
+        {
+            _budget = budget; _charge = charge; Assembly = assembly; FirstSeen = firstSeen; Sample = assembly.Sample; ManifestHash = assembly.ManifestHash;
+        }
+
+        public bool ReserveProofs(RuntimeCoherentSampleInputProofSet inputs)
+        {
+            if (!_budget.TryReserve(inputs.EstimatedBytes))
+                return false;
+            _charge += inputs.EstimatedBytes;
+            Inputs = inputs;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            Assembly?.Dispose(); Assembly = null;
+            Values?.Dispose(); Values = null;
+            Inputs = null;
+            _budget.Release(_charge); _charge = 0;
+        }
+    }
+
+    /// <summary>One scene subscription. Decoding accepts a confirmed root; only a successful common K1 publication attests application.</summary>
+    public class RuntimeCoherentSampleReceiver : IDisposable
+    {
+        public const long OWNER_BYTES = 768;
+        public const long ENTRY_BYTES = 512;
+        private readonly RuntimeCoherentSampleCache _cache;
+        private readonly RuntimeCoherentSampleCodec _codec;
+        private readonly RuntimeCoherentSampleAssembler _assembler;
+        private readonly RuntimeCoherentSampleAssemblyLimits _limits;
+        private readonly Dictionary<ulong, RuntimeCoherentSampleReceivedEntry> _entries = new();
+        private readonly List<RuntimeTickInputOutbox> _inputs = new();
+        private readonly Func<RuntimeCoherentSampleManifest, RuntimeTemporalHistoryResult> _validateDecodeDependencies;
+        private Func<bool> _protocolOwner;
+        private RuntimeCoherentSampleReceivedEntry _latest;
+        private RuntimeCoherentSampleInputProofSet _appliedInputs;
+        private bool _busy;
+        private bool _checkingOwner;
+        private bool _reserved;
+        public readonly RuntimeCoherentTemporalBinding Binding;
+        public readonly IReadOnlyList<RuntimeTickInputOutbox> Inputs;
+        public RuntimeCoherentStreamIdentity Stream => Binding.Stream;
+        public RuntimeCoherentSampleProfile Profile => Binding.Profile;
+        public bool IsDisposed { get; private set; }
+        public bool HasAdmittedSamples { get; private set; }
+        public bool NeedsReconciliation { get; private set; }
+        public RuntimeCoherentSampleIdentity AppliedSample { get; private set; }
+        public RuntimeCoherentSampleBoundary AppliedBoundary { get; private set; }
+        public RuntimeTemporalHeadStamp AppliedHead { get; private set; }
+        public RuntimeCoherentSampleReceiveResult LastReceive { get; private set; }
+        public int RetainedCount => _entries.Count;
+        public event Action<RuntimeCoherentDecodedProof> DecodedProof;
+        public event Action<RuntimeCoherentAppliedProof> AppliedProof;
+        public event Action ReconciliationRequested;
+        public event Action Retired;
+
+        /// <summary>Binding belongs to this receiver; State, cache and outboxes remain domain/coordinator owned. Dependency callbacks must validate exact historical versions.</summary>
+        public RuntimeCoherentSampleReceiver(RuntimeCoherentTemporalBinding binding, RuntimeCoherentSampleCache cache, RuntimeCoherentSampleProfileRegistry profiles, RuntimeCoherentSampleAssemblyLimits assemblyLimits, Func<RuntimeCoherentSampleManifest, RuntimeTemporalHistoryResult> validateDecodeDependencies)
+        {
+            Binding = binding ?? throw new ArgumentNullException(nameof(binding));
+            _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+            _validateDecodeDependencies = validateDecodeDependencies ?? throw new ArgumentNullException(nameof(validateDecodeDependencies));
+            if (binding.IsDisposed || cache.IsDisposed || !cache.Stream.Equals(binding.Stream) || cache.Profile.ProfileHash != binding.Profile.ProfileHash || !ReferenceEquals(cache.Codecs, binding.State.Codecs) || !ReferenceEquals(cache.Budget, binding.State.Budget) || !assemblyLimits.IsValid)
+                throw new ArgumentException("A receiver requires its exact temporal cohort, schema, cache and bounded assembler policy.");
+            _limits = assemblyLimits;
+            Inputs = _inputs.AsReadOnly();
+            _codec = new RuntimeCoherentSampleCodec(cache.Codecs, profiles, cache);
+            if (!cache.Budget.TryReserve(OWNER_BYTES))
+                throw new InvalidOperationException("The temporal budget cannot retain this receiver owner.");
+            try { _assembler = new RuntimeCoherentSampleAssembler(Stream, cache.Budget, assemblyLimits); _reserved = true; }
+            catch { cache.Budget.Release(OWNER_BYTES); throw; }
+        }
+
+        public bool RegisterInput(RuntimeTickInputOutbox outbox)
+        {
+            if (IsDisposed || _busy || _protocolOwner != null || HasAdmittedSamples || outbox == null || !outbox.IsActive || outbox.Binding.SessionId != Stream.SessionId || _inputs.Count >= RuntimeCoherentSampleInputProofCodec.MAX_BINDINGS || _inputs.Any(value => value.Binding.Equals(outbox.Binding)))
+                return false;
+            if (!_cache.Budget.TryReserve(64))
+                return false;
+            _inputs.Add(outbox);
+            outbox.ReceiptReceived += OnReceipt;
+            outbox.Retired += OnInputRetired;
+            return true;
+        }
+
+        public bool BindProtocolOwner(Func<bool> isCurrent)
+        {
+            if (IsDisposed || _busy || _protocolOwner != null || HasAdmittedSamples || isCurrent == null)
+                return false;
+            _protocolOwner = isCurrent;
+            return true;
+        }
+
+        public RuntimeCoherentSampleReceiveResult Receive(RuntimeCoherentSampleFragment fragment, double now)
+        {
+            if (!Current())
+                return Result(RuntimeCoherentSampleReceiveCode.StaleOwner, fragment?.Sample ?? default);
+            if (_busy)
+                return Result(RuntimeCoherentSampleReceiveCode.Busy, fragment?.Sample ?? default);
+            _busy = true;
+            try
+            {
+                var code = _assembler.Receive(fragment, now, out var completed);
+                if (code == RuntimeCoherentSampleAssemblyResult.Duplicate && _entries.TryGetValue(fragment.Sample.Sequence, out var previous) && previous.Accepted)
+                {
+                    NotifyDecoded(previous);
+                    return Result(RuntimeCoherentSampleReceiveCode.Duplicate, fragment.Sample);
+                }
+                if (code != RuntimeCoherentSampleAssemblyResult.Complete)
+                    return Result(MapAssembly(code), fragment.Sample);
+                if (_entries.Count >= _limits.MaxTrackedSamples || _entries.Values.Count(value => !value.Accepted) >= _limits.MaxPendingSamples || !_cache.Budget.TryReserve(ENTRY_BYTES))
+                {
+                    completed.Dispose();
+                    return Result(RuntimeCoherentSampleReceiveCode.BudgetExceeded, fragment.Sample);
+                }
+                var entry = new RuntimeCoherentSampleReceivedEntry(_cache.Budget, completed, completed.FirstSeen, ENTRY_BYTES);
+                _entries.Add(entry.Sample.Sequence, entry);
+                HasAdmittedSamples = true;
+                return Process(entry);
+            }
+            finally { _busy = false; }
+        }
+
+        /// <summary>Explicit dependency/baseline retry; original first-seen deadline never moves. No automatic keyframe/reset policy is hidden here.</summary>
+        public int RetryPending(double now)
+        {
+            if (!Current() || _busy)
+                return 0;
+            _busy = true;
+            var accepted = 0;
+            try
+            {
+                _assembler.Expire(now);
+                foreach (var entry in _entries.Values.Where(value => !value.Accepted).OrderBy(value => value.Sample.Sequence).ToArray())
+                {
+                    if (!Current())
+                        break;
+                    if (now - entry.FirstSeen >= _limits.TimeoutSeconds)
+                    {
+                        Remove(entry); Result(RuntimeCoherentSampleReceiveCode.Expired, entry.Sample);
+                        continue;
+                    }
+                    if (Process(entry).Code == RuntimeCoherentSampleReceiveCode.Decoded)
+                        accepted++;
+                }
+                return accepted;
+            }
+            finally { _busy = false; }
+        }
+
+        /// <summary>Synchronous replay only. Native jobs/readiness are completed before this operation; domain callbacks never resend inputs or publish effects.</summary>
+        public RuntimeTemporalHistoryResult TryApplyLatest(ulong targetBoundary, Func<RuntimeTemporalWorkspace, RuntimeCoherentSampleInputProofSet, RuntimeTemporalHistoryResult> replay, Func<RuntimeTemporalHistoryResult> completeParticipants = null, Func<RuntimeCoherentSampleManifest, RuntimeTemporalHistoryResult> validateApplyDependencies = null)
+        {
+            if (!Current())
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            if (_busy)
+                return RuntimeTemporalHistoryResult.Busy;
+            if (_latest == null || !_latest.Accepted)
+                return RuntimeTemporalHistoryResult.HistoryUnavailable;
+            if (!Binding.State.Confirmed.Equals(Binding.AcceptedConfirmed))
+                return RuntimeTemporalHistoryResult.BaselineMismatch;
+            if (replay == null)
+                throw new ArgumentNullException(nameof(replay));
+            if (targetBoundary < _latest.Values.Frame.Manifest.Boundary.CompletedTick)
+                return RuntimeTemporalHistoryResult.BaselineMismatch;
+            _busy = true;
+            var releases = new List<RuntimeTickInputAppliedRelease>(_inputs.Count);
+            try
+            {
+                var entry = _latest;
+                var anchor = Binding.AcceptedConfirmed;
+                var manifest = entry.Values.Frame.Manifest;
+                if (validateApplyDependencies == null && manifest.Dependencies.Any(value => value.Stage != RuntimeCoherentDependencyStage.Decode))
+                    return RuntimeTemporalHistoryResult.HistoryUnavailable;
+                if (validateApplyDependencies != null)
+                {
+                    var dependencyResult = validateApplyDependencies(manifest);
+                    var dependencyFence = ApplicationCurrent(entry, anchor);
+                    if (dependencyFence != RuntimeTemporalHistoryResult.Success)
+                        return dependencyFence;
+                    if (dependencyResult != RuntimeTemporalHistoryResult.Success)
+                        return dependencyResult;
+                }
+                var result = PrepareInputs(entry.Inputs, releases);
+                if (result != RuntimeTemporalHistoryResult.Success)
+                    return result;
+                result = ApplicationCurrent(entry, anchor);
+                if (result != RuntimeTemporalHistoryResult.Success)
+                    return result;
+                result = Binding.State.BeginPrediction(anchor, targetBoundary, out var workspace);
+                if (result != RuntimeTemporalHistoryResult.Success)
+                    return result;
+                using (workspace)
+                {
+                    result = replay(workspace, entry.Inputs);
+                    var replayFence = ApplicationCurrent(entry, anchor);
+                    if (replayFence != RuntimeTemporalHistoryResult.Success)
+                        return replayFence;
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
+                    result = workspace.Seal(out var candidate);
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
+                    using (candidate)
+                    {
+                        result = Binding.State.PreparePublication(candidate, entry.Values.Frame.ReferenceMap.Context, out var publication);
+                        if (result != RuntimeTemporalHistoryResult.Success)
+                            return result;
+                        using (publication)
+                        {
+                            result = publication.Commit(() =>
+                            {
+                                var participantFence = ApplicationCurrent(entry, anchor);
+                                if (participantFence != RuntimeTemporalHistoryResult.Success)
+                                    return participantFence;
+                                var completed = completeParticipants?.Invoke() ?? RuntimeTemporalHistoryResult.Success;
+                                participantFence = ApplicationCurrent(entry, anchor);
+                                if (participantFence != RuntimeTemporalHistoryResult.Success)
+                                    return participantFence;
+                                if (completed != RuntimeTemporalHistoryResult.Success)
+                                    return completed;
+                                return releases.All(value => value.Validate()) ? RuntimeTemporalHistoryResult.Success : RuntimeTemporalHistoryResult.StaleBinding;
+                            }, head =>
+                            {
+                                if (ApplicationCurrent(entry, anchor) != RuntimeTemporalHistoryResult.Success || !head.Anchor.Equals(anchor))
+                                    return;
+                                foreach (var release in releases)
+                                {
+                                    release.Commit();
+                                }
+                                AppliedSample = manifest.Sample; AppliedBoundary = manifest.Boundary; AppliedHead = head;
+                                _appliedInputs = entry.Inputs;
+                                NeedsReconciliation = false;
+                            });
+                        }
+                    }
+                }
+                if (result == RuntimeTemporalHistoryResult.Success && Current() && AppliedSample.Equals(manifest.Sample))
+                    Notify(AppliedProof, new RuntimeCoherentAppliedProof(manifest.Sample, manifest.ManifestHash));
+                return result;
+            }
+            catch (Exception error)
+            {
+                Debug.LogException(error);
+                return Binding.State.Status == RuntimeTemporalStateStatus.RecoveryFailed ? RuntimeTemporalHistoryResult.RecoveryFailed : RuntimeTemporalHistoryResult.InstallFailed;
+            }
+            finally
+            {
+                foreach (var release in releases)
+                {
+                    release.Dispose();
+                }
+                _busy = false;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (IsDisposed)
+                return;
+            IsDisposed = true;
+            foreach (var outbox in _inputs)
+            {
+                outbox.ReceiptReceived -= OnReceipt;
+                outbox.Retired -= OnInputRetired;
+            }
+            _cache.Budget.Release(_inputs.Count * 64L);
+            foreach (var entry in _entries.Values)
+            {
+                entry.Dispose();
+            }
+            _entries.Clear(); _latest = null; _appliedInputs = null;
+            _assembler.Dispose(); Binding.Dispose();
+            if (_reserved)
+            {
+                _cache.Budget.Release(OWNER_BYTES); _reserved = false;
+            }
+            NotifyRetired(Retired);
+            DecodedProof = null; AppliedProof = null; ReconciliationRequested = null; Retired = null;
+        }
+
+        private RuntimeCoherentSampleReceiveResult Process(RuntimeCoherentSampleReceivedEntry entry)
+        {
+            if (!Current())
+                return Result(RuntimeCoherentSampleReceiveCode.StaleOwner, entry.Sample);
+            RuntimeCoherentSampleLease baseline = null;
+            long staging = 0;
+            try
+            {
+                if (entry.Values == null)
+                {
+                    staging = checked(4096L + entry.Assembly.EncodedBytes * 64L);
+                    if (!_cache.Budget.TryReserve(staging))
+                    {
+                        staging = 0;
+                        return Result(RuntimeCoherentSampleReceiveCode.BudgetExceeded, entry.Sample);
+                    }
+                    var encoded = entry.Assembly.CopyPayload();
+                    var header = _codec.ReadHeader(encoded);
+                    if (!header.Sample.Equals(entry.Sample) || header.ManifestHash != entry.ManifestHash)
+                        return Reject(entry, RuntimeCoherentSampleReceiveCode.Conflict);
+                    if (header.SampleBase.Encoding == RuntimeCoherentSampleEncoding.Delta)
+                    {
+                        if (_entries.TryGetValue(header.SampleBase.Sample.Sequence, out var owned) && owned.Accepted && owned.ManifestHash == header.SampleBase.ManifestHash)
+                        {
+                            var pin = owned.Values.TryRetain(out baseline);
+                            if (pin != RuntimeTemporalHistoryResult.Success)
+                                return Result(MapHistory(pin), entry.Sample);
+                        }
+                        else
+                            return Result(RuntimeCoherentSampleReceiveCode.MissingBase, entry.Sample);
+                    }
+                    var manifest = _codec.ReadManifest(encoded, baseline);
+                    var inputs = _codec.ReadInputProofs(encoded);
+                    if (inputs == null || !inputs.Matches(manifest))
+                        return Reject(entry, RuntimeCoherentSampleReceiveCode.InvalidSample);
+                    var validation = ValidateInputs(inputs);
+                    if (validation != RuntimeTemporalHistoryResult.Success)
+                        return validation == RuntimeTemporalHistoryResult.Busy ? Result(RuntimeCoherentSampleReceiveCode.Busy, entry.Sample) : Reject(entry, MapHistory(validation));
+                    var dependency = _validateDecodeDependencies(manifest);
+                    if (!Current())
+                        return Result(RuntimeCoherentSampleReceiveCode.StaleOwner, entry.Sample);
+                    if (dependency != RuntimeTemporalHistoryResult.Success)
+                        return Result(MapHistory(dependency), entry.Sample);
+                    var epochs = new RuntimeCoherentStoreEpoch[Binding.State.StoreCount];
+                    for (var i = 0; i < epochs.Length; i++)
+                    {
+                        var selection = Binding.State.StoreAt(i);
+                        epochs[i] = new RuntimeCoherentStoreEpoch(new NetStoreRef(selection.Store.Id, selection.StoreGeneration), selection.Epoch);
+                    }
+                    var references = new RuntimeCoherentSampleReferenceMap(epochs, manifest.Objects, manifest.Dependencies);
+                    var decoded = _codec.Decode(encoded, references, baseline, out var values);
+                    if (!Current() || !_entries.TryGetValue(entry.Sample.Sequence, out var current) || !ReferenceEquals(current, entry))
+                    {
+                        values?.Dispose();
+                        return Result(RuntimeCoherentSampleReceiveCode.StaleOwner, entry.Sample);
+                    }
+                    if (decoded != RuntimeTemporalHistoryResult.Success)
+                        return Result(MapHistory(decoded), entry.Sample);
+                    if (!entry.ReserveProofs(inputs))
+                    {
+                        values.Dispose();
+                        return Result(RuntimeCoherentSampleReceiveCode.BudgetExceeded, entry.Sample);
+                    }
+                    entry.Values = values;
+                    entry.Assembly.Dispose(); entry.Assembly = null;
+                }
+                var pendingProofs = ValidateInputs(entry.Inputs);
+                if (pendingProofs != RuntimeTemporalHistoryResult.Success)
+                    return pendingProofs == RuntimeTemporalHistoryResult.Busy ? Result(RuntimeCoherentSampleReceiveCode.Busy, entry.Sample) : Reject(entry, MapHistory(pendingProofs));
+                var committed = Binding.TryCommitConfirmed(entry.Values, out _, CurrentResult);
+                if (!Current())
+                    return Result(RuntimeCoherentSampleReceiveCode.StaleOwner, entry.Sample);
+                if (committed != RuntimeTemporalHistoryResult.Success)
+                    return Result(MapHistory(committed), entry.Sample);
+                entry.Accepted = true;
+                if (Binding.AcceptedSample.Equals(entry.Sample))
+                {
+                    _latest = entry;
+                    NeedsReconciliation = true;
+                }
+                NotifyDecoded(entry);
+                if (Current() && NeedsReconciliation)
+                    Notify(ReconciliationRequested);
+                return Result(RuntimeCoherentSampleReceiveCode.Decoded, entry.Sample);
+            }
+            catch (Exception error) when (error is FormatException || error is ArgumentException || error is InvalidOperationException || error is KeyNotFoundException || error is OverflowException)
+            {
+                return Reject(entry, RuntimeCoherentSampleReceiveCode.InvalidSample, error.Message);
+            }
+            finally
+            {
+                baseline?.Dispose();
+                if (staging != 0)
+                    _cache.Budget.Release(staging);
+            }
+        }
+
+        private RuntimeTemporalHistoryResult ValidateInputs(RuntimeCoherentSampleInputProofSet inputs)
+        {
+            var releases = new List<RuntimeTickInputAppliedRelease>(_inputs.Count);
+            try { return PrepareInputs(inputs, releases); }
+            finally
+            {
+                foreach (var release in releases)
+                {
+                    release.Dispose();
+                }
+            }
+        }
+
+        private RuntimeTemporalHistoryResult PrepareInputs(RuntimeCoherentSampleInputProofSet inputs, List<RuntimeTickInputAppliedRelease> releases)
+        {
+            if (inputs.Proofs.Count != _inputs.Count)
+                return RuntimeTemporalHistoryResult.SchemaMismatch;
+            foreach (var outbox in _inputs)
+            {
+                if (!inputs.TryGet(outbox.Binding, out var proof))
+                    return RuntimeTemporalHistoryResult.StaleBinding;
+                var result = outbox.TryPrepareApplied(proof, out var release);
+                if (result != RuntimeTemporalHistoryResult.Success)
+                    return result;
+                releases.Add(release);
+            }
+            return CurrentResult();
+        }
+
+        private void OnReceipt(RuntimeTickInputReceiptEnvelope receipt)
+        {
+            if (!Current() || receipt.Receipt.Accepted || _appliedInputs != null && _appliedInputs.TryGet(receipt.Unit.Binding, out var proof) && proof.Covers(receipt.Unit))
+                return;
+            NeedsReconciliation = true;
+            Notify(ReconciliationRequested);
+        }
+
+        private void OnInputRetired() => Dispose();
+        private RuntimeTemporalHistoryResult ApplicationCurrent(RuntimeCoherentSampleReceivedEntry entry, RuntimeTemporalConfirmedHandle anchor)
+        {
+            if (!Current())
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            return ReferenceEquals(_latest, entry) && Binding.AcceptedSample.Equals(entry.Sample) && Binding.AcceptedConfirmed.Equals(anchor) && Binding.State.Confirmed.Equals(anchor) ? RuntimeTemporalHistoryResult.Success : RuntimeTemporalHistoryResult.BaselineMismatch;
+        }
+
+        private RuntimeTemporalHistoryResult CurrentResult() => Current() ? RuntimeTemporalHistoryResult.Success : RuntimeTemporalHistoryResult.StaleOwner;
+        private bool Current()
+        {
+            if (_checkingOwner || IsDisposed || Binding.IsDisposed || Binding.State.IsDisposed || _cache.IsDisposed || _inputs.Any(value => !value.IsActive))
+                return false;
+            _checkingOwner = true;
+            try
+            {
+                var protocolCurrent = _protocolOwner?.Invoke() ?? true;
+                return protocolCurrent && !IsDisposed && !Binding.IsDisposed && !Binding.State.IsDisposed && !_cache.IsDisposed && _inputs.All(value => value.IsActive);
+            }
+            catch (Exception error) { Debug.LogException(error); return false; }
+            finally { _checkingOwner = false; }
+        }
+        private RuntimeCoherentSampleReceiveResult Result(RuntimeCoherentSampleReceiveCode code, RuntimeCoherentSampleIdentity sample, string detail = "") { LastReceive = new RuntimeCoherentSampleReceiveResult(code, sample, detail); return LastReceive; }
+        private RuntimeCoherentSampleReceiveResult Reject(RuntimeCoherentSampleReceivedEntry entry, RuntimeCoherentSampleReceiveCode code, string detail = "") { Remove(entry); return Result(code, entry.Sample, detail); }
+        private void Remove(RuntimeCoherentSampleReceivedEntry entry) { _entries.Remove(entry.Sample.Sequence); entry.Dispose(); }
+        private void NotifyDecoded(RuntimeCoherentSampleReceivedEntry entry) { if (Current()) Notify(DecodedProof, new RuntimeCoherentDecodedProof(entry.Sample, entry.ManifestHash)); }
+        private void Notify<T>(Action<T> notification, T value)
+        {
+            if (notification == null)
+                return;
+            foreach (Action<T> callback in notification.GetInvocationList())
+            {
+                if (!Current())
+                    break;
+                try { callback(value); } catch (Exception error) { Debug.LogException(error); }
+            }
+        }
+
+        private void Notify(Action notification)
+        {
+            if (notification == null)
+                return;
+            foreach (Action callback in notification.GetInvocationList())
+            {
+                if (!Current())
+                    break;
+                try { callback(); } catch (Exception error) { Debug.LogException(error); }
+            }
+        }
+
+        private static void NotifyRetired(Action notification)
+        {
+            if (notification == null)
+                return;
+            foreach (Action callback in notification.GetInvocationList())
+            {
+                try { callback(); } catch (Exception error) { Debug.LogException(error); }
+            }
+        }
+
+        private static RuntimeCoherentSampleReceiveCode MapHistory(RuntimeTemporalHistoryResult value) => value switch
+        {
+            RuntimeTemporalHistoryResult.Success => RuntimeCoherentSampleReceiveCode.Decoded,
+            RuntimeTemporalHistoryResult.BudgetExceeded => RuntimeCoherentSampleReceiveCode.BudgetExceeded,
+            RuntimeTemporalHistoryResult.LeaseLimitExceeded => RuntimeCoherentSampleReceiveCode.LeaseLimitExceeded,
+            RuntimeTemporalHistoryResult.HistoryUnavailable => RuntimeCoherentSampleReceiveCode.MissingDependencies,
+            RuntimeTemporalHistoryResult.Busy => RuntimeCoherentSampleReceiveCode.Busy,
+            RuntimeTemporalHistoryResult.RecoveryFailed => RuntimeCoherentSampleReceiveCode.RecoveryRequired,
+            RuntimeTemporalHistoryResult.StaleOwner => RuntimeCoherentSampleReceiveCode.StaleOwner,
+            RuntimeTemporalHistoryResult.StaleBinding => RuntimeCoherentSampleReceiveCode.StaleStream,
+            _ => RuntimeCoherentSampleReceiveCode.InvalidSample,
+        };
+
+        private static RuntimeCoherentSampleReceiveCode MapAssembly(RuntimeCoherentSampleAssemblyResult value) => value switch
+        {
+            RuntimeCoherentSampleAssemblyResult.Staged => RuntimeCoherentSampleReceiveCode.Staged,
+            RuntimeCoherentSampleAssemblyResult.Duplicate => RuntimeCoherentSampleReceiveCode.Duplicate,
+            RuntimeCoherentSampleAssemblyResult.Expired => RuntimeCoherentSampleReceiveCode.Expired,
+            RuntimeCoherentSampleAssemblyResult.Conflict => RuntimeCoherentSampleReceiveCode.Conflict,
+            RuntimeCoherentSampleAssemblyResult.BudgetExceeded => RuntimeCoherentSampleReceiveCode.BudgetExceeded,
+            RuntimeCoherentSampleAssemblyResult.LeaseLimitExceeded => RuntimeCoherentSampleReceiveCode.LeaseLimitExceeded,
+            _ => RuntimeCoherentSampleReceiveCode.StaleStream,
+        };
+    }
+}

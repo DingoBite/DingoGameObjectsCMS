@@ -60,6 +60,13 @@ never a sequence of intermediate component installations. The guard stays
 closed through the notification boundary. A no-op may still advance the local
 head stamp/boundary without a component dirty notification.
 
+The optional `headCommitted` callback runs after actual head ownership transfer
+and all Store version advances, before Store observers or `PublicationCompleted`.
+Protocol owners use this narrow boundary for already-prepared applied/input
+metadata. It must not start another publication or perform fallible native work;
+that work belongs in `completeParticipants` before commit. A callback exception
+is reported but cannot undo the committed head or prevent the observer pass.
+
 The notification pass has one transient publication owner per Store, including
 disjoint selections. Another owner's nested preparation returns `Busy` without
 consuming its candidate or operation ID. An already prepared plan checks the

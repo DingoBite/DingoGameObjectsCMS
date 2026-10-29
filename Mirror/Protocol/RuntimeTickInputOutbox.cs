@@ -4,6 +4,7 @@ using System.Linq;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using UnityEngine;
 
 namespace DingoGameObjectsCMS.Mirror.Protocol
@@ -55,6 +56,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private ulong _lastOrigin, _lastUnit, _lastPacket, _lastRequired, _retiredThrough;
         private long _retainedBytes;
         private bool _busy, _preferFresh = true;
+        private RuntimeTickInputAppliedRelease _preparedRelease;
+        private RuntimeTickInputOutboxUnit[] _preparedUnits;
+        private long _preparedBytes;
         public readonly RuntimeCommandSchemaRegistry Schema;
         public readonly RuntimeTickInputBindingIdentity Binding;
         public readonly uint CommandTypeId;
@@ -294,29 +298,118 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         /// <summary>The caller attests this proof's sample was applied. This hook performs no ingest, replay or prediction publication.</summary>
         public bool ReleaseApplied(RuntimeTickInputConsumptionProof proof)
         {
-            if (!IsActive || _busy || proof == null || !proof.Binding.Equals(Binding) || proof.CoveredThrough > _lastUnit || proof.SparseStatuses.Count > _limits.MaxRetainedUnits || proof.SparseStatuses.Any(value => value.Unit.Sequence > _lastUnit))
+            if (TryPrepareApplied(proof, out var prepared) != RuntimeTemporalHistoryResult.Success)
                 return false;
-            var covered = _units.Values.Where(value => proof.Covers(value.Wire.Descriptor.Unit)).ToArray();
-            if (covered.Any(value => !value.Sent || proof.TryGetSparseStatus(value.Wire.Descriptor.Unit, out var status) && (value.Receipt != null && !ReceiptMatchesStatus(value.Receipt.Receipt, status) || value.AppliedStatus.HasValue && !SameStatus(value.AppliedStatus.Value, status))))
-                return false;
-            foreach (var unit in covered)
+            prepared.Commit();
+            return true;
+        }
+
+        /// <summary>Freezes this outbox until publication commits or cancels. Preparing does not remove prediction or release original values.</summary>
+        public RuntimeTemporalHistoryResult TryPrepareApplied(RuntimeTickInputConsumptionProof proof, out RuntimeTickInputAppliedRelease prepared)
+        {
+            prepared = null;
+            if (!IsActive)
+                return RuntimeTemporalHistoryResult.StaleOwner;
+            if (_busy)
+                return RuntimeTemporalHistoryResult.Busy;
+            if (!ValidProof(proof))
+                return RuntimeTemporalHistoryResult.BaselineMismatch;
+            var count = 0;
+            foreach (var value in _units.Values)
+            {
+                if (proof.Covers(value.Wire.Descriptor.Unit))
+                    count++;
+            }
+            var bytes = 256L + count * 16L;
+            if (bytes > _limits.MaxRetainedBytes - _retainedBytes)
+                return RuntimeTemporalHistoryResult.BudgetExceeded;
+            _preparedUnits = _units.Values.Where(value => proof.Covers(value.Wire.Descriptor.Unit)).ToArray();
+            _preparedRelease = new RuntimeTickInputAppliedRelease(this, proof);
+            _preparedBytes = bytes;
+            _retainedBytes += bytes;
+            _busy = true;
+            prepared = _preparedRelease;
+            return RuntimeTemporalHistoryResult.Success;
+        }
+
+        public bool IsPreparedCurrent(RuntimeTickInputAppliedRelease prepared) => IsActive && _busy && ReferenceEquals(_preparedRelease, prepared);
+
+        public void CommitPrepared(RuntimeTickInputAppliedRelease prepared)
+        {
+            if (!IsPreparedCurrent(prepared))
+            {
+                ReleasePrepared(prepared);
+                return;
+            }
+            foreach (var unit in _preparedUnits)
             {
                 unit.Applied = true;
                 unit.Owned = true;
                 StopRepair(unit);
-                if (proof.TryGetSparseStatus(unit.Wire.Descriptor.Unit, out var status))
+                if (prepared.Proof.TryGetSparseStatus(unit.Wire.Descriptor.Unit, out var status))
                     unit.AppliedStatus = status;
             }
             foreach (var origin in _origins.Values)
             {
-                if (origin.Payload != null && origin.Units.All(value => !_units.TryGetValue(value.Descriptor.Unit.Sequence, out var unit) || unit.Applied))
+                var allApplied = true;
+                foreach (var wire in origin.Units)
+                {
+                    if (_units.TryGetValue(wire.Descriptor.Unit.Sequence, out var unit) && !unit.Applied)
+                    {
+                        allApplied = false;
+                        break;
+                    }
+                }
+                if (origin.Payload != null && allApplied)
                 {
                     _retainedBytes -= origin.Payload.Length;
                     origin.Payload = null;
                 }
             }
             TrimCompleted();
-            return true;
+            ReleasePrepared(prepared);
+        }
+
+        public void ReleasePrepared(RuntimeTickInputAppliedRelease prepared)
+        {
+            if (!ReferenceEquals(_preparedRelease, prepared))
+                return;
+            _preparedRelease = null;
+            _preparedUnits = null;
+            _retainedBytes -= _preparedBytes;
+            _preparedBytes = 0;
+            _busy = false;
+        }
+
+        public bool TryReadReplay<T>(RuntimeTickInputOriginIdentity identity, RuntimePatchCodecContext historicalContext, out RuntimeTickInputReplayOrigin<T> replay, RuntimeTickInputConsumptionProof anchorProof = null) where T : GameRuntimeComponent, ICommandLogic
+        {
+            replay = null;
+            if (_preparedRelease != null)
+            {
+                if (anchorProof != null && !string.Equals(anchorProof.ProofHash, _preparedRelease.Proof.ProofHash, StringComparison.Ordinal))
+                    return false;
+                anchorProof = _preparedRelease.Proof;
+            }
+            if (!IsActive || historicalContext == null || typeof(T) != _componentType || !identity.Binding.Equals(Binding) || !_origins.TryGetValue(identity.Sequence, out var origin) || origin.Payload == null || anchorProof != null && !ValidProof(anchorProof) || _busy && _preparedRelease == null)
+                return false;
+            var units = origin.Units.Select(value => _units.TryGetValue(value.Descriptor.Unit.Sequence, out var unit) ? unit : null).Where(value => value != null && !value.Applied && (value.Receipt == null || value.Receipt.Receipt.Accepted) && (anchorProof == null || !anchorProof.Covers(value.Wire.Descriptor.Unit))).ToArray();
+            if (units.Length == 0)
+                return false;
+            var held = _preparedRelease;
+            _busy = true;
+            try
+            {
+                var component = Schema.Decode(CommandTypeId, origin.Payload, historicalContext).Get<T>();
+                if (!IsActive || !ReferenceEquals(held, _preparedRelease))
+                    return false;
+                replay = new RuntimeTickInputReplayOrigin<T>(identity, origin.ClientTick, units[0].CapturedAtSeconds, component, units.Select(value => value.Wire.Descriptor).ToArray());
+                return true;
+            }
+            finally
+            {
+                if (held == null)
+                    _busy = false;
+            }
         }
 
         public bool TryReadOrigin(RuntimeTickInputOriginIdentity identity, out RuntimeTickInputOriginBundle origin)
@@ -342,6 +435,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (IsRetired)
                 return;
             State = RuntimeTickInputOutboxState.Retired;
+            _preparedRelease?.Dispose();
             _units.Clear();
             _origins.Clear();
             _latestContinuous.Clear();
@@ -400,6 +494,12 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         }
 
         private static bool ValidTime(double value) => !double.IsNaN(value) && !double.IsInfinity(value) && value >= 0;
+        private bool ValidProof(RuntimeTickInputConsumptionProof proof)
+        {
+            if (proof == null || !proof.Binding.Equals(Binding) || proof.CoveredThrough > _lastUnit || proof.SparseStatuses.Count > _limits.MaxRetainedUnits || proof.SparseStatuses.Any(value => value.Unit.Sequence > _lastUnit))
+                return false;
+            return !_units.Values.Any(value => proof.Covers(value.Wire.Descriptor.Unit) && (!value.Sent || proof.TryGetSparseStatus(value.Wire.Descriptor.Unit, out var status) && (value.Receipt != null && !ReceiptMatchesStatus(value.Receipt.Receipt, status) || value.AppliedStatus.HasValue && !SameStatus(value.AppliedStatus.Value, status))));
+        }
         private static bool ReceiptMatchesStatus(RuntimeInputReceipt receipt, RuntimeTickInputUnitConsumption status) => receipt.Accepted ? status.Disposition == RuntimeTickInputUnitDisposition.Consumed : status.Disposition == RuntimeTickInputUnitDisposition.Rejected && receipt.RejectCode == status.RejectCode;
         private static bool SameStatus(RuntimeTickInputUnitConsumption first, RuntimeTickInputUnitConsumption second) => first.Disposition == second.Disposition && first.RejectCode == second.RejectCode && first.Assignment.Unit.Equals(second.Assignment.Unit) && first.Assignment.ClockId == second.Assignment.ClockId && first.Assignment.ClockIncarnation == second.Assignment.ClockIncarnation && first.Assignment.ConfigurationVersion == second.Assignment.ConfigurationVersion && first.Assignment.ServerTick == second.Assignment.ServerTick;
     }

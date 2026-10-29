@@ -75,7 +75,9 @@ namespace DingoGameObjectsCMS.Mirror
                     SendSessionCommand,
                     RuntimeCommandTransportBudget.Fits,
                     SendTickInput,
-                    RuntimeTickInputTransportBudget.Fits),
+                    RuntimeTickInputTransportBudget.Fits,
+                    SendCoherentDecoded,
+                    SendCoherentApplied),
                 clientNonce);
 
             NetworkClient.RegisterHandler<RtSessionManifest>(OnManifest);
@@ -90,6 +92,8 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.RegisterHandler<RtTickInputOwnership>(OnTickInputOwnership);
             NetworkClient.RegisterHandler<RtTickInputReceipt>(OnTickInputReceipt);
             NetworkClient.RegisterHandler<RtTickInputRetired>(OnTickInputRetired);
+            NetworkClient.RegisterHandler<RtCoherentSampleFragment>(OnCoherentSampleFragment);
+            NetworkClient.RegisterHandler<RtCoherentSampleRetired>(OnCoherentSampleRetired);
             NetworkClient.RegisterHandler<RtStateStreamFrame>(OnStateStream);
             NetworkClient.RegisterHandler<RtCommandJournalBatch>(
                 OnJournalBatch);
@@ -117,6 +121,11 @@ namespace DingoGameObjectsCMS.Mirror
         public bool RegisterTickInputOutbox(RuntimeTickInputOutbox outbox) => _coordinator.RegisterTickInputOutbox(outbox);
         public RuntimeTickInputOutbox CreateTickInputOutbox<T>(RuntimeTickInputBindingIdentity binding, RuntimeTickInputOutboxLimits limits) where T : GameRuntimeComponent, ICommandLogic => _coordinator.CreateTickInputOutbox<T>(binding, limits);
         public int SendTickInputs(double nowSeconds) => _coordinator.SendTickInputs(nowSeconds);
+        public bool RegisterCoherentSampleReceiver(RuntimeCoherentSampleReceiver receiver) => _coordinator.RegisterCoherentSampleReceiver(receiver);
+        public bool RetireCoherentSampleStream(RuntimeCoherentStreamIdentity stream) => _coordinator.RetireCoherentSampleStream(stream);
+        public RuntimeCoherentSampleReceiveResult ReceiveCoherentSampleFragment(RuntimeCoherentSampleFragment fragment, double nowSeconds) => _coordinator.ReceiveCoherentSampleFragment(fragment, nowSeconds);
+        public int MaintainCoherentSamples(double nowSeconds) => _coordinator.MaintainCoherentSamples(nowSeconds);
+        public bool ReceiveCoherentSampleRetired(RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason) => _coordinator.ReceiveCoherentSampleRetired(stream, reason);
         public ulong SendCommand(GameRuntimeCommand command, uint expectedGeneration) => _coordinator.SendCommand(command, expectedGeneration);
         public bool ForgetCommand(ulong sequence) => _coordinator.ForgetCommand(sequence);
 
@@ -147,6 +156,8 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.UnregisterHandler<RtTickInputOwnership>();
             NetworkClient.UnregisterHandler<RtTickInputReceipt>();
             NetworkClient.UnregisterHandler<RtTickInputRetired>();
+            NetworkClient.UnregisterHandler<RtCoherentSampleFragment>();
+            NetworkClient.UnregisterHandler<RtCoherentSampleRetired>();
             NetworkClient.UnregisterHandler<RtStateStreamFrame>();
             NetworkClient.UnregisterHandler<RtCommandJournalBatch>();
             if (_tickScheduled)
@@ -243,6 +254,24 @@ namespace DingoGameObjectsCMS.Mirror
         private void OnTickInputReceipt(RtTickInputReceipt message) => _coordinator.ReceiveTickInputReceipt(message.Value);
         private void OnTickInputRetired(RtTickInputRetired message) => _coordinator.RetireTickInput(message.Binding, message.Reason);
         private static void SendTickInput(RuntimeTickInputPacket packet) => NetworkClient.Send(new RtTickInputPacket { Value = packet }, Channels.Unreliable);
+        private void OnCoherentSampleFragment(RtCoherentSampleFragment message) => _coordinator.ReceiveCoherentSampleFragment(message.Value, NetworkTime.localTime);
+        private void OnCoherentSampleRetired(RtCoherentSampleRetired message) => _coordinator.ReceiveCoherentSampleRetired(message.Stream, message.Reason);
+
+        private static void SendCoherentDecoded(RuntimeCoherentDecodedProof proof)
+        {
+            var message = new RtCoherentSampleDecoded { Value = proof };
+            if (!RuntimeCoherentSampleControlTransportBudget.Fits(message, Channels.Reliable))
+                throw new InvalidOperationException("The active reliable transport cannot contain a coherent decoded proof.");
+            NetworkClient.Send(message, Channels.Reliable);
+        }
+
+        private static void SendCoherentApplied(RuntimeCoherentAppliedProof proof)
+        {
+            var message = new RtCoherentSampleApplied { Value = proof };
+            if (!RuntimeCoherentSampleControlTransportBudget.Fits(message, Channels.Reliable))
+                throw new InvalidOperationException("The active reliable transport cannot contain a coherent applied proof.");
+            NetworkClient.Send(message, Channels.Reliable);
+        }
 
         private void OnInputReceipt(RtInputReceipt message)
         {

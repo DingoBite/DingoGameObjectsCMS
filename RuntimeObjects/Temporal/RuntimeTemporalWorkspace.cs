@@ -185,6 +185,59 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             }
         }
 
+        /// <summary>Imports one authoritative schema slot with its exact incarnation; no local lifetime is allocated.</summary>
+        public RuntimeTemporalHistoryResult ImportComponent(RuntimeTemporalCapturedComponent component)
+        {
+            var result = Enter();
+            if (result != RuntimeTemporalHistoryResult.Success)
+                return result;
+            try
+            {
+                if (Kind != RuntimeTemporalWorkspaceKind.ConfirmedIngest)
+                    return Fail(RuntimeTemporalHistoryResult.StaleOperation);
+                var index = _owner.FindIndex(component.Handle);
+                if (index < 0 || _owner.FindObjectIndex(component.Handle) < 0)
+                    return Fail(RuntimeTemporalHistoryResult.StaleBinding);
+                if (!component.IsPresent)
+                {
+                    RemoveDraft(index);
+                    return RuntimeTemporalHistoryResult.Success;
+                }
+                var values = component.Values;
+                if (component.Incarnation == 0 || !values.IsOwnedBy(_owner.Codecs) || values.ComponentTypeId != component.Handle.ComponentTypeId)
+                    return Fail(RuntimeTemporalHistoryResult.SchemaMismatch);
+                var bytes = values.EstimatedBytes;
+                result = CheckOwner();
+                if (result != RuntimeTemporalHistoryResult.Success)
+                    return result;
+                if (!ReserveTransient(bytes))
+                    return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
+                var copy = values.Copy();
+                result = CheckOwner();
+                if (result != RuntimeTemporalHistoryResult.Success)
+                    return result;
+                var ownedBytes = _owner.BindingAt(index).Codec.EstimateSchemaValueBytes(copy);
+                result = CheckOwner();
+                if (result != RuntimeTemporalHistoryResult.Success)
+                    return result;
+                if (!ResizeTransient(bytes, ownedBytes))
+                    return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
+                ReplaceDraft(index, copy, ownedBytes);
+                _presenceEdits[index] = 1;
+                _incarnations[index] = component.Incarnation;
+                return RuntimeTemporalHistoryResult.Success;
+            }
+            catch
+            {
+                Fail(RuntimeTemporalHistoryResult.StaleOperation);
+                throw;
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
         /// <summary>Assigns an exact historical incarnation and topology without creating a new logical lifetime.</summary>
         public RuntimeTemporalHistoryResult SetObject(RuntimeTemporalObjectHandle handle, RuntimeTemporalCapturedObject definition)
         {
@@ -445,7 +498,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             }
         }
 
-        public RuntimeTemporalHistoryResult CommitConfirmed(out RuntimeTemporalConfirmedHandle accepted)
+        public RuntimeTemporalHistoryResult CommitConfirmed(out RuntimeTemporalConfirmedHandle accepted, Func<RuntimeTemporalHistoryResult> validateCommit = null)
         {
             accepted = default;
             var result = Enter();
@@ -459,6 +512,15 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 result = BuildFrame(out frame);
                 if (result != RuntimeTemporalHistoryResult.Success)
                     return result;
+                if (validateCommit != null)
+                {
+                    result = validateCommit();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return Fail(result);
+                    result = CheckOwner();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
+                }
                 result = _owner.CompleteConfirmed(this, frame, out accepted);
                 if (result != RuntimeTemporalHistoryResult.Success)
                     return Fail(result);

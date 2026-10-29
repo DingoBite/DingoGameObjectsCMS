@@ -253,6 +253,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (!string.Equals(descriptor.CoherentSampleCatalogHash ?? string.Empty, coherentHash, StringComparison.Ordinal))
                 throw new InvalidOperationException("Protocol descriptor does not match the sealed coherent sample catalog.");
             CoherentSampleProfiles.ValidateComponentSchema(patchCodecs);
+            if ((descriptor.SupportedFeatures & RuntimeProtocolFeatures.CoherentSamples) != 0 && CoherentSampleProfiles.Count == 0)
+                throw new InvalidOperationException("Coherent Samples capability requires a negotiated sample profile catalog.");
             if (inputs != null && (manifestTemplate == null || inputSchema == null))
                 throw new InvalidOperationException("Input processing requires an authoritative protocol context and an input schema.");
             if (inputs != null && (!string.Equals(inputs.Schema.CatalogHash, inputSchema.CatalogHash, StringComparison.Ordinal) || !string.Equals(inputs.Schema.ConsumptionCatalogHash, inputSchema.ConsumptionCatalogHash, StringComparison.Ordinal)))

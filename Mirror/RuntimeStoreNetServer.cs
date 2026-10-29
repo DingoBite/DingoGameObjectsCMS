@@ -70,7 +70,10 @@ namespace DingoGameObjectsCMS.Mirror
                     RuntimeServerCommandTransportBudget.Fits,
                     SendTickInputOwnership,
                     SendTickInputReceipt,
-                    SendTickInputRetired),
+                    SendTickInputRetired,
+                    SendCoherentSampleFragment,
+                    GetCoherentSamplePayloadBytes,
+                    SendCoherentSampleRetired),
                 allocateSessionId: AllocateSessionId);
             _coordinator.ConnectionInvalidated += DisconnectInvalidatedConnection;
 
@@ -84,6 +87,8 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkServer.RegisterHandler<RtCommandEnvelope>(OnCommand, requireAuthentication: true);
             NetworkServer.RegisterHandler<RtInputEnvelope>(OnInput, requireAuthentication: true);
             NetworkServer.RegisterHandler<RtTickInputPacket>(OnTickInput, requireAuthentication: true);
+            NetworkServer.RegisterHandler<RtCoherentSampleDecoded>(OnCoherentSampleDecoded, requireAuthentication: true);
+            NetworkServer.RegisterHandler<RtCoherentSampleApplied>(OnCoherentSampleApplied, requireAuthentication: true);
             _lastStateStreamTickTime = NetworkTime.localTime;
             CoroutineParent.AddLateUpdater(this, TickStateStreams, RuntimeStore.UPDATE_ORDER + 3);
             Trace("Endpoint created; Mirror handlers registered.");
@@ -114,6 +119,9 @@ namespace DingoGameObjectsCMS.Mirror
         }
 
         public bool ForgetInput(ulong sequence) => _coordinator.ForgetInput(sequence);
+        public bool RegisterCoherentSampleSender(int connectionId, RuntimeCoherentSampleSender sender) => _coordinator.RegisterCoherentSampleSender(connectionId, sender);
+        public RuntimeCoherentSampleSendResult SendCoherentSample(RuntimeCoherentSampleSender sender, RuntimeCoherentSampleLease sample, RuntimeCoherentSampleInputProofSet inputs) => _coordinator.SendCoherentSample(sender, sample, inputs);
+        public bool RetireCoherentSampleStream(int connectionId, RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason = RuntimeCoherentSampleRetirementReason.OwnerRetired) => _coordinator.RetireCoherentSampleStream(connectionId, stream, reason);
         public int SendServerCommand(GameRuntimeCommand command, uint expectedGeneration, IReadOnlyList<int> recipients) => _coordinator.SendServerCommand(command, expectedGeneration, recipients);
 
         public RuntimeNetworkTelemetrySnapshot CaptureTelemetry(bool resetWindow = false)
@@ -175,6 +183,8 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkServer.UnregisterHandler<RtCommandEnvelope>();
             NetworkServer.UnregisterHandler<RtInputEnvelope>();
             NetworkServer.UnregisterHandler<RtTickInputPacket>();
+            NetworkServer.UnregisterHandler<RtCoherentSampleDecoded>();
+            NetworkServer.UnregisterHandler<RtCoherentSampleApplied>();
             CoroutineParent.RemoveLateUpdater(this);
             _coordinator.ConnectionInvalidated -= DisconnectInvalidatedConnection;
             _coordinator.Dispose();
@@ -241,6 +251,25 @@ namespace DingoGameObjectsCMS.Mirror
         }
 
         private void OnTickInput(NetworkConnectionToClient connection, RtTickInputPacket message) => _coordinator.ReceiveTickInput(connection.connectionId, message.Value, NetworkTime.localTime);
+        private void OnCoherentSampleDecoded(NetworkConnectionToClient connection, RtCoherentSampleDecoded message) => _coordinator.ReceiveCoherentDecoded(connection.connectionId, message.Value);
+        private void OnCoherentSampleApplied(NetworkConnectionToClient connection, RtCoherentSampleApplied message) => _coordinator.ReceiveCoherentApplied(connection.connectionId, message.Value);
+
+        private static int GetCoherentSamplePayloadBytes(int connectionId) => Transport.active == null ? 0 : RuntimeCoherentSampleTransportBudget.GetPayloadBudget(Transport.active.GetMaxPacketSize(Channels.Unreliable));
+
+        private static void SendCoherentSampleFragment(int connectionId, RuntimeCoherentSampleFragment fragment)
+        {
+            if (Transport.active == null || !RuntimeCoherentSampleTransportBudget.Fits(fragment, Transport.active.GetMaxPacketSize(Channels.Unreliable)))
+                throw new InvalidOperationException("A coherent fragment no longer fits the active unreliable transport budget.");
+            RequireConnection(connectionId).Send(new RtCoherentSampleFragment { Value = fragment }, Channels.Unreliable);
+        }
+
+        private static void SendCoherentSampleRetired(int connectionId, RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason)
+        {
+            var message = new RtCoherentSampleRetired { Stream = stream, Reason = reason };
+            if (!RuntimeCoherentSampleControlTransportBudget.Fits(message, Channels.Reliable))
+                throw new InvalidOperationException("A coherent retirement no longer fits the reliable transport budget.");
+            RequireConnection(connectionId).Send(message, Channels.Reliable);
+        }
 
         private static void SendTickInputOwnership(int connectionId, RuntimeTickInputOwnershipAck ack)
         {

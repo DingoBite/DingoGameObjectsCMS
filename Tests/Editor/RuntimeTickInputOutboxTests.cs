@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using DingoGameObjectsCMS.Mirror.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using NUnit.Framework;
 
@@ -428,6 +429,91 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(box.BuildPacket(0.1).Code, Is.EqualTo(RuntimeTickInputOutboxCode.Retired));
                 Assert.That(box.RetainedBytes, Is.Zero);
             }
+        }
+
+        [Test]
+        public void RejectOneUnitExcludesOnlyThatContributionFromTypedReplay()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var input = box.Submit(Input(31), 100, 1.25, Groups(schema));
+            box.BuildPacket(1.5);
+            var retained = box.RetainedBytes;
+            Assert.That(box.ReceiveReceipt(Receipt(input.Units[1].Unit, RuntimeCommandRejectCode.ValidationFailed)), Is.True);
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.True);
+            Assert.That(replay.Units.Select(value => value.Unit), Is.EqualTo(new[] { input.Units[0].Unit }));
+            Assert.That(replay.ClientTick, Is.EqualTo(100));
+            Assert.That(replay.CapturedAtSeconds, Is.EqualTo(1.25));
+            Assert.That(replay.Component.Transitions.Single().Aim, Is.EqualTo(31));
+            Assert.That(box.RetainedBytes, Is.EqualTo(retained));
+            Assert.That(box.ReceiveReceipt(Receipt(input.Units[0].Unit)), Is.True);
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out _), Is.True, "Successful receipt alone cannot retire the earlier contribution.");
+        }
+
+        [Test]
+        public void PreparedAnchorFiltersMixedOriginWithoutReleasingUntilCommonCommit()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var input = box.Submit(Input(31), 100, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            var consumed = RuntimeTickInputUnitConsumption.Consumed(new RuntimeTickInputServerAssignment(input.Units[0].Unit, 7, 8, 9, 106));
+            var proof = Proof(box.Binding, 0, new[] { consumed });
+            var bytes = box.RetainedBytes;
+            Assert.That(box.TryPrepareApplied(proof, out var prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            Assert.That(prepared.Validate(), Is.True);
+            Assert.That(box.RetainedBytes, Is.GreaterThan(bytes));
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out var replay, proof), Is.True);
+            Assert.That(replay.Units.Single().Unit, Is.EqualTo(input.Units[1].Unit));
+            Assert.That(box.TryReadOrigin(input.Origin, out _), Is.True);
+            prepared.Dispose();
+            Assert.That(box.RetainedBytes, Is.EqualTo(bytes));
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out replay), Is.True);
+            Assert.That(replay.Units.Count, Is.EqualTo(2));
+            Assert.That(box.TryPrepareApplied(proof, out prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            prepared.Commit();
+            prepared.Commit();
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out replay), Is.True);
+            Assert.That(replay.Units.Single().Unit, Is.EqualTo(input.Units[1].Unit));
+            Assert.That(box.RetainedBytes, Is.EqualTo(bytes), "The pending sibling still owns the original typed values.");
+        }
+
+        [Test]
+        public void HeldRetirementFreezesEveryInputMutationAndCancellationRestoresIt()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var input = box.Submit(Input(31), 100, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            var proof = Proof(box.Binding, 2);
+            Assert.That(box.TryPrepareApplied(proof, out var prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            Assert.That(box.Submit(Input(32), 101, 0, Groups(schema)).Code, Is.EqualTo(RuntimeTickInputOutboxCode.Busy));
+            Assert.That(box.BuildPacket(0.2).Code, Is.EqualTo(RuntimeTickInputOutboxCode.Busy));
+            Assert.That(box.ReceiveReceipt(Receipt(input.Units[0].Unit)), Is.False);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 2)), Is.False);
+            Assert.That(box.ReleaseApplied(proof), Is.False);
+            prepared.Dispose();
+            Assert.That(box.ReceiveReceipt(Receipt(input.Units[0].Unit)), Is.True);
+            Assert.That(box.Submit(Input(32), 101, 0, Groups(schema)).Accepted, Is.True);
+        }
+
+        [Test]
+        public void RetiredPreparedOwnerCannotReleaseReplacementInputs()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            var old = Box(schema);
+            var input = old.Submit(Input(31), 100, 0, Groups(schema));
+            old.BuildPacket(0.1);
+            Assert.That(old.TryPrepareApplied(Proof(old.Binding, 2), out var prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            old.Dispose();
+            using var next = Box(schema);
+            var replacement = next.Submit(Input(99), 100, 0, Groups(schema));
+            prepared.Commit();
+            Assert.That(prepared.IsCurrent, Is.False);
+            Assert.That(old.RetainedBytes, Is.Zero);
+            Assert.That(next.TryReadReplay<RuntimeInputConsumptionTestCommand>(replacement.Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.True);
+            Assert.That(replay.Component.Transitions.Single().Aim, Is.EqualTo(99));
+            Assert.That(next.RetainedUnitCount, Is.EqualTo(input.Units.Count));
         }
 
         private RuntimeInputUnitSchema[] Groups(RuntimeCommandSchemaRegistry schema) => schema.GetConsumption(typeof(RuntimeInputConsumptionTestCommand)).Units.ToArray();

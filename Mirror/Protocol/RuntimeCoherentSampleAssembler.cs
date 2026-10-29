@@ -40,6 +40,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimeCoherentSampleIdentity Sample;
         public readonly string ManifestHash;
         public readonly string EncodedHash;
+        public readonly double FirstSeen;
         public bool IsReleased => _encoded == null;
         public int EncodedBytes => RequireEncoded().Length;
 
@@ -50,6 +51,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Sample = entry.Sample;
             ManifestHash = entry.ManifestHash;
             EncodedHash = entry.EncodedHash;
+            FirstSeen = entry.FirstSeen;
             _encoded = entry.Buffer;
         }
 

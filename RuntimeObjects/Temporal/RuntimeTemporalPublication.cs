@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using UnityEngine;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 {
@@ -165,7 +166,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             }
         }
 
-        public RuntimeTemporalHistoryResult Commit(Func<RuntimeTemporalHistoryResult> completeParticipants = null)
+        public RuntimeTemporalHistoryResult Commit(Func<RuntimeTemporalHistoryResult> completeParticipants = null, Action<RuntimeTemporalHeadStamp> headCommitted = null)
         {
             if (_finished || _executing || !_prepared || State != RuntimeTemporalPublicationState.Prepared)
                 return RuntimeTemporalHistoryResult.StaleOperation;
@@ -226,6 +227,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     {
                         notification.Advance();
                     }
+                    try { headCommitted?.Invoke(_owner.Head); }
+                    catch (Exception exception) { Debug.LogException(exception); }
                     foreach (var notification in _notifications)
                     {
                         if (!_owner.CanRestorePublication(this))

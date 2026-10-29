@@ -1,10 +1,10 @@
-# Temporal protocol contracts (K2 phases 1–3)
+# Temporal protocol contracts (K2 phases 1–4)
 
 The temporal protocol extends the existing CMS command codecs and K1 value
 history. Typed tick-input delivery is implemented as an opt-in profile. Coherent
-value capture, exact-base codecs and bounded whole-envelope assembly are available
-as SDK primitives. Live sample admission, temporal ingest, physics drivers and
-native restore belong to later phases. Existing Diggers composition keeps its
+value capture, exact-base codecs, bounded whole-envelope assembly, confirmed ingest
+and guarded head publication are available as SDK owners. Physics drivers and
+native restore belong to K3. Existing Diggers composition keeps its
 reliable input profile.
 
 ## Typed consumption
@@ -64,15 +64,15 @@ These hashes are commitments, not evidence that a consumer has applied values.
 
 Absolute samples have no value base. Delta metadata identifies the exact earlier
 sample and manifest of the same stream lifetime. Phase 3 implements baseline
-retention, exact-base encoding/decoding and fragment completeness. Dependency
-admission and confirmed-state integration remain future protocol-owner work.
+retention, exact-base encoding/decoding and fragment completeness. Phase 4 adds
+explicit dependency admission and independent confirmed-state integration.
 A patch from old B10 must never be applied to current B12
 merely because B12 is the latest confirmed root.
 
 Decoded and applied proofs are separate types. Decoded means a complete canonical
 base was validated and retained. Applied means its consumer finished replay and
 the coherent head publication. Merely constructing either metadata type does
-not perform or certify those operations; the future owners validate their
+not perform or certify those operations; sender/receiver owners validate their
 provenance. Ordinary Input receipts retain their original contract. Receipt,
 transport ownership and sample application do not imply one another.
 
@@ -85,17 +85,17 @@ declarations, incompatible catalogs and unmet peer requirements fail before
 session readiness. Null/empty new catalog means no corresponding declarations;
 registered non-empty catalogs must exactly match the actual sealed registries.
 
-`RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES` remains `TickInput` in phase 3.
-Local server templates and client expectations reject advertised unimplemented
-delivery features. Pure compatibility validation can describe future mutually
-supported features; that does not enable their runtime owners. Registering
+`RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES` includes `TickInput` and
+`CoherentSamples` after phase 4. Local server templates and client expectations
+reject advertised unknown delivery features. Registering
 metadata alone never changes reliable digging or existing hot-stream behavior.
 
 An authoritative TickInput capability requires an installed
 `RuntimeTickInputServerCoordinator` with exactly the same sealed command and
 consumption catalogs. Both peers must advertise support before any tick data is
 admitted. A client capability also requires packet output and a real transport
-budget. CoherentSamples remains gated as unimplemented.
+budget. CoherentSamples requires an exact sealed profile catalog and the
+decoded/applied/retirement outputs. Both peers must negotiate the capability.
 
 ## Tick Input delivery and ownership
 
@@ -156,13 +156,14 @@ explicitly rather than relying on unreliable fragmentation.
 may complete out of order and have a cumulative prefix below their own sequence.
 A reject completes only its exact unit and never confirms an unfinished lower
 unit. Ordinary reliable Input receipt behavior is unchanged. UnitFinalized exposes
-the exact consumption fact/assignment for the future completed-sample owner;
-phase 2 does not assemble or apply a physical consumption proof.
+the exact consumption fact/assignment for `RuntimeTickInputConsumptionJournal`;
+the completed-sample owner captures that evidence after domain processing.
 
 Outbox payload/trace survives custody and successful receipts until an explicitly
 applied consumption proof releases it. Sample-before-receipt remains correlatable;
 contradictory sparse receipt/proof dispositions are refused in either order. The
-future temporal bridge is responsible for the provenance of applied proofs.
+coherent receiver is responsible for applied proof provenance at the real K1
+head commit boundary.
 
 Retention counts, charged bytes, sequence distance and repair age are explicit
 bounded policies. Required gaps expire explicitly; idle held input does not gain
@@ -172,7 +173,7 @@ after domain ingestion or flush retire the binding for recovery rather than clai
 a no-effect rejection. Exact binding identities cannot be reused within a session;
 new owners require a new registration epoch. Session/connection replacement and
 disposal release pending resources and fence late completions. Advanced recovery
-and completed-sample integration remain phases 4–5.
+policy remains phase 5; completed-sample integration is implemented in phase 4.
 
 The protocol context validates generated input semantics and coherent profiles
 against its exact schemas. The future physics module supplies completed clock
@@ -218,7 +219,7 @@ sample needs a new sequence. Reusing an indexed or still-pinned identity with
 conflicting content fails. Protocol-level retirement certificates and reset policy
 will extend this invariant beyond released cache entries in the lifecycle phase.
 
-## Fragment assembly and the future ingest boundary
+## Fragment assembly and the ingest boundary
 
 `RuntimeCoherentSampleTransportBudget.Split` measures the actual woven Mirror
 frame and its payload prefix/batching overhead against the active unreliable
@@ -243,14 +244,106 @@ its budget for an explicit retry, or dispose it and request recovery later.
 The codec verifies the full logical manifest and canonical value hash before
 admitting the whole frame. Decode does not mutate any RuntimeStore.
 
-The consumer must still establish reliable Store/decode dependencies and current
-authorization/owner fences before confirmed ingest. Assembly or successful value
-decode does not issue decoded/applied ACK, publish a confirmed head, run native
-restore or release input prediction. These operations belong to phase 4 and the
-future physics owner. Consequently `CoherentSamples` remains unadvertisable.
+The consumer establishes exact Store/decode dependencies and current
+authorization/owner fences before confirmed ingest. Assembly or value decode
+alone does not issue decoded/applied ACK, publish a head or release prediction.
 
 Memory accounting is the agreed conservative schema model, not an exact GC cap.
 It covers retained graphs, known staging work and evicted pinned entries.
 Generated collection readers validate the minimum available canonical bytes
 before allocating lists/arrays. Arbitrary custom codec/constructor allocations
 are not proved bounded by a wire length and remain that codec owner's contract.
+
+## Confirmed ingest and application
+
+`RuntimeCoherentTemporalBinding` imports the complete explicitly enrolled K1
+cohort. Every selected Store/object/component slot must appear, including absent
+slots. It checks exact Store generations, local epochs, schema and incarnations.
+The domain supplies exact historical topology (origin, parent, sibling/root
+definition); missing dependencies never fall back to current live GRO. Reserve
+future slots before admitting the subscription. Enrolment/authorization changes
+need a new owner/stream lifetime rather than silently broadening a binding.
+
+`RuntimeCoherentSampleReceiver` owns the binding, assembly, completed pending
+envelopes and accepted decoded pins. The domain retains ownership of State,
+cache and input outboxes. The cache and State share their temporal budget.
+Register participating outboxes before binding the protocol owner; membership
+is then frozen. The client coordinator verifies exact registered instances,
+exclusive State/input ownership, negotiated profiles and active Client Stores.
+
+A sample profile supplements the existing CMS state schema; it does not register
+new live component types. Selected state components still require the normal
+generated `RuntimeComponentTypeRegistry` entry and explicit replication policy.
+Use an explicit legacy `Never` policy when a component is delivered only by
+coherent samples. Do not omit the policy or add executable gameplay commands
+to the production state catalog. The isolated test manifests are temporary and
+restore the original registry after their Stores are released.
+
+Receive validates the hash-bound input proof body in the same whole sample
+envelope (coherent framing version 2), exact bases and domain decode dependencies.
+Only K1 confirmed acceptance plus an owned decoded pin emits `DecodedProof`.
+Older valid samples may become retained bases without moving confirmed/head
+cursors backwards. Pending base/dependency/busy admissions have bounded counts,
+bytes and the original absolute first-fragment deadline. `RetryPending` retries
+explicitly; it does not invent a new identity or choose a different base.
+
+`TryApplyLatest(targetBoundary, replay, completeParticipants, validateApplyDependencies)`
+is a synchronous common publication operation. The caller first prepares native
+jobs; apply-qualified dependencies require an explicit validator. The SDK
+prepares all input release transactions, opens a prediction workspace from the
+exact accepted confirmed root, calls replay, seals the candidate and prepares K1
+publication. Participant completion runs inside the guarded commit; owner and
+all input transactions are rechecked afterwards. Actual head commit records
+applied identity/head and retires covered input units before Store observers.
+Only then may `AppliedProof` be emitted. An observer/output exception after a
+committed head does not undo or repeat the transaction.
+
+Replay reads the original generated command via `TryReadReplay<T>`, with its
+remaining unit descriptors. It never executes command routing, resends input,
+generates receipts or publishes effects. Native restore/replay/undo remain the
+future scene owner's responsibility. Failed replay/publication keeps accepted
+confirmed independently of the old head. K1 recovery failure blocks publication
+but still admits newer confirmed values; failed native recovery is not declared
+Ready by a successful decode.
+
+`ReconciliationRequested`/`NeedsReconciliation` report a new confirmed anchor or
+an exact rejected unit. Replaying the same anchor again is permitted: a late
+reject can remove a previously replayed edge without touching its siblings.
+Receipt acceptance does not release the original trace. Covered prefix certifies
+terminal coverage, not a guessed individual Consumed/Rejected disposition.
+
+## Trusted input evidence and sender proofs
+
+Register exact authoritative input registrations with
+`RuntimeTickInputConsumptionJournal`. It listens to post-flush `UnitFinalized`,
+retains actual assignments and pending holes, and produces a prepared immutable
+proof set for one completed sample boundary. Use `PrepareCapture`, capture the
+sample with `capture.Proofs.ProofHash`, then `MarkCaptured(sampleLease)`. First
+inclusion is recorded only after exact immutable capture admission. Any new
+finalized fact or binding change invalidates the prepared capture. Journal
+retention, bindings, sparse facts and bytes are explicitly bounded.
+
+`RuntimeCoherentSampleSender.TryReadAcknowledgedBase` selects a pinned base
+before capture: encoding/base participates in the immutable manifest hash.
+`SendCompleted` checks that proof set, records the emitted identity before the
+first output callback, and retains both values and the exact delta base.
+Decoded/applied controls are reliable, sample fragments unreliable and sized
+against the real Mirror transport MTU. Applied ACK never chooses a decode base;
+unknown, conflicting or retired controls cannot move either cursor. Old controls
+do not regress a cursor. Ledger exhaustion is explicit, rather than dropping
+unacknowledged dependencies or claiming a false commit.
+
+An optional sender `authorizeScope` callback explicitly authorizes historical
+body incarnations/dependencies from the Model's retained cohort. Without it the
+server conservatively requires current projected and acknowledged membership.
+With it, reliable despawn does not itself erase historical authorization; exact
+session, Store generations and initial baseline readiness are still required.
+Revoking access retires the owner with `AuthorizationChanged`; reauthorization
+uses a new subscription epoch. The sender rechecks authorization and its exact
+emission entry after callbacks, immediately before each offered fragment.
+
+Protocol/session retirement detaches exact receiver/sender owners. Replacements
+cannot reuse the old stream identity within the session; late callbacks are
+fenced. Phase 5 will add coordinated retirement/recovery/keyframe policy and
+phase 6 expands the fault harness. Neither capability is enabled by default in
+Diggers; reliable digging, FishNet and current visibility remain unchanged.

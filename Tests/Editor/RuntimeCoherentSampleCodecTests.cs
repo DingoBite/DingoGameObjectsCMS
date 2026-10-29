@@ -61,6 +61,35 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void WholeEnvelopeCarriesTheExactEmptyInputProofSetAndCommitsItsHash()
+        {
+            var proofs = new RuntimeCoherentSampleInputProofSet(new RuntimeCoherentSampleIdentity(_stream, 10), new RuntimeCoherentSampleBoundary(7, 8, 9, 10), Array.Empty<RuntimeTickInputConsumptionProof>());
+            using var sample = Frame(10, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(1) }, proofHash: proofs.ProofHash);
+            var encoded = _encoder.Encode(sample, null, proofs);
+            Assert.That(_decoder.ReadInputProofs(encoded).ProofHash, Is.EqualTo(proofs.ProofHash));
+            Assert.That(_decoder.Decode(encoded, References(sample.Frame.Manifest, 99), null, out var decoded), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            _owned.Add(decoded);
+            Assert.That(decoded.Frame.Manifest.InputProofHash, Is.EqualTo(proofs.ProofHash));
+        }
+
+        [Test]
+        public void InputProofBodyCannotBeSubstitutedUnderAnExistingManifest()
+        {
+            var sampleId = new RuntimeCoherentSampleIdentity(_stream, 10);
+            var proofs = new RuntimeCoherentSampleInputProofSet(sampleId, new RuntimeCoherentSampleBoundary(7, 8, 9, 10), Array.Empty<RuntimeTickInputConsumptionProof>());
+            var other = new RuntimeCoherentSampleInputProofSet(sampleId, new RuntimeCoherentSampleBoundary(7, 8, 9, 11), Array.Empty<RuntimeTickInputConsumptionProof>());
+            using var sample = Frame(10, new Dictionary<long, GameRuntimeComponent> { [1] = Atom(1) }, proofHash: proofs.ProofHash);
+            Assert.Throws<ArgumentException>(() => _encoder.Encode(sample, null, other));
+            var reader = new CanonicalPatchBinaryReader(_encoder.Encode(sample, null, proofs));
+            reader.ReadUInt32(); reader.ReadUInt32();
+            var manifest = reader.ReadBytes(); var values = reader.ReadBytes();
+            using var writer = new CanonicalPatchBinaryWriter();
+            writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_MAGIC); writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_VERSION); writer.WriteBytes(manifest); writer.WriteBytes(values); writer.WriteBytes(RuntimeCoherentSampleInputProofCodec.Encode(other));
+            Assert.Throws<FormatException>(() => _decoder.Decode(writer.ToArray(), References(sample.Frame.Manifest, 99), null, out _));
+            Assert.That(_client.IndexedCount, Is.Zero);
+        }
+
+        [Test]
         public void OneChangedFieldDeltaHasConstantWireSizeAsUnchangedCohortGrows()
         {
             int EncodedDelta(int count, ulong start)
@@ -284,13 +313,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Initialize(codec);
         }
 
-        private RuntimeCoherentSampleLease Frame(ulong sequence, IReadOnlyDictionary<long, GameRuntimeComponent> components, RuntimeCoherentSampleLease baseline = null, IReadOnlyDictionary<long, ulong> objectIncarnations = null, IReadOnlyDictionary<long, ulong> componentIncarnations = null)
+        private RuntimeCoherentSampleLease Frame(ulong sequence, IReadOnlyDictionary<long, GameRuntimeComponent> components, RuntimeCoherentSampleLease baseline = null, IReadOnlyDictionary<long, ulong> objectIncarnations = null, IReadOnlyDictionary<long, ulong> componentIncarnations = null, string proofHash = null)
         {
             var objects = components.Keys.OrderBy(id => id).Select(id => new RuntimeCoherentObjectPresence(_store, id, objectIncarnations?.GetValueOrDefault(id, 1ul) ?? 1ul, RuntimeCoherentPresence.Present)).ToArray();
             var values = components.OrderBy(pair => pair.Key).Select(pair => new RuntimeCoherentSampleValue(new RuntimeCoherentComponentPresence(_store, pair.Key, 1, pair.Value == null ? 0ul : componentIncarnations?.GetValueOrDefault(pair.Key, 1ul) ?? 1ul, pair.Value == null ? RuntimeCoherentPresence.Absent : RuntimeCoherentPresence.Present), pair.Value == null ? null : new RuntimeComponentValueSnapshot(_registry, pair.Value))).ToArray();
             var map = new RuntimeCoherentSampleReferenceMap(new[] { new RuntimeCoherentStoreEpoch(_store, 1) }, objects, Array.Empty<RuntimeCoherentDependency>());
             var hash = RuntimeCoherentSampleStateCanonical.CalculateHash(_registry, map.Context, objects, values);
-            var manifest = new RuntimeCoherentSampleManifest(new RuntimeCoherentSampleIdentity(_stream, sequence), new RuntimeCoherentSampleBoundary(7, 8, 9, sequence), baseline == null ? new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute) : new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Delta, baseline.Frame.Manifest.Sample, baseline.Frame.Manifest.ManifestHash), _profile, hash, new string('c', 64), new[] { new RuntimeCoherentStoreDependency(_store, sequence) }, objects, values.Select(value => value.Slot).ToArray(), Array.Empty<RuntimeCoherentDependency>());
+            var manifest = new RuntimeCoherentSampleManifest(new RuntimeCoherentSampleIdentity(_stream, sequence), new RuntimeCoherentSampleBoundary(7, 8, 9, sequence), baseline == null ? new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute) : new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Delta, baseline.Frame.Manifest.Sample, baseline.Frame.Manifest.ManifestHash), _profile, hash, proofHash ?? new string('c', 64), new[] { new RuntimeCoherentStoreDependency(_store, sequence) }, objects, values.Select(value => value.Slot).ToArray(), Array.Empty<RuntimeCoherentDependency>());
             Assert.That(_server.TryStoreDecoded(manifest, map, values, out var lease), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
             return lease;
         }
@@ -302,7 +331,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             var outer = new CanonicalPatchBinaryReader(encoded);
             outer.ReadUInt32(); outer.ReadUInt32();
-            var manifest = outer.ReadBytes(); var values = outer.ReadBytes();
+            var manifest = outer.ReadBytes(); var values = outer.ReadBytes(); var proofs = outer.ReadBytes();
             var reader = new CanonicalPatchBinaryReader(manifest);
             new RuntimeCoherentSampleManifestCodec(_registry, _profiles).ReadHeader(reader);
             var stores = reader.ReadInt32();
@@ -321,7 +350,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             reader.ReadInt32();
             rewrite(manifest, objectRecords, reader.Position);
             using var writer = new CanonicalPatchBinaryWriter();
-            writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_MAGIC); writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_VERSION); writer.WriteBytes(manifest); writer.WriteBytes(values);
+            writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_MAGIC); writer.WriteUInt32(RuntimeCoherentSampleCodec.FORMAT_VERSION); writer.WriteBytes(manifest); writer.WriteBytes(values); writer.WriteBytes(proofs);
             return writer.ToArray();
         }
 

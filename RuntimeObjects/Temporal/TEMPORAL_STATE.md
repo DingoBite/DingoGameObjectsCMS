@@ -139,6 +139,15 @@ and lifetime fencing, not arbitrary thread-safe access to managed components.
 
 ## Storage and measurement boundaries
 
+Confirmed ingest remains available when an otherwise current State is in
+`RecoveryFailed`; this replaces only the independent authoritative root, not
+the live head or recovery status. Prediction/publication remain blocked until
+recovery succeeds. `Workspace.ImportComponent` accepts an exact captured schema
+snapshot/incarnation for explicitly enrolled slots. `CommitConfirmed` can run a
+trusted final owner fence after resource retention, immediately before transfer.
+The transport binding supplies historical topology separately; current live
+GRO is never an implicit replacement for an unavailable historical definition.
+
 Completed history captures the full selected schema-owned graph. Unchanged
 component snapshots are shared between confirmed/workspace/candidate frames;
 the first write copies a whole component, and sealing freezes touched drafts.
