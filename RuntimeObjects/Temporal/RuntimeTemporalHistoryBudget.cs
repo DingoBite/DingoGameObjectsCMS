@@ -11,6 +11,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 
         public long RetainedBytes { get; private set; }
         public int ActiveReadLeases { get; private set; }
+        public long HighWaterRetainedBytes { get; private set; }
+        public int HighWaterReadLeases { get; private set; }
 
         public RuntimeTemporalHistoryBudget(long maxRetainedBytes, int maxReadLeases)
         {
@@ -29,6 +31,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             if (bytes > MaxRetainedBytes - RetainedBytes)
                 return false;
             RetainedBytes += bytes;
+            HighWaterRetainedBytes = Math.Max(HighWaterRetainedBytes, RetainedBytes);
             return true;
         }
 
@@ -46,6 +49,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             if (!TryReserve(LEASE_BYTES))
                 return RuntimeTemporalHistoryResult.BudgetExceeded;
             ActiveReadLeases++;
+            HighWaterReadLeases = Math.Max(HighWaterReadLeases, ActiveReadLeases);
             return RuntimeTemporalHistoryResult.Success;
         }
 

@@ -1,4 +1,4 @@
-# Temporal protocol contracts (K2 phases 1–5)
+# Temporal protocol contracts (K2 phases 1–6)
 
 The temporal protocol extends the existing CMS command codecs and K1 value
 history. Typed tick-input delivery is implemented as an opt-in profile. Coherent
@@ -6,6 +6,53 @@ value capture, exact-base codecs, bounded whole-envelope assembly, confirmed ing
 and guarded head publication are available as SDK owners. Physics drivers and
 native restore belong to K3. Existing Diggers composition keeps its
 reliable input profile.
+
+## Independent technical harness
+
+Run **DingoCMS → Technical Tests → Run Temporal Protocol Harness** in a stopped,
+idle Editor. This supported TestRunnerApi entry point runs the EditMode protocol
+fixtures and the explicit measurement test. It writes
+`Temp/K2Phase6/temporal-k2-technical-tests.xml` and
+`Temp/K2Phase6/temporal-k2-measurements.json`. The same measurement can be selected
+explicitly in Test Runner as
+`RuntimeTemporalK2MeasurementTests.MeasureJoinedProtocolTraceAndRecovery`.
+
+`RuntimeTemporalK2Harness` is an independent synthetic two-Store consumer using
+the checked-in generated command/component codecs, actual coordinator admission,
+typed execution/completion, flush, consumption journal, completed K1 capture,
+canonical sample encode/decode, replay and common publication. The initial
+reliable handshake establishes topology; both fixtures explicitly seed empty
+selected components. Subsequent selected values travel only through completed
+coherent samples. Connection IDs 0 and 1 exercise protocol routes separately;
+neither establishes a socket or native-physics benchmark.
+
+`RuntimeTemporalFaultTransport` queues owned woven message bytes on monotonic
+integer steps. Each delivery uses the real woven reader and requires an exact
+end of frame. Unreliable data admits scripted loss, delay, reordering, duplication
+and corruption. Ordinary reliable controls preserve FIFO per direction and are
+delayed only; separately labelled raw injections test malformed/stale admission.
+Both queue and retained evidence have explicit bounds. Parser failures and
+endpoint exceptions are separate failure boundaries. Arbitrary input corruption
+need not be invalid; coherent content conflicts instead retire the cohort.
+
+The joined traces distinguish emitted receipts, arrived receipts, custody,
+decoded proofs and actual applied proofs. Applied prediction can be released
+while small final-receipt correlation metadata is still retained. Duplicate
+fragments may repeat decoded acknowledgements without repeating ingestion or
+head publication. Receiver-owned canonical pins may remain usable after eviction
+from the cache lookup index; an index eviction is not proof of a missing base.
+
+Measurements retain raw samples, environment/configuration, trace hashes,
+server assignments, canonical capture hashes, per-message traffic, lifetime
+declared-budget peaks, read leases and terminal cleanup. Absolute/delta pairs
+use identical recorded source values and assignments in isolated runs, including
+their initial absolute sample. Woven bytes and real Mirror single-message batch
+lengths exclude socket headers and use an explicit one-message batching policy.
+Stopwatch reports elapsed managed phase cost; nested phases overlap. Current-thread
+managed allocation is neither retained memory nor native allocation. Budget
+highwaters include successful transient reservations, and preserve their value
+after release. Editor contention is disclosed. No timing threshold qualifies
+Player performance, PhysX reproducibility or game feel; these remain later gates.
 
 ## Typed consumption
 
