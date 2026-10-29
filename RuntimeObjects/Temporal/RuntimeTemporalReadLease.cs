@@ -32,6 +32,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private RuntimeTemporalCapturedComponent[] _components;
         private RuntimeTemporalCapturedObject[] _objects;
         private RuntimeTemporalResourceLease[] _resources;
+        private RuntimeTemporalHandleIndex _componentIndex;
+        private RuntimeTemporalHandleIndex _objectIndex;
         private bool _indexed = true;
         private int _readers;
 
@@ -49,6 +51,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             _components = (RuntimeTemporalCapturedComponent[])components.Clone();
             _objects = objects == null ? Array.Empty<RuntimeTemporalCapturedObject>() : (RuntimeTemporalCapturedObject[])objects.Clone();
             _resources = resources == null ? Array.Empty<RuntimeTemporalResourceLease>() : (RuntimeTemporalResourceLease[])resources.Clone();
+            _componentIndex = RuntimeTemporalHandleIndex.CreateComponents(_components);
+            _objectIndex = RuntimeTemporalHandleIndex.CreateObjects(_objects);
         }
 
         /// <summary>Backend factory; the history owner has already reserved bytes for this complete staged graph.</summary>
@@ -112,6 +116,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             _stores = null;
             _components = null;
             _objects = null;
+            _componentIndex = default;
+            _objectIndex = default;
             var resources = _resources;
             _resources = null;
             _budget.Release(_bytes);
@@ -128,16 +134,29 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public RuntimeTemporalCapturedComponent ComponentAt(int index) => RequireComponents()[index];
         public RuntimeTemporalCapturedObject TakeObject(int index) => RequireObjects()[index];
 
+        public bool TryFind(RuntimeTemporalComponentHandle handle, out RuntimeTemporalCapturedComponent component)
+        {
+            var values = RequireComponents();
+            var row = _componentIndex.Find(handle, values);
+            component = row < 0 ? default : values[row];
+            return row >= 0;
+        }
+
+        public bool TryFind(RuntimeTemporalObjectHandle handle, out RuntimeTemporalCapturedObject value)
+        {
+            var values = RequireObjects();
+            var row = _objectIndex.Find(handle, values);
+            value = row < 0 ? default : values[row];
+            return row >= 0;
+        }
+
         /// <summary>SDK frame composition primitive. The snapshot is immutable; retaining it requires its own accounting.</summary>
         public RuntimeComponentValueSnapshot SnapshotAt(int index) => RequireComponents()[index].Values;
 
         public T Copy<T>(RuntimeTemporalComponentHandle component) where T : GameRuntimeComponent
         {
-            foreach (var captured in RequireComponents())
-            {
-                if (captured.Handle.Equals(component))
-                    return captured.Values?.Copy<T>();
-            }
+            if (TryFind(component, out var captured))
+                return captured.Values?.Copy<T>();
             throw new KeyNotFoundException("The component enrolment is absent from this captured boundary.");
         }
     }
@@ -184,6 +203,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         public GameRuntimeComponent CopyComponent(int index) => RequireEntry().CopyComponent(index);
         public RuntimeTemporalCapturedComponent ComponentAt(int index) => RequireEntry().ComponentAt(index);
         public RuntimeTemporalCapturedObject TakeObject(int index) => RequireEntry().TakeObject(index);
+        public bool TryFind(RuntimeTemporalComponentHandle handle, out RuntimeTemporalCapturedComponent component) => RequireEntry().TryFind(handle, out component);
+        public bool TryFind(RuntimeTemporalObjectHandle handle, out RuntimeTemporalCapturedObject value) => RequireEntry().TryFind(handle, out value);
         /// <summary>SDK immutable frame composition; normal readers consume independently owned Copy results.</summary>
         public RuntimeComponentValueSnapshot SnapshotAt(int index) => RequireEntry().SnapshotAt(index);
         public T Copy<T>(RuntimeTemporalComponentHandle component) where T : GameRuntimeComponent => RequireEntry().Copy<T>(component);

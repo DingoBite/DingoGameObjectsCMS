@@ -510,6 +510,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public void InstallTemporalStructure(RuntimeStoreTemporalStructure plan, bool undo)
         {
             RequireTemporalStructureOwner(plan);
+            plan.Ownership.InvalidateValidation();
             var rows = undo ? plan.Before : plan.After;
             var removedGuids = undo ? plan.AfterGuids : plan.BeforeGuids;
             var guids = undo ? plan.BeforeGuids : plan.AfterGuids;

@@ -15,6 +15,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
     [Serializable, Preserve]
     public class GameRuntimeObject : RuntimeGUIDObject, ISerializationCallbackReceiver
     {
+        private static long _temporalMembershipVersion;
+
+        public static ulong TemporalMembershipVersion => RuntimeTemporalValidationVersion.Read(ref _temporalMembershipVersion);
+        public static bool CanCacheTemporalMembership => TemporalMembershipVersion != ulong.MaxValue;
+
         public GameAssetKey Key;
         public Hash128 AssetGUID;
         public GameAssetKey SourceAssetKey;
@@ -358,6 +363,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
                 MarkComponentDirty(typeId);
             }
 
+            InvalidateTemporalMembership();
             _componentsByType[keyType] = component;
             _componentsById[typeId] = component;
             RegisterProjectedEntityFactoryComponent(component);
@@ -395,6 +401,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
             c.DestroyForRuntime(_runtimeStore, shouldSyncEntity ? ecb : default, this, projectedEntity);
 
+            InvalidateTemporalMembership();
             _componentsByType.Remove(keyType);
             _componentsById.Remove(typeId);
             _components.Remove(c);
@@ -566,6 +573,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
         {
             if (!ReferenceEquals(prepared.Target, this) || _runtimeStore == null || !_runtimeStore.TemporalOwnership.IsPublishing(owner))
                 throw new InvalidOperationException("Temporal component installation requires its exact closed Store owner.");
+            InvalidateTemporalMembership();
+            _runtimeStore.TemporalOwnership.InvalidateValidation();
             _components = undo ? prepared.BeforeComponents : prepared.AfterComponents;
             _componentsByType = undo ? prepared.BeforeByType : prepared.AfterByType;
             _componentsById = undo ? prepared.BeforeById : prepared.AfterById;
@@ -642,6 +651,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             _componentsChanges ??= new Dictionary<uint, ComponentDirty>();
             _structureChanges ??= new Dictionary<uint, ComponentStructDirty>();
 
+            InvalidateTemporalMembership();
             _componentsByType.Clear();
             _componentsById.Clear();
             _cacheHasRuntimeIds = RuntimeComponentTypeRegistry.IsInitialized;
@@ -663,6 +673,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
             _isDestroyed = false;
         }
+
+        private static void InvalidateTemporalMembership() => RuntimeTemporalValidationVersion.Advance(ref _temporalMembershipVersion);
 
         private bool HasEntityFactoryComponent()
         {

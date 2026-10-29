@@ -106,6 +106,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 
         public void RefreshLive(GameRuntimeObject value, ulong incarnation)
         {
+            Selection.Ownership.InvalidateValidation();
             RuntimeObject = value;
             Incarnation = value == null ? 0 : incarnation;
             LastIncarnation = Math.Max(LastIncarnation, incarnation);

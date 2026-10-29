@@ -154,6 +154,20 @@ indexed copy reads, closed restore, replay, seal, prepare, commit and no-op
 roundtrip. It records configuration, raw timings, conservative retained bytes
 and calibrated allocation counters. These Editor measurements do not establish
 a player frame budget or the cost of a future native physics scene. Repeated
-cohort validation and linear binding lookup remain significant for large scopes;
-owners must measure their actual workload before using this implementation for
-frequent scene-wide replay.
+binding validation reuses a successful scan only while its mutation certificate
+is unchanged. Exact registration/lifetime, operation identity, cancellation and
+publication admission are still checked at each boundary. Selected write or
+membership changes force the original full scan; a cache miss is not itself a
+stale operation. Active structural scopes and saturated certificates disable
+reuse. A conservative global GRO membership certificate also covers unbound
+backend edits after ClearRuntimeContext; unrelated composition changes can
+therefore cause a rescan without invalidating the selected state.
+
+Immutable frames and initialized State bindings use sorted enrolment indexes
+with full handle equality. Numeric collisions cannot select another owner or
+Store lifetime, canonical record order is unchanged, and a missing newly adopted
+binding remains absent in older frames. Index metadata is reserved before
+adoption; the old index stays accounted until replacement preparation succeeds.
+Structural grouping, whole-component copies and native participants still have
+their own costs. Owners must measure the actual workload before frequent
+scene-wide replay.

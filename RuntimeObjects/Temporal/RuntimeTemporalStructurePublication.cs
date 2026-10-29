@@ -332,24 +332,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 
         public static RuntimeTemporalCapturedComponent ComponentAt(RuntimeTemporalReadLease frame, RuntimeTemporalComponentHandle handle)
         {
-            for (var i = 0; i < frame.ComponentCount; i++)
-            {
-                var component = frame.ComponentAt(i);
-                if (component.Handle.Equals(handle))
-                    return component;
-            }
-            return RuntimeTemporalCapturedComponent.Absent(handle);
+            return frame.TryFind(handle, out var component) ? component : RuntimeTemporalCapturedComponent.Absent(handle);
         }
 
         public static RuntimeTemporalCapturedObject ObjectAt(RuntimeTemporalReadLease frame, RuntimeTemporalObjectHandle handle)
         {
-            for (var i = 0; i < frame.ObjectCount; i++)
-            {
-                var value = frame.TakeObject(i);
-                if (value.Handle.Equals(handle))
-                    return value;
-            }
-            return RuntimeTemporalCapturedObject.Absent(handle);
+            return frame.TryFind(handle, out var value) ? value : RuntimeTemporalCapturedObject.Absent(handle);
         }
 
         public static bool SameObject(RuntimeTemporalCapturedObject left, RuntimeTemporalCapturedObject right)

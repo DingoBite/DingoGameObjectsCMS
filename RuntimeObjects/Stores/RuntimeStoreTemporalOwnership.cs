@@ -1,10 +1,36 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using UnityEngine;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 {
+    /// <summary>A saturated validation certificate disables reuse instead of wrapping to an earlier identity.</summary>
+    public readonly struct RuntimeTemporalValidationVersion
+    {
+        public readonly ulong Value;
+        public bool CanCache => Value != ulong.MaxValue;
+
+        public RuntimeTemporalValidationVersion(ulong value) => Value = value;
+        public RuntimeTemporalValidationVersion Advance() => new(Value == ulong.MaxValue ? Value : Value + 1);
+
+        public static ulong Read(ref long value) => unchecked((ulong)Interlocked.Read(ref value));
+
+        public static void Advance(ref long value)
+        {
+            var previous = Interlocked.Read(ref value);
+            while (previous != -1L)
+            {
+                var next = unchecked(previous + 1);
+                var observed = Interlocked.CompareExchange(ref value, next, previous);
+                if (observed == previous)
+                    return;
+                previous = observed;
+            }
+        }
+    }
+
     /// <summary>Exact slot lifetime and exclusive enrolled component claims, independent of resettable slot numbers.</summary>
     public class RuntimeStoreTemporalOwnership
     {
@@ -27,8 +53,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         private ulong _lastClaimIncarnation;
         private ulong _lastSourceVersion;
         private object _publishingOwner;
+        private RuntimeTemporalValidationVersion _validationVersion;
 
         public bool Retired { get; private set; }
+        public ulong ValidationVersion => _validationVersion.Value;
+        public bool CanCacheValidation => !Retired && _validationVersion.CanCache && !_store.IsStructuralMutationInProgress;
         public bool HasClosedWrites => _closedOwners.Count != 0 || _poisonedClaims.Count != 0 || _poisonedStructures.Count != 0;
         public bool HasStructuralClaims => _structureClaims.Count != 0 || _presenceClaims.Count != 0 || _poisonedStructures.Count != 0 || _structuralRecoveryOwners.Count != 0;
         public bool HasAuthoritativeStructureRequirements => _requiredStructures.Count != 0;
@@ -38,6 +67,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             _store = store ?? throw new ArgumentNullException(nameof(store));
             Retired = store.Retired;
         }
+
+        public void InvalidateValidation() => _validationVersion = _validationVersion.Advance();
 
         public void Register(object owner, Action onRetired)
         {
@@ -60,6 +91,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (_lastClaimIncarnation == ulong.MaxValue)
                 throw new InvalidOperationException("Temporal component claim identity range is exhausted.");
             _claims.Add(key, (owner, ++_lastClaimIncarnation, 0));
+            InvalidateValidation();
             if (_authoritativeSources.ContainsKey(owner) && _authoritativeRequired.Add(key))
                 _unpublishedRequiredAdditions.Add(key);
             return true;
@@ -82,6 +114,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                     return false;
             }
             _structureClaims.Add(objectId, owner);
+            InvalidateValidation();
             if (_structureSources.ContainsKey(owner))
                 _requiredStructures[objectId] = owner;
             return true;
@@ -92,6 +125,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (!TryClaim(owner, objectId, componentTypeId))
                 return false;
             _presenceClaims[(objectId, componentTypeId)] = owner;
+            InvalidateValidation();
             return true;
         }
 
@@ -122,13 +156,19 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public void ReleaseStructure(object owner, long objectId)
         {
             if (IsStructureOwner(owner, objectId))
+            {
                 _structureClaims.Remove(objectId);
+                InvalidateValidation();
+            }
         }
 
         public void ReleasePresence(object owner, long objectId, uint componentTypeId)
         {
             if (IsPresenceOwner(owner, objectId, componentTypeId))
+            {
                 _presenceClaims.Remove((objectId, componentTypeId));
+                InvalidateValidation();
+            }
         }
 
         /// <summary>Composition rollback for a brand-new unpublished slot, never release of an accepted authoritative binding.</summary>
@@ -139,6 +179,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 throw new InvalidOperationException("Only a new unpublished temporal claim may be rolled back.");
             _claims.Remove(key);
             _presenceClaims.Remove(key);
+            InvalidateValidation();
             if (_unpublishedRequiredAdditions.Remove(key))
                 _authoritativeRequired.Remove(key);
         }
@@ -290,6 +331,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (claim.WriteVersion == ulong.MaxValue)
                 throw new InvalidOperationException("Temporal component write version range is exhausted.");
             _claims[(objectId, componentTypeId)] = (claim.Owner, claim.Incarnation, claim.WriteVersion + 1);
+            InvalidateValidation();
         }
 
         public void RegisterAuthoritativeSource(object owner, Func<long, uint, GameRuntimeComponent> source, Func<ulong> confirmedVersion = null)
@@ -476,11 +518,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 _claims.Remove(key);
                 _presenceClaims.Remove(key);
                 _unpublishedRequiredAdditions.Remove(key);
+                InvalidateValidation();
             }
         }
 
         public void Unregister(object owner)
         {
+            InvalidateValidation();
             _owners.Remove(owner);
             _closedOwners.Remove(owner);
             EndPublication(owner);
@@ -516,6 +560,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (Retired)
                 return;
             Retired = true;
+            InvalidateValidation();
             var callbacks = new List<Action>(_owners.Values);
             var resources = new List<IDisposable>(_recoveryResources.Values);
             _recoveryResources.Clear();

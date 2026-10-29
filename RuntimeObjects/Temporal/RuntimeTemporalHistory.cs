@@ -37,6 +37,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
 
         public void RefreshLive(GameRuntimeObject runtimeObject, GameRuntimeComponent component, ulong incarnation)
         {
+            Selection.Ownership.InvalidateValidation();
             RuntimeObject = runtimeObject;
             Component = component;
             Incarnation = component == null ? 0 : incarnation;
@@ -373,7 +374,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     writeVersions[i] = binding.Selection.Ownership.GetWriteVersion(binding.Handle.ObjectId, binding.Handle.ComponentTypeId);
                 }
                 var objects = new RuntimeTemporalCapturedObject[_objects.Count];
-                var bytes = checked(ENTRY_BYTES + _stores.Length * STORE_BYTES + selected.Count * COMPONENT_RECORD_BYTES + objects.Length * OBJECT_RECORD_BYTES);
+                var bytes = checked(ENTRY_BYTES + _stores.Length * STORE_BYTES + selected.Count * COMPONENT_RECORD_BYTES + objects.Length * OBJECT_RECORD_BYTES + RuntimeTemporalHandleIndex.EstimatedBytes(selected.Count) + RuntimeTemporalHandleIndex.EstimatedBytes(objects.Length));
                 for (var i = 0; i < objects.Length; i++)
                 {
                     if (!_objects[i].IsCurrent)
@@ -403,7 +404,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     stores[i] = new RuntimeTemporalCapturedStore(_stores[i].Store);
                 }
                 var values = new RuntimeTemporalCapturedComponent[selected.Count];
-                var ownedBytes = checked(ENTRY_BYTES + stores.Length * STORE_BYTES + values.Length * COMPONENT_RECORD_BYTES + objects.Length * OBJECT_RECORD_BYTES);
+                var ownedBytes = checked(ENTRY_BYTES + stores.Length * STORE_BYTES + values.Length * COMPONENT_RECORD_BYTES + objects.Length * OBJECT_RECORD_BYTES + RuntimeTemporalHandleIndex.EstimatedBytes(values.Length) + RuntimeTemporalHandleIndex.EstimatedBytes(objects.Length));
                 for (var i = 0; i < selected.Count; i++)
                 {
                     if (selected[i].Component == null)

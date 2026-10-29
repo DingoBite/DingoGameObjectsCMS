@@ -122,6 +122,15 @@ per live lease/pin. These are accounting units under an explicit conservative
 model, not measured GC sizes, temporary allocation peaks, process RSS, or
 arbitrary constructor-owned non-schema reference graphs.
 
+Each nonempty component/object lookup index adds `128 + 16 * recordCount`
+declared bytes for its two arrays and conservative slot/alignment cost. Empty
+indexes allocate no arrays. Indexes retain only enrolment keys and original
+row positions; full handles remain in canonical records and decide equality.
+They share the captured entry's pin lifetime and are released with its storage.
+State binding indexes use the same model; replacing one reserves the complete
+new index before releasing the old charge. The validation certificate's
+Store-version array is charged separately as `64 + 8 * storeCount` bytes.
+
 The source estimate reserves capture staging before cloning. Owned values are
 estimated again after cloning; normalization can change their graph size.
 An insufficient final reservation returns `BudgetExceeded` without publishing.

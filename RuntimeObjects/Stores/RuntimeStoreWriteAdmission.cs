@@ -30,12 +30,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
     {
         private int _structuralMutationDepth;
 
+        public bool IsStructuralMutationInProgress => _structuralMutationDepth != 0;
         public bool CanCloseTemporalWrites => !_flushInProgress && !_netApplyScopeActive && _structuralMutationDepth == 0;
 
         public RuntimeStoreStructuralMutation BeginStructuralMutation()
         {
             var scope = new RuntimeStoreStructuralMutation(this);
             _structuralMutationDepth = checked(_structuralMutationDepth + 1);
+            _temporalOwnership?.InvalidateValidation();
             return scope;
         }
 
@@ -44,6 +46,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             if (_structuralMutationDepth <= 0)
                 throw new InvalidOperationException("No structural mutation scope is active.");
             _structuralMutationDepth--;
+            _temporalOwnership?.InvalidateValidation();
         }
 
         /// <summary>Explicit synchronous admission; it neither mutates values nor accepts work into a queue.</summary>

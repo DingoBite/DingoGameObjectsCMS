@@ -283,7 +283,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 return result;
             if (_candidate == null || _candidate.IsReleased)
                 return RuntimeTemporalHistoryResult.StaleOperation;
-            return _owner.ValidateCandidate(_candidate);
+            return _owner.OwnsCandidate(_candidate) ? RuntimeTemporalHistoryResult.Success : RuntimeTemporalHistoryResult.StaleOperation;
         }
 
         private bool CanAdvanceNotifications()
