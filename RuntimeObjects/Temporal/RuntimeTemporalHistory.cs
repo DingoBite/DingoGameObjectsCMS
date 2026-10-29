@@ -366,6 +366,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     selected.Add(binding);
                 }
                 selected.Sort(CompareBindings);
+                var writeVersions = new ulong[selected.Count];
+                for (var i = 0; i < selected.Count; i++)
+                {
+                    var binding = selected[i];
+                    writeVersions[i] = binding.Selection.Ownership.GetWriteVersion(binding.Handle.ObjectId, binding.Handle.ComponentTypeId);
+                }
                 var objects = new RuntimeTemporalCapturedObject[_objects.Count];
                 var bytes = checked(ENTRY_BYTES + _stores.Length * STORE_BYTES + selected.Count * COMPONENT_RECORD_BYTES + objects.Length * OBJECT_RECORD_BYTES);
                 for (var i = 0; i < objects.Length; i++)
@@ -428,6 +434,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     if (resource == null)
                         continue;
                     var cost = resource.EstimatedBytes;
+                    if (!IsCurrent())
+                        return RuntimeTemporalHistoryResult.StaleOwner;
                     if (cost < 0)
                         throw new InvalidOperationException("A temporal resource lease reported a negative memory cost.");
                     ownedBytes = checked(ownedBytes + cost + 64);
@@ -439,6 +447,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     if (!binding.IsCurrent)
                         return RuntimeTemporalHistoryResult.StaleBinding;
                 }
+                if (!SelectedWriteVersionsMatch(selected, writeVersions))
+                    return RuntimeTemporalHistoryResult.StaleBinding;
                 for (var i = 0; i < stores.Length; i++)
                 {
                     if (!stores[i].Matches(_stores[i].Store) || _stores[i].Store.IsFlushInProgress)
@@ -495,6 +505,17 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     return entry.TryAcquire(out lease);
             }
             return RuntimeTemporalHistoryResult.HistoryUnavailable;
+        }
+
+        private bool SelectedWriteVersionsMatch(List<RuntimeTemporalComponentBinding> selected, ulong[] writeVersions)
+        {
+            for (var i = 0; i < selected.Count; i++)
+            {
+                var binding = selected[i];
+                if (binding.Selection.Ownership.GetWriteVersion(binding.Handle.ObjectId, binding.Handle.ComponentTypeId) != writeVersions[i])
+                    return false;
+            }
+            return true;
         }
 
         public void Reset()

@@ -38,8 +38,9 @@ until the owner resolves it. Other objects/components remain outside the history
 Overlapping enrolled object/type writers are refused by the Store's slot owner;
 disjoint objects can have independent registrations of the same component type.
 
-Capture preflights bindings, reserves staging, copies every selected value,
-accounts the owned copies and verifies slot/binding/publication fences again.
+Capture preflights bindings and records selected write versions before external
+codec/resource callbacks. It reserves staging, copies every selected value,
+accounts the owned copies and verifies slot/binding/publication/write fences again.
 Only a complete staged capture enters the ring. Exceptions and admission
 failures preserve the previous history. Capture never mutates live values,
 marks dirty, changes revisions, calls lifecycle or flushes a Store.
@@ -50,8 +51,10 @@ StoreRevision numbers alone cannot prove that assertion. Captured StoreRevision
 and DirtyPublishVersion describe the observed Store publication metadata; they
 are not an authoritative physics sample or confirmed-baseline dependency.
 Dirty work may still await its ordinary Store publication. A changed Store
-publication, replaced binding, active flush or retired slot during copying
-invalidates the capture. Illegal untracked writes and arbitrary custom-codec
+publication, selected write intent even without a flush, replaced binding,
+active flush or retired slot during copying invalidates the capture. An
+unselected write without publication does not by itself change that fence.
+Illegal untracked writes and arbitrary custom-codec
 side effects are outside the owner's completed-boundary contract.
 
 `TryCreateState` checks that its initial capture still matches the live bindings

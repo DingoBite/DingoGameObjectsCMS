@@ -288,6 +288,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                         continue;
                     }
                     var bytes = row.Values.EstimatedBytes;
+                    result = CheckOwner();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
                     if (!ReserveTransient(bytes))
                         return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
                     var copy = row.Values.Copy();
@@ -295,6 +298,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     if (result != RuntimeTemporalHistoryResult.Success)
                         return result;
                     var ownedBytes = _owner.BindingAt(i).Codec.EstimateSchemaValueBytes(copy);
+                    result = CheckOwner();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
                     if (!ResizeTransient(bytes, ownedBytes))
                         return Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
                     ReplaceDraft(i, copy, ownedBytes);

@@ -46,6 +46,12 @@ notification buffers. Each prepared value targets the exact existing GRC. No-op
 components need no installation or component notification. Preparation errors
 leave live H0, confirmed B1 and ordinary dirty queues unchanged.
 
+When both frames share the exact immutable component snapshot and presence and
+incarnation are unchanged, preparation skips its comparison copies. This does
+not skip final cohort validation, write admission or the completion participant.
+Recovery never uses this shortcut: live values may require repair even when
+the retained H0 snapshot has not changed.
+
 `Commit` closes the selected cohort's supported write paths, applies the prepared
 values, optionally completes admitted participants, and only then transfers the
 immutable frame into the published head. All affected Store dirty versions

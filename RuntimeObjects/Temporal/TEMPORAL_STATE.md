@@ -110,9 +110,10 @@ the explicit Store admission contract.
 The immutable confirmed root is also the explicit source for selected
 authoritative reads and SDK network/checkpoint exports. Initial unknown
 authority, retired sources and invalidated selected bindings fail explicitly;
-the live predicted head is not a fallback. Ordinary Store topology and component
-presence remain live in this value-only stage. See the source and lifecycle
-limits in [Temporal publication](TEMPORAL_PUBLICATION.md).
+the live predicted head is not a fallback. Explicit structural owners also
+provide confirmed topology and component presence; objects outside that scope
+keep ordinary live membership. See [temporal structure](TEMPORAL_STRUCTURE.md)
+and the source/lifecycle limits in [Temporal publication](TEMPORAL_PUBLICATION.md).
 
 ## Declared budget
 
@@ -135,3 +136,24 @@ publication use its separate H0 undo/recovery contract. See
 All operations and readers are serialized on their owner thread. Parallel readers
 or jobs must be coordinated by the domain owner; these classes provide ownership
 and lifetime fencing, not arbitrary thread-safe access to managed components.
+
+## Storage and measurement boundaries
+
+Completed history captures the full selected schema-owned graph. Unchanged
+component snapshots are shared between confirmed/workspace/candidate frames;
+the first write copies a whole component, and sealing freezes touched drafts.
+Rare fields within a frequently changed component still participate in that
+whole-component copy. Completed captures do not deduplicate unchanged graphs.
+
+Publication can skip value comparison for the exact same immutable snapshot
+when presence and incarnation are unchanged. It still validates the entire
+cohort and runs the critical participant; recovery always prepares restoration.
+
+The explicit `RuntimeTemporalPerformanceTests` benchmark separates full capture,
+indexed copy reads, closed restore, replay, seal, prepare, commit and no-op
+roundtrip. It records configuration, raw timings, conservative retained bytes
+and calibrated allocation counters. These Editor measurements do not establish
+a player frame budget or the cost of a future native physics scene. Repeated
+cohort validation and linear binding lookup remain significant for large scopes;
+owners must measure their actual workload before using this implementation for
+frequent scene-wide replay.

@@ -698,6 +698,106 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(Read(history, next).Copy<RuntimeSnapshotFixture_GRC>(component).Count, Is.EqualTo(193));
         }
 
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(3)]
+        public void SelectedWritesDuringCaptureCallbacksWithoutFlushRejectMixedBoundaryAndPreserveOrdinaryDirty(int callbackStage)
+        {
+            var first = CreateObject(_firstStore, 181);
+            var second = CreateObject(_secondStore, 191);
+            var independent = CreateObject(_firstStore, 197);
+            var codec = new RuntimeTemporalCloneProbeCodec(_registry.Get(typeof(RuntimeSnapshotFixture_GRC)));
+            var registry = new RuntimePatchCodecRegistry(_registry.SchemaHash);
+            registry.Register(codec);
+            var budget = new RuntimeTemporalHistoryBudget(1_000_000, 16);
+            var history = CreateHistory(registry: registry, budget: budget, capacity: 1);
+            var firstHandle = Enrol(history, _firstStore, first);
+            var secondHandle = Enrol(history, _secondStore, second);
+            var lifecycle = new RuntimeTemporalStructureOwnerProbe();
+            if (callbackStage == 3)
+            {
+                Assert.That(history.TryOwnObject(_firstStore, first.InstanceId, lifecycle, out _), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+                Assert.That(history.TryOwnObject(_secondStore, second.InstanceId, lifecycle, out _), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            }
+            var previous = Capture(history, 1);
+            var retained = Read(history, previous);
+            var previousBytes = budget.RetainedBytes;
+            var firstRevision = _firstStore.StoreRevision;
+            var secondRevision = _secondStore.StoreRevision;
+            var firstPublish = _firstStore.DirtyPublishVersion;
+            var secondPublish = _secondStore.DirtyPublishVersion;
+            _firstStore.SetDirty(independent.InstanceId, firstHandle.ComponentTypeId);
+            var mutated = false;
+            Action mutate = () =>
+            {
+                if (mutated)
+                    return;
+                mutated = true;
+                Assert.That(_firstStore.TryAdmitWrite(first.InstanceId, firstHandle.ComponentTypeId), Is.EqualTo(RuntimeStoreWriteResult.Success));
+                Assert.That(_secondStore.TryAdmitWrite(second.InstanceId, secondHandle.ComponentTypeId), Is.EqualTo(RuntimeStoreWriteResult.Success));
+                Component(first).Count = 777;
+                _firstStore.SetDirty(first.InstanceId, firstHandle.ComponentTypeId);
+                Component(second).Count = 888;
+                _secondStore.SetDirty(second.InstanceId, secondHandle.ComponentTypeId);
+            };
+            codec.EstimateCalls = 0;
+            codec.CloneCalls = 0;
+            codec.BeforeEstimate = () =>
+            {
+                if (callbackStage == 0 && codec.EstimateCalls == 2 || callbackStage == 2 && codec.EstimateCalls == 3)
+                    mutate();
+            };
+            codec.BeforeClone = () =>
+            {
+                if (callbackStage == 1 && codec.CloneCalls == 2)
+                    mutate();
+            };
+            if (callbackStage == 3)
+                lifecycle.OnRetain = (_, _) => mutate();
+            RuntimeTemporalHistoryResult result;
+            RuntimeTemporalCaptureHandle rejected;
+            try
+            {
+                result = history.CaptureCompleted(2, out rejected);
+            }
+            finally
+            {
+                codec.BeforeEstimate = null;
+                codec.BeforeClone = null;
+                lifecycle.OnRetain = null;
+            }
+
+            Assert.That(mutated, Is.True);
+            Assert.That(result, Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            Assert.That(rejected, Is.EqualTo(default(RuntimeTemporalCaptureHandle)));
+            Assert.That(history.Count, Is.EqualTo(1));
+            Assert.That(budget.RetainedBytes, Is.EqualTo(previousBytes));
+            Assert.That(_firstStore.StoreRevision, Is.EqualTo(firstRevision));
+            Assert.That(_secondStore.StoreRevision, Is.EqualTo(secondRevision));
+            Assert.That(_firstStore.DirtyPublishVersion, Is.EqualTo(firstPublish));
+            Assert.That(_secondStore.DirtyPublishVersion, Is.EqualTo(secondPublish));
+            Assert.That(first.ComponentsChanges.ContainsKey(firstHandle.ComponentTypeId), Is.True);
+            Assert.That(second.ComponentsChanges.ContainsKey(secondHandle.ComponentTypeId), Is.True);
+            Assert.That(independent.ComponentsChanges.ContainsKey(firstHandle.ComponentTypeId), Is.True);
+            Assert.That(retained.Copy<RuntimeSnapshotFixture_GRC>(firstHandle).Count, Is.EqualTo(181));
+            Assert.That(retained.Copy<RuntimeSnapshotFixture_GRC>(secondHandle).Count, Is.EqualTo(191));
+            Assert.That(lifecycle.ActiveLeases, Is.EqualTo(callbackStage == 3 ? 2 : 0));
+            var next = Capture(history, 2);
+            Assert.That(next.CaptureId, Is.EqualTo(previous.CaptureId + 1));
+            Assert.That(history.TryRead(next, out var nextRead), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            using (nextRead)
+            {
+                Assert.That(nextRead.Copy<RuntimeSnapshotFixture_GRC>(firstHandle).Count, Is.EqualTo(777));
+                Assert.That(nextRead.Copy<RuntimeSnapshotFixture_GRC>(secondHandle).Count, Is.EqualTo(888));
+            }
+            history.Dispose();
+            retained.Dispose();
+            Assert.That(budget.RetainedBytes, Is.Zero);
+            Assert.That(budget.ActiveReadLeases, Is.Zero);
+            Assert.That(lifecycle.ActiveLeases, Is.Zero);
+        }
+
         [Test]
         public void PinnedBudgetPressureRejectsWithoutEvictingLatestAndRecoversAfterRelease()
         {

@@ -197,6 +197,74 @@ namespace DingoGameObjectsCMS.Tests.Editor
             AssertLive(111, 20);
         }
 
+        [Test]
+        public void SparsePublicationDoesNotCloneUntouchedSharedSnapshotOrSkipCriticalParticipant()
+        {
+            var probe = new RuntimeTemporalPublicationProbeCodec(_registry.Get(typeof(RuntimeSnapshotFixture_GRC)));
+            var state = CreateState(Registry(probe));
+            AssertSuccess(state.BeginConfirmed(default, 8, Dependencies(10), out var ingest));
+            Own(ingest);
+            AssertSuccess(ingest.Set(_first, Value(10)));
+            AssertSuccess(ingest.Set(_second, Value(20)));
+            AssertSuccess(ingest.CommitConfirmed(out var baseline));
+            // Publishing the untouched confirmed frame makes its snapshots the head's shared source.
+            AssertSuccess(state.BeginPrediction(baseline, 9, out var noOp));
+            Own(noOp);
+            AssertSuccess(noOp.Seal(out var initialCandidate));
+            Own(initialCandidate);
+            AssertSuccess(Prepare(state, initialCandidate).Commit());
+            var head = state.Head;
+            var secondComponent = Component(_secondObject);
+            var secondNumbers = secondComponent.Numbers;
+            var secondEntries = secondComponent.Nested.Entries;
+            var secondCallback = secondComponent.Callback;
+            var secondLifecycle = secondComponent.LifecycleCalls;
+            secondComponent.RuntimeStamp = 811;
+            secondComponent.Nested.RuntimeCache = 812;
+            var firstPublish = _firstStore.DirtyPublishVersion;
+            var secondPublish = _secondStore.DirtyPublishVersion;
+            AssertSuccess(state.BeginPrediction(baseline, 10, out var prediction));
+            Own(prediction);
+            AssertSuccess(prediction.Set(_first, Value(111)));
+            AssertSuccess(prediction.Seal(out var candidate));
+            Own(candidate);
+            var clonedValues = new List<int>();
+            var installed = new List<RuntimeSnapshotFixture_GRC>();
+            var participantCalls = 0;
+            probe.TransformClone = clone =>
+            {
+                clonedValues.Add(clone.Count);
+                if (clone.Count == 20)
+                    throw new InvalidOperationException("An untouched shared snapshot must not be cloned during sparse publication.");
+            };
+            probe.BeforeInstall = (target, prepared) => installed.Add(target);
+
+            AssertSuccess(Prepare(state, candidate).Commit(() =>
+            {
+                participantCalls++;
+                AssertLive(111, 20);
+                return RuntimeTemporalHistoryResult.Success;
+            }));
+            probe.TransformClone = null;
+
+            Assert.That(clonedValues, Is.Not.Empty);
+            Assert.That(clonedValues.Contains(20), Is.False);
+            Assert.That(installed, Is.EqualTo(new[] { Component(_firstObject) }));
+            Assert.That(participantCalls, Is.EqualTo(1));
+            Assert.That(state.Head.Version, Is.EqualTo(head.Version + 1));
+            Assert.That(state.Head.Anchor, Is.EqualTo(baseline));
+            Assert.That(Component(_secondObject), Is.SameAs(secondComponent));
+            Assert.That(secondComponent.Numbers, Is.SameAs(secondNumbers));
+            Assert.That(secondComponent.Nested.Entries, Is.SameAs(secondEntries));
+            Assert.That(secondComponent.Callback, Is.SameAs(secondCallback));
+            Assert.That(secondComponent.LifecycleCalls, Is.EqualTo(secondLifecycle));
+            Assert.That(secondComponent.RuntimeStamp, Is.EqualTo(811));
+            Assert.That(secondComponent.Nested.RuntimeCache, Is.EqualTo(812));
+            Assert.That(_firstStore.DirtyPublishVersion, Is.EqualTo(firstPublish + 1));
+            Assert.That(_secondStore.DirtyPublishVersion, Is.EqualTo(secondPublish));
+            AssertLive(111, 20);
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void PendingUnselectedDirtySurvivesPublicationSuccessOrAbort(bool abort)

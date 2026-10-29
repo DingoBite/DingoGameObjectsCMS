@@ -449,6 +449,73 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(state.Status, Is.EqualTo(RuntimeTemporalStateStatus.Ready));
         }
 
+        [TestCase(1, false)]
+        [TestCase(2, false)]
+        [TestCase(1, true)]
+        [TestCase(2, true)]
+        public void RestoreEstimatorDisposalOrRetirementCannotReserveAfterWorkspaceRelease(int estimateStage, bool retireStore)
+        {
+            var probe = new RuntimeTemporalCloneProbeCodec(_registry.Get(typeof(RuntimeSnapshotFixture_GRC)));
+            var registry = new RuntimePatchCodecRegistry(_registry.SchemaHash);
+            registry.Register(probe);
+            _registry = registry;
+            var state = CreateState(true);
+            var head = state.Head;
+            var confirmed = state.Confirmed;
+            var before = _budget.RetainedBytes;
+            Success(state.BeginPrediction(confirmed, 30, out var workspace));
+            Own(workspace);
+            var estimates = 0;
+            var clones = 0;
+            probe.BeforeClone = () => clones++;
+            probe.BeforeEstimate = () =>
+            {
+                estimates++;
+                if (estimates != estimateStage)
+                    return;
+                if (retireStore)
+                    Assert.That(RuntimeStores.RemoveRuntimeStore(_store.Id, _store.Realm), Is.True);
+                else
+                    workspace.Dispose();
+            };
+            RuntimeTemporalHistoryResult result;
+            try
+            {
+                result = workspace.RestoreStructure(_initial);
+            }
+            finally
+            {
+                probe.BeforeClone = null;
+                probe.BeforeEstimate = null;
+            }
+
+            Assert.That(result, Is.EqualTo(RuntimeTemporalHistoryResult.StaleOperation));
+            Assert.That(workspace.State, Is.EqualTo(RuntimeTemporalWorkspaceState.Aborted));
+            Assert.That(estimates, Is.EqualTo(estimateStage));
+            Assert.That(clones, Is.EqualTo(estimateStage - 1), "No codec work may continue after the estimator releases its owner.");
+            Assert.That(_initial.Copy<RuntimeSnapshotFixture_GRC>(_component).Count, Is.EqualTo(10));
+            if (!retireStore)
+            {
+                Assert.That(_budget.RetainedBytes, Is.EqualTo(before));
+                Assert.That(state.Head, Is.EqualTo(head));
+                Assert.That(state.Confirmed, Is.EqualTo(confirmed));
+                Assert.That(((RuntimeSnapshotFixture_GRC)_live.GetById(_typeId)).Count, Is.EqualTo(10));
+                Success(state.BeginPrediction(confirmed, 31, out var retry));
+                Own(retry);
+                retry.Dispose();
+                Assert.That(_budget.RetainedBytes, Is.EqualTo(before));
+            }
+            else
+                Assert.That(state.IsDisposed, Is.True);
+            workspace.Dispose();
+            state.Dispose();
+            _history.Dispose();
+            _initial.Dispose();
+            Assert.That(_budget.RetainedBytes, Is.Zero);
+            Assert.That(_budget.ActiveReadLeases, Is.Zero);
+            Assert.That(_lifecycle.ActiveLeases, Is.Zero);
+        }
+
         private RuntimeTemporalState CreateState(bool whole, bool mixed = false)
         {
             CreateHistory(mixed, 3);

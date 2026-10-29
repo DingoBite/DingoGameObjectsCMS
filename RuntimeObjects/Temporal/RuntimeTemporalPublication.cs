@@ -103,6 +103,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                     var target = _recovery ? baseline : RuntimeTemporalStructurePublication.ComponentAt(_after, binding.Handle).Values;
                     var targetComponent = _recovery ? _owner.StructuralRecovery?.BeforeAt(i) ?? binding.Component : _structure?.TargetAt(i) ?? binding.Component;
                     var presenceChanged = _structure?.ChangesComponent(i) == true;
+                    if (!_recovery && !presenceChanged && ReferenceEquals(baseline, target))
+                        continue;
                     var changed = _recovery || presenceChanged;
                     if (!_recovery && !presenceChanged && baseline != null && target != null)
                     {
