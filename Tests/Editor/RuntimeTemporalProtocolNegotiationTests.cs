@@ -19,7 +19,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(server.ReceiveHello(descriptor, 23).Accepted, Is.True);
             Assert.That(client.ReceiveManifest(server.Manifest.SessionId, server.Manifest.Descriptor, server.Manifest.Assets, server.Manifest.Stores).Accepted, Is.True);
             Assert.That(server.Manifest.Descriptor.SupportedFeatures, Is.EqualTo(RuntimeProtocolFeatures.None));
-            Assert.That(RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES, Is.EqualTo(RuntimeProtocolFeatures.None));
+            Assert.That(RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES, Is.EqualTo(RuntimeProtocolFeatures.TickInput));
         }
 
         [Test]
@@ -51,7 +51,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(RuntimeSessionDescriptorValidator.Validate(supporting, requiring), Is.EqualTo(RuntimeProtocolRejectCode.None));
         }
 
-        [TestCase(RuntimeProtocolFeatures.TickInput)]
         [TestCase(RuntimeProtocolFeatures.CoherentSamples)]
         public void CompiledMetadataCannotAdvertiseUnimplementedDelivery(RuntimeProtocolFeatures feature)
         {
@@ -59,6 +58,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
             descriptor.SupportedFeatures = feature;
             Assert.Throws<InvalidOperationException>(() => Template(descriptor));
             Assert.Throws<InvalidOperationException>(() => new RuntimeSessionClientExpectation(descriptor, Array.Empty<RuntimeAssetCatalogEntry>(), new[] { "test" }));
+        }
+
+        [Test]
+        public void ImplementedTickDeliveryCanBeNegotiatedWithoutAdvertisingCoherentSamples()
+        {
+            var descriptor = Descriptor();
+            descriptor.SupportedFeatures = RuntimeProtocolFeatures.TickInput;
+            var server = new RuntimeSessionServerHandshake(17, Template(descriptor));
+            Assert.That(server.ReceiveHello(descriptor, 23).Accepted, Is.True);
+            Assert.That(server.PeerFeatures, Is.EqualTo(RuntimeProtocolFeatures.TickInput));
+            Assert.That((RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES & RuntimeProtocolFeatures.CoherentSamples), Is.EqualTo(RuntimeProtocolFeatures.None));
         }
 
         [Test]

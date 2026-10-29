@@ -1,9 +1,9 @@
-# Temporal protocol contracts (K2 phase 1)
+# Temporal protocol contracts (K2 phases 1–2)
 
 The temporal protocol extends the existing CMS command codecs and K1 value
-history. This phase defines metadata and compatibility, not a running tick-input
-transport, sample assembler, physics driver or native restore implementation.
-The current production protocol implements no K2 delivery features.
+history. Typed tick-input delivery is implemented as an opt-in profile. Coherent
+sample delivery, temporal ingest, physics drivers and native restore belong to
+later phases. Existing Diggers composition keeps its reliable input profile.
 
 ## Typed consumption
 
@@ -20,7 +20,7 @@ unit; shared fields belong to its original input context, not another action.
 A selected transition collection retains its original order and complete
 element content. The declaration does not silently split elements into separate
 requests. Explicitly independent groups or origins receive independent logical
-unit identities when the tick transport is implemented.
+unit identities in the tick transport.
 
 One empty `OrderedTransition()` group may represent the explicit occurrence of
 a command, including a command with no serialized fields or only shared data.
@@ -82,11 +82,94 @@ declarations, incompatible catalogs and unmet peer requirements fail before
 session readiness. Null/empty new catalog means no corresponding declarations;
 registered non-empty catalogs must exactly match the actual sealed registries.
 
-`RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES` is `None` in this phase.
+`RuntimeProtocolCapabilities.IMPLEMENTED_FEATURES` is `TickInput` in phase 2.
 Local server templates and client expectations reject advertised unimplemented
 delivery features. Pure compatibility validation can describe future mutually
 supported features; that does not enable their runtime owners. Registering
 metadata alone never changes reliable digging or existing hot-stream behavior.
+
+An authoritative TickInput capability requires an installed
+`RuntimeTickInputServerCoordinator` with exactly the same sealed command and
+consumption catalogs. Both peers must advertise support before any tick data is
+admitted. A client capability also requires packet output and a real transport
+budget. CoherentSamples remains gated as unimplemented.
+
+## Tick Input delivery and ownership
+
+The authoritative domain explicitly calls `Register<T>` with an exact binding,
+authenticated connection, actor incarnation, typed validator/binder, current-owner
+fence, explicit retention policy and a first-open-tick assignment function. A
+datagram never creates a registration. The domain provides the authorized binding
+to its client through ordinary reliable CMS state; this transport does not invent
+a private gameplay authorization handshake.
+
+The ready client uses `CreateTickInputOutbox<T>(binding, limits)` on its protocol
+endpoint. The SDK obtains the generated type/profile and installs its actual
+transport budget. Limits describe channel retention and repair resources, not
+per-command TYPE or hand-computed payload sizes. Existing manually constructed
+outboxes may be registered only before their first submission, so an unsendable
+command is refused before origin/unit identities are reserved.
+
+Submit the original typed GRC and explicitly selected generated
+`RuntimeInputUnitSchema` references. A mixed profile does not implicitly produce
+an action because continuous data changed. Each submission freezes one canonical
+encoding and assigns one origin and independently correlated units. Original
+unit ranges are retained even when a packet repairs only one sibling; a receiver
+cannot forget the origin fingerprint while an unseen sibling is still pending.
+
+`SendTickInputs(now)` is driven by the domain's live input cadence, including idle
+steps needed for repair. It does not run Simulate, advance a physics clock or add
+another frame updater. Fair scheduling prioritizes fresh continuous values while
+repairing all still-unowned units. Packet IDs change on repetition; original
+payload, tick, origin/unit IDs and required predecessors do not.
+
+All OrderedTransition groups in a binding form one required causal chain in
+produced order. A later required unit waits for its predecessor even when an
+intermediate unit is rejected. Continuous groups and other bindings proceed
+independently. A stale continuous repair is validated and completed without
+changing control state. A full typed command is decoded afresh for each admitted
+unit; the trusted execution context identifies the only executable unit, kind,
+sender and server assignment. Repairing an edge cannot execute its continuous
+sibling again. The assignment function belongs to the live domain clock; client
+ticks do not authorize backdating or extra simulation steps.
+
+A newer continuous origin becomes the supersession anchor only after valid
+typed transfer and execution; rate/decode/validation or synchronous binder
+refusal cannot suppress a valid older repair. A later asynchronous domain
+refusal does not revive old continuous data or rewrite already terminal no-ops;
+the domain owns its accepted control state and any resulting correction.
+
+Custody ACK is issued only after immutable bounded queue ownership. It stops
+retransmission without proving domain processing, Store publication or native
+application. Mirror carries data and custody on Unreliable; sparse custody may be
+truncated to fit the actual packet budget without advancing its prefix. Omitted
+units continue repair. Each final unit receipt and explicit binding retirement
+use Reliable. Woven readers use custom bounded SDK framing; nested counts and
+remaining bytes are checked before allocation. Packet sizing includes Mirror's
+message identifier, length prefix and batching overhead; oversize inputs fail
+explicitly rather than relying on unreliable fragmentation.
+
+`Processed(stores)` schedules shared Store quiescence before success. Unit receipts
+may complete out of order and have a cumulative prefix below their own sequence.
+A reject completes only its exact unit and never confirms an unfinished lower
+unit. Ordinary reliable Input receipt behavior is unchanged. UnitFinalized exposes
+the exact consumption fact/assignment for the future completed-sample owner;
+phase 2 does not assemble or apply a physical consumption proof.
+
+Outbox payload/trace survives custody and successful receipts until an explicitly
+applied consumption proof releases it. Sample-before-receipt remains correlatable;
+contradictory sparse receipt/proof dispositions are refused in either order. The
+future temporal bridge is responsible for the provenance of applied proofs.
+
+Retention counts, charged bytes, sequence distance and repair age are explicit
+bounded policies. Required gaps expire explicitly; idle held input does not gain
+a new inactivity timeout. Repetition does not refresh the original capture tick
+or receipt age. Exhaustion, conflicting immutable content and ambiguous errors
+after domain ingestion or flush retire the binding for recovery rather than claim
+a no-effect rejection. Exact binding identities cannot be reused within a session;
+new owners require a new registration epoch. Session/connection replacement and
+disposal release pending resources and fence late completions. Advanced recovery
+and completed-sample integration remain phases 4–5.
 
 The protocol context validates generated input semantics and coherent profiles
 against its exact schemas. The future physics module supplies completed clock

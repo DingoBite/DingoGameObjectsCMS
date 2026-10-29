@@ -59,6 +59,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimeCommandRegistry CommandRegistry;
         public readonly RuntimeCommandEnvelopeEncoder CommandEncoder;
         public readonly RuntimeInputCoordinator Inputs;
+        public readonly RuntimeTickInputServerCoordinator TickInputs;
         public readonly RuntimeCommandSchemaRegistry InputSchema;
         public readonly RuntimeTypedCommandCoordinator TypedCommands;
         public readonly RuntimeCommandSchemaRegistry CommandSchema;
@@ -95,7 +96,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeCommandSchemaRegistry commandSchema = null,
             RuntimeServerCommandCoordinator serverCommands = null,
             RuntimeCommandSchemaRegistry serverCommandSchema = null,
-            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles = null)
+            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles = null,
+            RuntimeTickInputServerCoordinator tickInputs = null)
             : this(
                 manifestTemplate,
                 RuntimeSessionClientExpectation.FromServerTemplate(manifestTemplate),
@@ -121,7 +123,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 commandSchema,
                 serverCommands,
                 serverCommandSchema,
-                coherentSampleProfiles) { }
+                coherentSampleProfiles,
+                tickInputs) { }
 
         public RuntimeProtocolContext(
             RuntimeSessionClientExpectation clientExpectation,
@@ -147,7 +150,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeCommandSchemaRegistry commandSchema = null,
             RuntimeServerCommandCoordinator serverCommands = null,
             RuntimeCommandSchemaRegistry serverCommandSchema = null,
-            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles = null)
+            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles = null,
+            RuntimeTickInputServerCoordinator tickInputs = null)
             : this(
                 null,
                 clientExpectation,
@@ -173,7 +177,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 commandSchema,
                 serverCommands,
                 serverCommandSchema,
-                coherentSampleProfiles) { }
+                coherentSampleProfiles,
+                tickInputs) { }
 
         private RuntimeProtocolContext(
             RuntimeSessionManifestTemplate manifestTemplate,
@@ -200,7 +205,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             RuntimeCommandSchemaRegistry commandSchema,
             RuntimeServerCommandCoordinator serverCommands,
             RuntimeCommandSchemaRegistry serverCommandSchema,
-            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles)
+            RuntimeCoherentSampleProfileRegistry coherentSampleProfiles,
+            RuntimeTickInputServerCoordinator tickInputs)
         {
             if (manifestTemplate == null && clientExpectation == null)
                 throw new ArgumentException("Protocol context requires a server manifest or client expectation.");
@@ -233,6 +239,13 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             var consumptionHash = inputSchema != null && inputSchema.ConsumptionCount > 0 ? inputSchema.ConsumptionCatalogHash : string.Empty;
             if (!string.Equals(descriptor.InputConsumptionCatalogHash ?? string.Empty, consumptionHash, StringComparison.Ordinal))
                 throw new InvalidOperationException("Protocol descriptor does not match the sealed input consumption catalog.");
+            var tickInputEnabled = (descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0;
+            if (tickInputEnabled && (inputSchema == null || inputSchema.ConsumptionCount == 0))
+                throw new InvalidOperationException("Tick Input requires a generated consumption catalog.");
+            if (tickInputs != null && (manifestTemplate == null || !tickInputEnabled || inputSchema == null || !string.Equals(tickInputs.Schema.CatalogHash, inputSchema.CatalogHash, StringComparison.Ordinal) || !string.Equals(tickInputs.Schema.ConsumptionCatalogHash, inputSchema.ConsumptionCatalogHash, StringComparison.Ordinal)))
+                throw new InvalidOperationException("Tick Input processing requires an authoritative context with the same negotiated consumption catalog.");
+            if (manifestTemplate != null && tickInputEnabled && tickInputs == null)
+                throw new InvalidOperationException("An authoritative Tick Input capability requires an installed coordinator.");
             CoherentSampleProfiles = coherentSampleProfiles ?? RuntimeCoherentSampleProfileRegistry.CreateEmptySealed();
             if (!CoherentSampleProfiles.IsSealed)
                 throw new InvalidOperationException("Protocol requires a sealed coherent sample profile registry.");
@@ -253,6 +266,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             CommandsBus = commandsBus;
             CommandRegistry = commandRegistry;
             Inputs = inputs;
+            TickInputs = tickInputs;
             InputSchema = inputSchema;
             TypedCommands = typedCommands;
             CommandSchema = commandSchema;

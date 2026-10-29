@@ -27,6 +27,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Action<int, ulong, RuntimeCommandResult> SessionCommandResult;
         public readonly Action<int, ulong, RuntimeCommandEnvelope> ServerCommand;
         public readonly RuntimeCommandTransportBudgetCheck ServerCommandFitsTransport;
+        public readonly Action<int, RuntimeTickInputOwnershipAck> TickInputOwnership;
+        public readonly Action<int, RuntimeTickInputReceiptEnvelope> TickInputReceipt;
+        public readonly Action<int, RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> TickInputRetired;
 
         public RuntimeProtocolServerOutput(
             Action<int, RuntimeSessionManifestSnapshot> manifest,
@@ -44,7 +47,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<int, ulong, RuntimeInputReceipt> inputReceipt = null,
             Action<int, ulong, RuntimeCommandResult> sessionCommandResult = null,
             Action<int, ulong, RuntimeCommandEnvelope> serverCommand = null,
-            RuntimeCommandTransportBudgetCheck serverCommandFitsTransport = null)
+            RuntimeCommandTransportBudgetCheck serverCommandFitsTransport = null,
+            Action<int, RuntimeTickInputOwnershipAck> tickInputOwnership = null,
+            Action<int, RuntimeTickInputReceiptEnvelope> tickInputReceipt = null,
+            Action<int, RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> tickInputRetired = null)
         {
             Manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
             Reject = reject ?? throw new ArgumentNullException(nameof(reject));
@@ -62,6 +68,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             SessionCommandResult = sessionCommandResult;
             ServerCommand = serverCommand;
             ServerCommandFitsTransport = serverCommandFitsTransport;
+            TickInputOwnership = tickInputOwnership;
+            TickInputReceipt = tickInputReceipt;
+            TickInputRetired = tickInputRetired;
             BaselineChunkPayloadBytes = baselineChunkPayloadBytes
                                         ?? throw new ArgumentNullException(
                                             nameof(baselineChunkPayloadBytes));
@@ -110,6 +119,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new InvalidOperationException("Protocol server requires an authoritative manifest template.");
             if (context.Inputs != null && output.InputReceipt == null)
                 throw new InvalidOperationException("Input processing requires a protocol receipt output.");
+            if (context.TickInputs != null && (output.TickInputOwnership == null || output.TickInputReceipt == null || output.TickInputRetired == null))
+                throw new InvalidOperationException("Tick Input processing requires ownership, final receipt and retirement outputs.");
             if (firstSessionId == 0)
                 throw new ArgumentOutOfRangeException(nameof(firstSessionId));
 
@@ -152,6 +163,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 _stores.Add(storeReference, state);
             }
             RuntimeStores.StoreLifecycleChanged += OnStoreLifecycleChanged;
+            if (context.TickInputs != null)
+                context.TickInputs.BindingRetired += OnTickInputBindingRetired;
         }
 
         public void AddConnection(int connectionId)
@@ -168,6 +181,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _telemetry.RemoveConnection(connectionId);
             _context.CommandRegistry?.RemoveConnection(connectionId);
             _context.Inputs?.RemoveConnection(connectionId);
+            _context.TickInputs?.RemoveConnection(connectionId);
             _context.TypedCommands?.RemoveConnection(connectionId);
             ConnectionRemoved?.Invoke(connectionId);
         }
@@ -740,6 +754,40 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             return sent;
         }
 
+        public bool ReceiveTickInput(int connectionId, RuntimeTickInputPacket packet, double nowSeconds)
+        {
+            if (_disposed || _sessionInvalidated || packet == null || _context.TickInputs == null || !_connections.TryGetValue(connectionId, out var connection))
+                return false;
+            var binding = packet.Identity.Binding;
+            bool IsCurrent() => !_disposed && !_sessionInvalidated && IsCurrentConnection(connectionId, connection) && connection.Handshake?.CanCreateReplica == true && connection.Handshake.SessionId == binding.SessionId;
+            if (!IsCurrent() || (connection.Handshake.PeerFeatures & _context.ManifestTemplate.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) == 0)
+                return false;
+            var authority = new RuntimeCommandAuthority(connectionId, true, generation => AllowsGeneration(connection, generation), binding.Actor.Store.StoreGeneration, target => IsAcknowledged(connection, target));
+            _context.TickInputs.Receive(packet, authority, nowSeconds, ack =>
+            {
+                if (IsCurrent())
+                    _output.TickInputOwnership(connectionId, ack);
+            }, receipt =>
+            {
+                if (IsCurrent())
+                    _output.TickInputReceipt(connectionId, receipt);
+            }, IsCurrent);
+            return true;
+        }
+
+        public void MaintainTickInputs(double nowSeconds)
+        {
+            if (!_disposed && !_sessionInvalidated)
+                _context.TickInputs?.Tick(nowSeconds);
+        }
+
+        private void OnTickInputBindingRetired(RuntimeTickInputServerRegistration registration, RuntimeTickInputBindingRetirementReason reason)
+        {
+            if (_disposed || _sessionInvalidated || !_connections.TryGetValue(registration.SenderConnectionId, out var connection) || connection.Handshake?.CanCreateReplica != true || connection.Handshake.SessionId != registration.Binding.SessionId)
+                return;
+            _output.TickInputRetired(registration.SenderConnectionId, registration.Binding, reason);
+        }
+
         public void ReceiveInput(int connectionId, ulong sessionId, in RuntimeCommandEnvelope envelope, double nowSeconds)
         {
             if (_disposed || _sessionInvalidated)
@@ -967,6 +1015,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (_disposed)
                 return;
             _disposed = true;
+            if (_context.TickInputs != null)
+                _context.TickInputs.BindingRetired -= OnTickInputBindingRetired;
             if (HasCheckpointProvider(_context))
             {
                 _context.CommandsBus.Journal.EntryRecorded -= OnJournalEntryRecorded;

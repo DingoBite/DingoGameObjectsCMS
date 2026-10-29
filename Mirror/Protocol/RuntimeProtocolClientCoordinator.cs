@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
@@ -22,6 +23,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Action<ulong, RuntimeCommandEnvelope> Input;
         public readonly Action<ulong, RuntimeCommandEnvelope> SessionCommand;
         public readonly RuntimeCommandTransportBudgetCheck CommandFitsTransport;
+        public readonly Action<RuntimeTickInputPacket> TickInput;
+        public readonly Func<RuntimeTickInputPacket, bool> TickInputFitsTransport;
 
         public RuntimeProtocolClientOutput(
             Action<RuntimeSessionDescriptor, ulong> hello,
@@ -33,7 +36,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<RtCommandJournalResyncData> journalResync = null,
             Action<ulong, RuntimeCommandEnvelope> input = null,
             Action<ulong, RuntimeCommandEnvelope> sessionCommand = null,
-            RuntimeCommandTransportBudgetCheck commandFitsTransport = null)
+            RuntimeCommandTransportBudgetCheck commandFitsTransport = null,
+            Action<RuntimeTickInputPacket> tickInput = null,
+            Func<RuntimeTickInputPacket, bool> tickInputFitsTransport = null)
         {
             Hello = hello ?? throw new ArgumentNullException(nameof(hello));
             Ready = ready ?? throw new ArgumentNullException(nameof(ready));
@@ -45,6 +50,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Input = input;
             SessionCommand = sessionCommand;
             CommandFitsTransport = commandFitsTransport;
+            TickInput = tickInput;
+            TickInputFitsTransport = tickInputFitsTransport;
         }
     }
 
@@ -73,6 +80,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private ulong _nextInputSequence;
         private ulong _inputCommittedThrough;
         private readonly HashSet<ulong> _pendingInputs = new();
+        private readonly Dictionary<RuntimeTickInputBindingIdentity, RuntimeTickInputOutbox> _tickInputOutboxes = new();
+        private readonly HashSet<RuntimeTickInputBindingIdentity> _usedTickInputBindings = new();
+        private bool _retiringTickInputs;
         private RuntimeCheckpointBoundary? _initialCheckpointBoundary;
         private RuntimeRecoveryCheckpoint _initialRecoveryCheckpoint;
         private RuntimeCommandJournalCatchupReceiver _journalReceiver;
@@ -91,6 +101,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public event Action<RuntimeCommandResult> CommandResultReceived;
         public event Action<RuntimeInputReceipt> InputReceiptReceived;
+        public event Action<RuntimeTickInputReceiptEnvelope> TickInputReceiptReceived;
+        public event Action<RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> TickInputRetired;
         public event Action<RuntimeStateStreamFrame> StateStreamFrameReceived;
         public event Action<bool> ReplicaReadyChanged;
 
@@ -107,6 +119,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             _context = context ?? throw new ArgumentNullException(nameof(context));
             _output = output ?? throw new ArgumentNullException(nameof(output));
+            if ((context.ClientExpectation.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0 && (output.TickInput == null || output.TickInputFitsTransport == null))
+                throw new InvalidOperationException("Tick Input capability requires a packet output and actual transport budget.");
             _telemetry = telemetry ?? new RuntimeNetworkTelemetry();
             _handshake = new RuntimeSessionClientHandshake(clientNonce, context.ClientExpectation);
             _stagingRealms = new RuntimeReplicaStagingRealms();
@@ -209,6 +223,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 + $"stores={stores?.Count ?? 0}; resetting initial publication state.");
 
             _initialStores.Clear();
+            ClearTickInputs(true);
             _pendingInputs.Clear();
             _pendingCommands.Clear();
             _nextCommandSequence = 0;
@@ -515,6 +530,134 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             return _context.ServerCommands.Receive(envelope, Current);
         }
 
+        /// <summary>Transfers lifecycle ownership to the session. The authoritative binding is supplied by the owning domain's CMS state.</summary>
+        public RuntimeTickInputOutbox CreateTickInputOutbox<T>(RuntimeTickInputBindingIdentity binding, RuntimeTickInputOutboxLimits limits) where T : GameRuntimeComponent, ICommandLogic
+        {
+            if (!CanUseTickInputs())
+                return null;
+            var outbox = new RuntimeTickInputOutbox(_context.InputSchema, typeof(T), RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Client), binding, limits);
+            if (RegisterTickInputOutbox(outbox))
+                return outbox;
+            outbox.Dispose();
+            return null;
+        }
+
+        public bool RegisterTickInputOutbox(RuntimeTickInputOutbox outbox)
+        {
+            if (!CanUseTickInputs() || outbox == null || !outbox.IsActive || outbox.Binding.SessionId != SessionId || _usedTickInputBindings.Count >= RuntimeTickInputPacketCodec.MAX_ORIGINS || _usedTickInputBindings.Contains(outbox.Binding))
+                return false;
+            if (!string.Equals(outbox.Schema.CatalogHash, _context.InputSchema.CatalogHash, StringComparison.Ordinal) || !string.Equals(outbox.Schema.ConsumptionCatalogHash, _context.InputSchema.ConsumptionCatalogHash, StringComparison.Ordinal))
+                return false;
+            var actor = outbox.Binding.Actor;
+            if (!_handshake.Manifest.ContainsStore(actor.Store) || !RuntimeStores.TryGetRuntimeStore(actor.Store.StoreId, actor.Store.StoreGeneration, StoreRealm.Client, out var store) || !store.TryTakeRO(actor.ObjectId, out _))
+                return false;
+            if (!outbox.BindTransportBudget(_output.TickInputFitsTransport))
+                return false;
+            _tickInputOutboxes.Add(outbox.Binding, outbox);
+            _usedTickInputBindings.Add(outbox.Binding);
+            outbox.Retired += () => OnTickInputOutboxRetired(outbox);
+            return true;
+        }
+
+        private void OnTickInputOutboxRetired(RuntimeTickInputOutbox outbox)
+        {
+            if (!_tickInputOutboxes.TryGetValue(outbox.Binding, out var current) || !ReferenceEquals(current, outbox))
+                return;
+            _tickInputOutboxes.Remove(outbox.Binding);
+            if (!_disposed && !_retiringTickInputs)
+                TickInputRetired?.Invoke(outbox.Binding, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+        }
+
+        /// <summary>Called by the domain's live input cadence, including idle input steps needed for repair. Does not advance a simulation clock.</summary>
+        public int SendTickInputs(double nowSeconds)
+        {
+            if (!CanUseTickInputs())
+                return 0;
+            var sent = 0;
+            foreach (var outbox in new List<RuntimeTickInputOutbox>(_tickInputOutboxes.Values))
+            {
+                if (!CanUseTickInputs())
+                    break;
+                if (outbox.State == RuntimeTickInputOutboxState.RepairUnavailable)
+                {
+                    RetireTickInput(outbox.Binding, RuntimeTickInputBindingRetirementReason.RepairExpired);
+                    continue;
+                }
+                if (!outbox.IsActive)
+                    continue;
+                var result = outbox.BuildPacket(nowSeconds);
+                if (result.Code == RuntimeTickInputOutboxCode.RepairExpired)
+                {
+                    RetireTickInput(outbox.Binding, RuntimeTickInputBindingRetirementReason.RepairExpired);
+                    continue;
+                }
+                if (result.Code is RuntimeTickInputOutboxCode.PayloadTooLarge or RuntimeTickInputOutboxCode.SequenceExhausted or RuntimeTickInputOutboxCode.TransportUnavailable)
+                {
+                    RetireTickInput(outbox.Binding, RuntimeTickInputBindingRetirementReason.WindowExceeded);
+                    continue;
+                }
+                if (result.Packet == null)
+                    continue;
+                if (!_output.TickInputFitsTransport(result.Packet))
+                {
+                    RetireTickInput(outbox.Binding, RuntimeTickInputBindingRetirementReason.WindowExceeded);
+                    continue;
+                }
+                if (!CanUseTickInputs() || !outbox.IsActive)
+                    continue;
+                _output.TickInput(result.Packet);
+                sent++;
+            }
+            return sent;
+        }
+
+        public bool ReceiveTickInputOwnership(RuntimeTickInputOwnershipAck ack) => CanUseTickInputs() && ack != null && ack.Binding.SessionId == SessionId && _tickInputOutboxes.TryGetValue(ack.Binding, out var outbox) && outbox.ReceiveOwnershipAck(ack);
+
+        public bool ReceiveTickInputReceipt(RuntimeTickInputReceiptEnvelope envelope)
+        {
+            if (!CanUseTickInputs() || envelope == null || envelope.Unit.Binding.SessionId != SessionId || !_tickInputOutboxes.TryGetValue(envelope.Unit.Binding, out var outbox))
+                return false;
+            foreach (var dependency in envelope.Receipt.Stores)
+            {
+                if (!_handshake.Manifest.ContainsStore(dependency.Store))
+                    return false;
+            }
+            if (!outbox.ReceiveReceipt(envelope))
+                return false;
+            TickInputReceiptReceived?.Invoke(envelope);
+            return true;
+        }
+
+        public bool RetireTickInput(RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason)
+        {
+            if (_disposed || !Enum.IsDefined(typeof(RuntimeTickInputBindingRetirementReason), reason) || !_tickInputOutboxes.TryGetValue(binding, out var outbox) || outbox.IsRetired)
+                return false;
+            _tickInputOutboxes.Remove(binding);
+            outbox.Dispose();
+            TickInputRetired?.Invoke(binding, reason);
+            return true;
+        }
+
+        private bool CanUseTickInputs() => !_disposed && !_retiringTickInputs && _initialPublicationComplete && _handshake.State == RuntimeSessionHandshakeState.Ready && _context.InputSchema != null && _output.TickInput != null && (_context.ClientExpectation.Descriptor.SupportedFeatures & _handshake.Manifest.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0;
+
+        private void ClearTickInputs(bool resetBindings = false)
+        {
+            if (_retiringTickInputs)
+                return;
+            _retiringTickInputs = true;
+            try
+            {
+                foreach (var outbox in new List<RuntimeTickInputOutbox>(_tickInputOutboxes.Values))
+                {
+                    outbox.Dispose();
+                }
+                _tickInputOutboxes.Clear();
+                if (resetBindings)
+                    _usedTickInputBindings.Clear();
+            }
+            finally { _retiringTickInputs = false; }
+        }
+
         public ulong SendInput(GameRuntimeCommand command, uint expectedGeneration)
         {
             if (_disposed || !_initialPublicationComplete || _handshake.State != RuntimeSessionHandshakeState.Ready || _context.InputSchema == null || _output.Input == null)
@@ -708,6 +851,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (_disposed)
                 return;
             _disposed = true;
+            ClearTickInputs(true);
             if (_context.CommandsBus != null)
                 _context.CommandsBus.ClearOutboundDispatcher(_outboundDispatcher);
             foreach (var pair in _initialStores)
@@ -1315,6 +1459,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private void SetReplicaReady(bool ready)
         {
+            if (!ready)
+                ClearTickInputs();
             if (_initialPublicationComplete == ready && RuntimeExecutionContext.IsReplicaReady == ready)
                 return;
             Trace(

@@ -67,7 +67,10 @@ namespace DingoGameObjectsCMS.Mirror
                     SendInputReceipt,
                     SendSessionCommandResult,
                     SendServerCommandMessage,
-                    RuntimeServerCommandTransportBudget.Fits),
+                    RuntimeServerCommandTransportBudget.Fits,
+                    SendTickInputOwnership,
+                    SendTickInputReceipt,
+                    SendTickInputRetired),
                 allocateSessionId: AllocateSessionId);
             _coordinator.ConnectionInvalidated += DisconnectInvalidatedConnection;
 
@@ -80,6 +83,7 @@ namespace DingoGameObjectsCMS.Mirror
                 requireAuthentication: true);
             NetworkServer.RegisterHandler<RtCommandEnvelope>(OnCommand, requireAuthentication: true);
             NetworkServer.RegisterHandler<RtInputEnvelope>(OnInput, requireAuthentication: true);
+            NetworkServer.RegisterHandler<RtTickInputPacket>(OnTickInput, requireAuthentication: true);
             _lastStateStreamTickTime = NetworkTime.localTime;
             CoroutineParent.AddLateUpdater(this, TickStateStreams, RuntimeStore.UPDATE_ORDER + 3);
             Trace("Endpoint created; Mirror handlers registered.");
@@ -170,6 +174,7 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkServer.UnregisterHandler<RtCommandJournalResyncRequest>();
             NetworkServer.UnregisterHandler<RtCommandEnvelope>();
             NetworkServer.UnregisterHandler<RtInputEnvelope>();
+            NetworkServer.UnregisterHandler<RtTickInputPacket>();
             CoroutineParent.RemoveLateUpdater(this);
             _coordinator.ConnectionInvalidated -= DisconnectInvalidatedConnection;
             _coordinator.Dispose();
@@ -180,6 +185,7 @@ namespace DingoGameObjectsCMS.Mirror
             if (_coordinator.IsSessionInvalidated)
                 return;
             var now = NetworkTime.localTime;
+            _coordinator.MaintainTickInputs(now);
             if (now - _lastStateStreamTickTime < RuntimeStateStreamProtocol.SEND_INTERVAL_SECONDS)
                 return;
             _lastStateStreamTickTime = now;
@@ -233,6 +239,40 @@ namespace DingoGameObjectsCMS.Mirror
                 + $"payload={message.Value.Payload?.Length ?? 0}.");
             _coordinator.ReceiveCommand(connection.connectionId, message.SessionId, message.Value, NetworkTime.localTime);
         }
+
+        private void OnTickInput(NetworkConnectionToClient connection, RtTickInputPacket message) => _coordinator.ReceiveTickInput(connection.connectionId, message.Value, NetworkTime.localTime);
+
+        private static void SendTickInputOwnership(int connectionId, RuntimeTickInputOwnershipAck ack)
+        {
+            var count = Math.Min(ack.SparseRetainedSequences.Count, RuntimeTickInputPacketCodec.MAX_UNITS);
+            while (true)
+            {
+                var sparse = new ulong[count];
+                for (var i = 0; i < count; i++)
+                {
+                    sparse[i] = ack.SparseRetainedSequences[i];
+                }
+                var message = new RtTickInputOwnership { Value = new RuntimeTickInputOwnershipAck(ack.Binding, ack.RetainedThrough, sparse) };
+                if (RuntimeTickInputTransportBudget.FitsControl(message, Channels.Unreliable))
+                {
+                    RequireConnection(connectionId).Send(message, Channels.Unreliable);
+                    return;
+                }
+                if (count == 0)
+                    throw new InvalidOperationException("Transport cannot carry a tick input ownership header.");
+                count /= 2;
+            }
+        }
+
+        private static void SendTickInputReceipt(int connectionId, RuntimeTickInputReceiptEnvelope receipt)
+        {
+            var message = new RtTickInputReceipt { Value = receipt };
+            if (!RuntimeTickInputTransportBudget.FitsControl(message, Channels.Reliable))
+                throw new InvalidOperationException("Tick Input receipt exceeds the reliable transport budget.");
+            RequireConnection(connectionId).Send(message, Channels.Reliable);
+        }
+
+        private static void SendTickInputRetired(int connectionId, RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason) => RequireConnection(connectionId).Send(new RtTickInputRetired { Binding = binding, Reason = reason }, Channels.Reliable);
 
         private void OnInput(NetworkConnectionToClient connection, RtInputEnvelope message)
         {

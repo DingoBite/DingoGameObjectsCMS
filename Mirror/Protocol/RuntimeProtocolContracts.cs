@@ -34,7 +34,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     public static class RuntimeProtocolCapabilities
     {
         public const RuntimeProtocolFeatures KNOWN_FEATURES = RuntimeProtocolFeatures.TickInput | RuntimeProtocolFeatures.CoherentSamples;
-        public const RuntimeProtocolFeatures IMPLEMENTED_FEATURES = RuntimeProtocolFeatures.None;
+        public const RuntimeProtocolFeatures IMPLEMENTED_FEATURES = RuntimeProtocolFeatures.TickInput;
 
         public static bool IsDeclarationValid(in RuntimeSessionDescriptor descriptor)
         {
@@ -42,7 +42,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return false;
             if (!IsCatalogHash(descriptor.InputConsumptionCatalogHash) || !IsCatalogHash(descriptor.CoherentSampleCatalogHash))
                 return false;
-            if ((descriptor.RequiredFeatures & RuntimeProtocolFeatures.TickInput) != 0 && (string.IsNullOrEmpty(descriptor.InputCatalogHash) || string.IsNullOrEmpty(descriptor.InputConsumptionCatalogHash)))
+            if ((descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0 && (string.IsNullOrEmpty(descriptor.InputCatalogHash) || string.IsNullOrEmpty(descriptor.InputConsumptionCatalogHash)))
                 return false;
             if ((descriptor.RequiredFeatures & RuntimeProtocolFeatures.CoherentSamples) != 0 && string.IsNullOrEmpty(descriptor.CoherentSampleCatalogHash))
                 return false;

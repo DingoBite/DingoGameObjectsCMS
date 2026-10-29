@@ -428,6 +428,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public RuntimeSessionHandshakeState State { get; private set; }
         public ulong ClientNonce { get; private set; }
+        public RuntimeProtocolFeatures PeerFeatures { get; private set; }
         public RuntimeSessionManifestSnapshot Manifest => _manifest;
         public bool CanCreateReplica => State == RuntimeSessionHandshakeState.Ready;
 
@@ -479,6 +480,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             }
 
             ClientNonce = clientNonce;
+            PeerFeatures = descriptor.SupportedFeatures;
             State = RuntimeSessionHandshakeState.ManifestSent;
             return RuntimeSessionHandshakeResult.Success();
         }

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using DingoGameObjectsCMS.AssetLibrary;
+using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.Mirror.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
@@ -19,6 +20,7 @@ using Unity.Collections;
 using Unity.Entities;
 using UnityEngine;
 using UnityEngine.Scripting;
+using Hash128 = UnityEngine.Hash128;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -68,6 +70,15 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
+    public class RuntimeTickInputProtocolTestCodec : RuntimeInputProtocolTestCodec
+    {
+        public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
+        {
+            field = fieldId == 0 ? typeof(RuntimeInputProtocolTestCommand).GetField(nameof(RuntimeInputProtocolTestCommand.Value)) : null;
+            return field != null;
+        }
+    }
+
     public class RuntimeInputProtocolTests
     {
         private World _world;
@@ -82,6 +93,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeStateStreamProfileRegistry _streams;
         private RuntimeCommandSchemaRegistry _schema;
         private RuntimeInputCoordinator _inputs;
+        private RuntimeTickInputServerCoordinator _tickInputs;
+        private GameAsset _tickAsset;
         private RuntimeTypedCommandCoordinator _typedCommands;
         private RuntimeServerCommandCoordinator _serverCommands;
         private RuntimeProtocolServerCoordinator _server;
@@ -100,6 +113,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _executed = 0;
             _typedCommands = null;
             _serverCommands = null;
+            _tickInputs = null;
+            _tickAsset = null;
             RuntimeStores.ResetState();
             if (CoroutineParent.GetNoCheck() == null)
             {
@@ -134,10 +149,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _client?.Dispose();
                 _server?.Dispose();
                 _inputs?.Dispose();
+                _tickInputs?.Dispose();
                 _typedCommands?.Dispose();
                 _serverCommands?.Dispose();
                 RuntimeStores.ResetState();
                 _templates?.Clear();
+                if (_tickAsset != null)
+                    UnityEngine.Object.DestroyImmediate(_tickAsset);
                 if (_world != null && _world.IsCreated)
                     _world.Dispose();
                 if (_ownedCoroutineParent != null)
@@ -628,6 +646,137 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(sent[1].ClientSequence, Is.EqualTo(2));
             Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(2, RuntimeCommandRejectCode.None)), Is.True);
             Assert.That(_client.ReceiveCommandResult(7, new RuntimeCommandResult(1, RuntimeCommandRejectCode.None)), Is.False);
+        }
+
+        [Test]
+        public void TickSessionRequiresInstalledCapabilitiesAndAuthoritativeCoordinator()
+        {
+            ConfigureTickCatalog(out _);
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolServerCoordinator(TickContext(true), new RuntimeProtocolServerOutput((_, _) => { }, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => 1024)));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolClientCoordinator(TickContext(false), new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => { }), 2));
+        }
+
+        [Test]
+        public void TickSessionRoutesAuthenticatedActorInputAndSeparatesCustodyFromFinalReceipt()
+        {
+            ConfigureTickCatalog(out var actor);
+            var packets = new List<RuntimeTickInputPacket>();
+            CreateTickSession(packets, true);
+            var binding = new RuntimeTickInputBindingIdentity(7, 1, 1, 1, actor, 1);
+            var receipts = new List<RuntimeTickInputReceiptEnvelope>();
+            RuntimeTickInputCompletion pending = null;
+            using var registration = _tickInputs.Register<RuntimeInputProtocolTestCommand>(binding, 1, (command, context, completion) =>
+            {
+                Assert.That(context.SenderConnectionId, Is.EqualTo(1));
+                Assert.That(context.Assignment.ServerTick, Is.EqualTo(106));
+                command.Executor = () => _executed++;
+                pending = completion;
+            }, (in RuntimeInputProtocolTestCommand command, in RuntimeCommandAuthority authority) => RuntimeCommandRejectCode.None, unit => new RuntimeTickInputServerAssignment(unit.Unit, 4, 1, 1, 106), TickServerPolicy(), new RuntimeCommandRatePolicy(100, 100), () => true);
+            _client.TickInputReceiptReceived += receipts.Add;
+            using var box = _client.CreateTickInputOutbox<RuntimeInputProtocolTestCommand>(binding, TickOutboxLimits());
+            Assert.That(box, Is.Not.Null);
+            Assert.That(box.Submit(Command(17), 100, 0, new uint[] { 1 }).Accepted, Is.True);
+            Assert.That(_client.SendTickInputs(0), Is.EqualTo(1));
+            Assert.That(_server.ReceiveTickInput(99, packets[0], 0), Is.False);
+            Assert.That(_executed, Is.Zero);
+            Assert.That(_server.ReceiveTickInput(1, packets[0], 0), Is.True);
+            Assert.That(_executed, Is.EqualTo(1));
+            Assert.That(_client.SendTickInputs(0.1), Is.Zero, "Custody stops retransmission without completing the unit.");
+            Assert.That(receipts, Is.Empty);
+            pending.Processed(_store);
+            _tickInputs.FlushCompletions();
+            Assert.That(receipts.Count, Is.EqualTo(1));
+            Assert.That(receipts[0].Receipt.Accepted, Is.True);
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(1), "A receipt cannot release physical prediction history.");
+            _server.ReceiveTickInput(1, packets[0], 0.2);
+            Assert.That(_executed, Is.EqualTo(1));
+            Assert.That(receipts.Count, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void TickBindingAndDelayedCompletionCannotCrossConnectionReplacement()
+        {
+            ConfigureTickCatalog(out var actor);
+            var packets = new List<RuntimeTickInputPacket>();
+            CreateTickSession(packets, true);
+            var binding = new RuntimeTickInputBindingIdentity(7, 1, 1, 1, actor, 1);
+            RuntimeTickInputCompletion pending = null;
+            using var registration = _tickInputs.Register<RuntimeInputProtocolTestCommand>(binding, 1, (_, _, completion) => pending = completion, (in RuntimeInputProtocolTestCommand command, in RuntimeCommandAuthority authority) => RuntimeCommandRejectCode.None, unit => new RuntimeTickInputServerAssignment(unit.Unit, 4, 1, 1, 106), TickServerPolicy(), new RuntimeCommandRatePolicy(100, 100), () => true);
+            using var box = _client.CreateTickInputOutbox<RuntimeInputProtocolTestCommand>(binding, TickOutboxLimits());
+            Assert.That(box.Submit(Command(1), 100, 0, new uint[] { 1 }).Accepted, Is.True);
+            _client.SendTickInputs(0);
+            _server.ReceiveTickInput(1, packets.Single(), 0);
+            Assert.That(pending, Is.Not.Null);
+            _server.RemoveConnection(1);
+            _server.AddConnection(1);
+            pending.Processed(_store);
+            _tickInputs.FlushCompletions();
+            Assert.That(pending.IsCurrent, Is.False);
+            Assert.That(_server.ReceiveTickInput(1, packets.Single(), 1), Is.False);
+            Assert.That(_client.ReceiveReject(RuntimeProtocolRejectCode.SessionNotReady, "Connection replaced").Accepted, Is.False);
+            Assert.That(box.IsRetired, Is.True);
+            Assert.That(box.RetainedBytes, Is.Zero);
+        }
+
+        [Test]
+        public void OptionalTickCapabilityCannotBeUsedWhenPeerDidNotNegotiateIt()
+        {
+            ConfigureTickCatalog(out var actor);
+            CreateTickSession(new List<RuntimeTickInputPacket>(), false);
+            var binding = new RuntimeTickInputBindingIdentity(7, 1, 1, 1, actor, 1);
+            Assert.That(_client.CreateTickInputOutbox<RuntimeInputProtocolTestCommand>(binding, TickOutboxLimits()), Is.Null);
+            var unit = new RuntimeTickInputUnitDescriptor(new RuntimeTickInputUnitIdentity(binding, 1), new RuntimeTickInputOriginIdentity(binding, 1), 1, 100);
+            var bytes = _schema.Encode(Command(1), new RuntimeCommandSchemaTestContext(), out var type);
+            var packet = new RuntimeTickInputPacket(new RuntimeTickInputPacketIdentity(binding, 1), type, 1, 0, new[] { new RuntimeTickInputOriginBundle(unit.Origin, 100, bytes, new[] { new RuntimeTickInputWireUnit(unit, 0) }) });
+            Assert.That(_server.ReceiveTickInput(1, packet, 0), Is.False);
+        }
+
+        private static RuntimeTickInputOutboxLimits TickOutboxLimits() => new(64, 32, 128 * 1024, 8, 1200, 5);
+        private static RuntimeTickInputServerPolicy TickServerPolicy() => new(64, 32, 128 * 1024, 128, 5);
+
+        private void ConfigureTickCatalog(out NetObjectRef actor)
+        {
+            _schema = new RuntimeCommandSchemaRegistry();
+            _schema.Register(new RuntimeTickInputProtocolTestCodec(), 1, new string('a', 64), 4);
+            _schema.RegisterConsumption(new RuntimeInputConsumptionSchema(1, 1, new string('a', 64), Array.Empty<RuntimeInputFieldPath>(), new RuntimeInputUnitSchema(1, RuntimeInputConsumptionKind.Continuous, new RuntimeInputFieldPath(0))));
+            _schema.Seal();
+            _tickInputs = new RuntimeTickInputServerCoordinator(_schema);
+            var key = new GameAssetKey("test", "runtime", "tick_actor", "1.0.0");
+            _tickAsset = ScriptableObject.CreateInstance<GameAsset>();
+            _tickAsset.ResetToDefault(key, Hash128.Compute("tick-actor-asset"));
+            var blueprint = _templates.GetOrCreate(new GameAssetReference(key), _tickAsset);
+            _assets = new GameAssetLibraryLock();
+            _assets.Set(key, new GameAssetLibraryLockEntry(key, _tickAsset.GUID, blueprint.Asset.MaterializedContentHash, _tickAsset));
+            _assets.Seal();
+            _catalog = RuntimeSessionAssetCatalog.FromLock(_assets);
+            var value = _store.Spawn(new GameAssetInstance(Hash128.Compute("tick-actor-instance"), new GameAssetReference(key), null), _assets, _templates);
+            _store.FlushToQuiescence();
+            actor = new NetObjectRef(new NetStoreRef(_store.Id, _store.StoreGeneration), value.InstanceId);
+            var descriptor = _manifest.Descriptor;
+            descriptor.AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(_catalog.ManifestEntries);
+            descriptor.InputCatalogHash = _schema.CatalogHash;
+            descriptor.InputConsumptionCatalogHash = _schema.ConsumptionCatalogHash;
+            descriptor.SupportedFeatures = RuntimeProtocolFeatures.TickInput;
+            _manifest = new RuntimeSessionManifestTemplate(descriptor, _catalog.ManifestEntries, _manifest.Stores);
+        }
+
+        private RuntimeProtocolContext TickContext(bool authoritative) => authoritative ? new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema, tickInputs: _tickInputs) : new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema);
+
+        private void CreateTickSession(List<RuntimeTickInputPacket> packets, bool peerSupportsTick)
+        {
+            _server = new RuntimeProtocolServerCoordinator(TickContext(true), new RuntimeProtocolServerOutput((_, manifest) => _session = manifest, (_, _, _) => { }, (_, chunk) => _client.ReceiveBaselineChunk(chunk, 0), (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, tickInputOwnership: (_, ack) => _client.ReceiveTickInputOwnership(ack), tickInputReceipt: (_, receipt) => _client.ReceiveTickInputReceipt(receipt), tickInputRetired: (_, binding, reason) => _client.RetireTickInput(binding, reason)), firstSessionId: 7);
+            var expectation = _manifest.Descriptor;
+            if (!peerSupportsTick)
+                expectation.SupportedFeatures = RuntimeProtocolFeatures.None;
+            var clientContext = new RuntimeProtocolContext(new RuntimeSessionClientExpectation(expectation, _manifest.Assets, new[] { _store.Id.ToString() }), _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema);
+            _client = new RuntimeProtocolClientCoordinator(clientContext, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, ack => _server.ReceiveAck(1, ack), _ => { }, _ => { }, tickInput: packets.Add, tickInputFitsTransport: _ => true), 2);
+            _server.AddConnection(1);
+            Assert.That(_server.ReceiveHello(1, expectation, 11).Accepted, Is.True);
+            _client.BeginHandshake();
+            Assert.That(_client.ReceiveManifest(7, _manifest.Descriptor, _manifest.Assets, _manifest.Stores).Accepted, Is.True);
+            Assert.That(_server.ReceiveReady(1, 7).Accepted, Is.True);
+            Assert.That(_client.IsReplicaReady, Is.True);
         }
 
         private void ConfigureTypedCatalogs()

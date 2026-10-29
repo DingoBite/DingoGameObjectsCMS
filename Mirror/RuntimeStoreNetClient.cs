@@ -2,6 +2,7 @@
 using System;
 using DingoGameObjectsCMS.Mirror.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
+using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoUnityExtensions;
 using Mirror;
@@ -26,6 +27,18 @@ namespace DingoGameObjectsCMS.Mirror
         {
             add => _coordinator.InputReceiptReceived += value;
             remove => _coordinator.InputReceiptReceived -= value;
+        }
+
+        public event Action<RuntimeTickInputReceiptEnvelope> TickInputReceiptReceived
+        {
+            add => _coordinator.TickInputReceiptReceived += value;
+            remove => _coordinator.TickInputReceiptReceived -= value;
+        }
+
+        public event Action<RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> TickInputRetired
+        {
+            add => _coordinator.TickInputRetired += value;
+            remove => _coordinator.TickInputRetired -= value;
         }
 
         public event Action<RuntimeStateStreamFrame> StateStreamFrameReceived
@@ -60,7 +73,9 @@ namespace DingoGameObjectsCMS.Mirror
                     SendJournalResync,
                     SendInput,
                     SendSessionCommand,
-                    RuntimeCommandTransportBudget.Fits),
+                    RuntimeCommandTransportBudget.Fits,
+                    SendTickInput,
+                    RuntimeTickInputTransportBudget.Fits),
                 clientNonce);
 
             NetworkClient.RegisterHandler<RtSessionManifest>(OnManifest);
@@ -72,6 +87,9 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.RegisterHandler<RtCommandResult>(OnCommandResult);
             NetworkClient.RegisterHandler<RtServerCommandEnvelope>(OnServerCommand);
             NetworkClient.RegisterHandler<RtInputReceipt>(OnInputReceipt);
+            NetworkClient.RegisterHandler<RtTickInputOwnership>(OnTickInputOwnership);
+            NetworkClient.RegisterHandler<RtTickInputReceipt>(OnTickInputReceipt);
+            NetworkClient.RegisterHandler<RtTickInputRetired>(OnTickInputRetired);
             NetworkClient.RegisterHandler<RtStateStreamFrame>(OnStateStream);
             NetworkClient.RegisterHandler<RtCommandJournalBatch>(
                 OnJournalBatch);
@@ -96,6 +114,9 @@ namespace DingoGameObjectsCMS.Mirror
         }
 
         public bool ForgetInput(ulong sequence) => _coordinator.ForgetInput(sequence);
+        public bool RegisterTickInputOutbox(RuntimeTickInputOutbox outbox) => _coordinator.RegisterTickInputOutbox(outbox);
+        public RuntimeTickInputOutbox CreateTickInputOutbox<T>(RuntimeTickInputBindingIdentity binding, RuntimeTickInputOutboxLimits limits) where T : GameRuntimeComponent, ICommandLogic => _coordinator.CreateTickInputOutbox<T>(binding, limits);
+        public int SendTickInputs(double nowSeconds) => _coordinator.SendTickInputs(nowSeconds);
         public ulong SendCommand(GameRuntimeCommand command, uint expectedGeneration) => _coordinator.SendCommand(command, expectedGeneration);
         public bool ForgetCommand(ulong sequence) => _coordinator.ForgetCommand(sequence);
 
@@ -123,6 +144,9 @@ namespace DingoGameObjectsCMS.Mirror
             NetworkClient.UnregisterHandler<RtCommandResult>();
             NetworkClient.UnregisterHandler<RtServerCommandEnvelope>();
             NetworkClient.UnregisterHandler<RtInputReceipt>();
+            NetworkClient.UnregisterHandler<RtTickInputOwnership>();
+            NetworkClient.UnregisterHandler<RtTickInputReceipt>();
+            NetworkClient.UnregisterHandler<RtTickInputRetired>();
             NetworkClient.UnregisterHandler<RtStateStreamFrame>();
             NetworkClient.UnregisterHandler<RtCommandJournalBatch>();
             if (_tickScheduled)
@@ -214,6 +238,11 @@ namespace DingoGameObjectsCMS.Mirror
                 message.ClientSequence,
                 message.RejectCode));
         }
+
+        private void OnTickInputOwnership(RtTickInputOwnership message) => _coordinator.ReceiveTickInputOwnership(message.Value);
+        private void OnTickInputReceipt(RtTickInputReceipt message) => _coordinator.ReceiveTickInputReceipt(message.Value);
+        private void OnTickInputRetired(RtTickInputRetired message) => _coordinator.RetireTickInput(message.Binding, message.Reason);
+        private static void SendTickInput(RuntimeTickInputPacket packet) => NetworkClient.Send(new RtTickInputPacket { Value = packet }, Channels.Unreliable);
 
         private void OnInputReceipt(RtInputReceipt message)
         {
