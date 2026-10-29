@@ -126,8 +126,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             AckBaseline();
             Assert.That(_server.SendCoherentSample(sender, frame, inputs), Is.EqualTo(RuntimeCoherentSampleSendResult.Sent));
             Assert.That(_fragments, Is.Not.Empty);
-            Assert.That(_server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(frame.Frame.Manifest.Sample, frame.Frame.Manifest.ManifestHash)), Is.EqualTo(RuntimeCoherentSampleProofResult.Accepted));
-            Assert.That(_server.ReceiveCoherentApplied(2, new RuntimeCoherentAppliedProof(frame.Frame.Manifest.Sample, frame.Frame.Manifest.ManifestHash)), Is.EqualTo(RuntimeCoherentSampleProofResult.InvalidProof));
+            Assert.That(_server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(frame.Frame.Manifest.Sample, frame.Frame.Manifest.ManifestHash), 0), Is.EqualTo(RuntimeCoherentSampleProofResult.Accepted));
+            Assert.That(_server.ReceiveCoherentApplied(2, new RuntimeCoherentAppliedProof(frame.Frame.Manifest.Sample, frame.Frame.Manifest.ManifestHash), 0), Is.EqualTo(RuntimeCoherentSampleProofResult.InvalidProof));
         }
 
         [Test]
@@ -138,7 +138,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             AckBaseline();
             var sender = Sender();
             Assert.That(_server.RegisterCoherentSampleSender(1, sender), Is.False);
-            Assert.That(_server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(new RuntimeCoherentSampleIdentity(_stream, 1), new string('a', 64))), Is.EqualTo(RuntimeCoherentSampleProofResult.InvalidProof));
+            Assert.That(_server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(new RuntimeCoherentSampleIdentity(_stream, 1), new string('a', 64)), 0), Is.EqualTo(RuntimeCoherentSampleProofResult.InvalidProof));
         }
 
         [Test]
@@ -200,7 +200,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _server.RemoveConnection(1);
             Assert.That(sender.IsDisposed, Is.True);
             Assert.That(sender.EmittedCount, Is.Zero);
-            Assert.That(_server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(frame.Frame.Manifest.Sample, frame.Frame.Manifest.ManifestHash)), Is.EqualTo(RuntimeCoherentSampleProofResult.InvalidProof));
+            Assert.That(_server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(frame.Frame.Manifest.Sample, frame.Frame.Manifest.ManifestHash), 0), Is.EqualTo(RuntimeCoherentSampleProofResult.InvalidProof));
         }
 
         [Test]
@@ -211,7 +211,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_server.RegisterCoherentSampleSender(1, sender), Is.True);
             var replacementStream = new RuntimeCoherentStreamIdentity(7, 2, 3, 5);
             var replacementCache = Own(new RuntimeCoherentSampleCache(_codecs, _profile, replacementStream, _budget, 4, 16));
-            var replacement = Own(new RuntimeCoherentSampleSender(replacementCache, new RuntimeCoherentSampleCodec(_codecs, _profiles, replacementCache), 1, new RuntimeCoherentSampleSenderLimits(16), () => true));
+            var replacement = Own(new RuntimeCoherentSampleSender(replacementCache, new RuntimeCoherentSampleCodec(_codecs, _profiles, replacementCache), 1, new RuntimeCoherentSampleSenderLimits(16), new RuntimeCoherentSampleRecoveryLimits(8, 4, 0.25, 10), () => true));
             var attempts = 0;
             var registered = true;
             var invalidated = 0;
@@ -227,9 +227,62 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_server.RegisterCoherentSampleSender(1, replacement), Is.False);
         }
 
+        [Test]
+        public void RecoveryAndCloseControlsRequireTheExactConnectionAndCannotAcknowledgeAbandonedSamples()
+        {
+            Start(); _server.ReceiveReady(1, 7); AckBaseline();
+            var sender = Sender();
+            Assert.That(_server.RegisterCoherentSampleSender(1, sender), Is.True);
+            var frame = Frame(1, out var inputs);
+            Assert.That(_server.SendCoherentSample(sender, frame, inputs), Is.EqualTo(RuntimeCoherentSampleSendResult.Sent));
+            var request = new RuntimeCoherentSampleRecoveryRequest(_stream, 1, RuntimeCoherentSampleRecoveryReason.MissingBase);
+            Assert.That(_server.ReceiveCoherentRecovery(99, request, 0), Is.EqualTo(RuntimeCoherentSampleRecoveryResult.Invalid));
+            Assert.That(_server.ReceiveCoherentSampleRetired(99, _stream, RuntimeCoherentSampleRetirementReason.OwnerRetired), Is.False);
+            Assert.That(sender.NeedsAbsolute, Is.False);
+            Assert.That(_server.ReceiveCoherentRecovery(1, request, 0), Is.EqualTo(RuntimeCoherentSampleRecoveryResult.Accepted));
+            Assert.That(sender.NeedsAbsolute, Is.True);
+            Assert.That(_server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(frame.Frame.Manifest.Sample, frame.Frame.Manifest.ManifestHash), 0), Is.EqualTo(RuntimeCoherentSampleProofResult.Stale));
+            _server.MaintainCoherentSamples(11);
+            Assert.That(sender.IsDisposed, Is.True);
+            Assert.That(_server.RegisterCoherentSampleSender(1, Sender()), Is.False);
+        }
+
+        [Test]
+        public void ConnectionIdCannotBeReusedInsideOldSenderRetirementCallbacks()
+        {
+            Start(); _server.ReceiveReady(1, 7); AckBaseline();
+            var sender = Sender();
+            var blocked = false;
+            sender.Retired += _ => blocked = Assert.Throws<InvalidOperationException>(() => _server.AddConnection(1)) != null;
+            Assert.That(_server.RegisterCoherentSampleSender(1, sender), Is.True);
+            _server.RemoveConnection(1);
+            Assert.That(blocked, Is.True);
+            Assert.DoesNotThrow(() => _server.AddConnection(1));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ProofArrivalChecksTheOriginalRecoveryDeadlineBeforeItCanFinishTheEpisode(bool applied)
+        {
+            Start(); _server.ReceiveReady(1, 7); AckBaseline();
+            var sender = Sender();
+            Assert.That(_server.RegisterCoherentSampleSender(1, sender), Is.True);
+            var first = Frame(1, out var firstInputs);
+            Assert.That(_server.SendCoherentSample(sender, first, firstInputs), Is.EqualTo(RuntimeCoherentSampleSendResult.Sent));
+            Assert.That(_server.ReceiveCoherentRecovery(1, new RuntimeCoherentSampleRecoveryRequest(_stream, 1, RuntimeCoherentSampleRecoveryReason.NoProgress), 0), Is.EqualTo(RuntimeCoherentSampleRecoveryResult.Accepted));
+            var recovery = Frame(2, out var recoveryInputs);
+            Assert.That(_server.SendCoherentSample(sender, recovery, recoveryInputs), Is.EqualTo(RuntimeCoherentSampleSendResult.Sent));
+            var manifest = recovery.Frame.Manifest;
+            var result = applied ? _server.ReceiveCoherentApplied(1, new RuntimeCoherentAppliedProof(manifest.Sample, manifest.ManifestHash), 11) : _server.ReceiveCoherentDecoded(1, new RuntimeCoherentDecodedProof(manifest.Sample, manifest.ManifestHash), 11);
+            Assert.That(result, Is.EqualTo(RuntimeCoherentSampleProofResult.Retired));
+            Assert.That(sender.IsDisposed, Is.True);
+            Assert.That(sender.LatestDecoded.IsValid || sender.LatestApplied.IsValid, Is.False);
+            Assert.That(_retired, Is.EqualTo(new[] { RuntimeCoherentSampleRetirementReason.RecoveryFailed }));
+        }
+
         private void Start(bool peerSupports = true)
         {
-            _server = new RuntimeProtocolServerCoordinator(_context, new RuntimeProtocolServerOutput((_, _) => { }, (_, _, _) => { }, (_, value) => _baselines.Add(value), (_, value) => { if (_failReplication) throw new InvalidOperationException("Injected coherent server delta output failure"); _deltas.Add(value); }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => _failReplication ? 0 : RuntimeProtocol.BASELINE_CHUNK_BYTES, coherentSampleFragment: (_, value) => _fragments.Add(value), coherentSamplePayloadBytes: _ => 256, coherentSampleRetired: (_, _, reason) => _retired.Add(reason)), firstSessionId: 7);
+            _server = new RuntimeProtocolServerCoordinator(_context, new RuntimeProtocolServerOutput((_, _) => { }, (_, _, _) => { }, (_, value) => _baselines.Add(value), (_, value) => { if (_failReplication) throw new InvalidOperationException("Injected coherent server delta output failure"); _deltas.Add(value); }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => _failReplication ? 0 : RuntimeProtocol.BASELINE_CHUNK_BYTES, coherentSampleFragment: (_, value) => _fragments.Add(value), coherentSamplePayloadBytes: _ => 256, coherentSampleRetired: (_, _, reason) => _retired.Add(reason), coherentSampleRetirement: (_, _) => { }), firstSessionId: 7);
             _server.AddConnection(1);
             var descriptor = _manifest.Descriptor;
             if (!peerSupports)
@@ -243,7 +296,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_server.ReceiveAck(1, new RtStoreAckData(7, Store(), last.BaselineId, last.DeliverySequence)).Accepted, Is.True);
         }
 
-        private RuntimeCoherentSampleSender Sender(bool historical = false) => Own(new RuntimeCoherentSampleSender(_cache, _codec, 1, new RuntimeCoherentSampleSenderLimits(16), () => true, historical ? manifest => _scopeAllowed && manifest.Objects.All(value => value.ObjectId == _actor && value.Incarnation == 1) : null));
+        private RuntimeCoherentSampleSender Sender(bool historical = false) => Own(new RuntimeCoherentSampleSender(_cache, _codec, 1, new RuntimeCoherentSampleSenderLimits(16), new RuntimeCoherentSampleRecoveryLimits(8, 4, 0.25, 10), () => true, historical ? manifest => _scopeAllowed && manifest.Objects.All(value => value.ObjectId == _actor && value.Incarnation == 1) : null));
 
         private RuntimeCoherentSampleLease Frame(ulong sequence, out RuntimeCoherentSampleInputProofSet inputs, long? objectId = null)
         {

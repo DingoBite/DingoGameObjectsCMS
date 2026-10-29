@@ -202,7 +202,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(receiver.RegisterInput(box), Is.True);
             Assert.That(_client.RegisterCoherentSampleReceiver(receiver), Is.True);
             var order = new List<string>();
-            receiver.Retired += () => { Assert.That(box.IsActive, Is.True); order.Add("scene"); };
+            receiver.Retired += () => { Assert.That(box.IsRetired, Is.True); order.Add("scene"); };
             box.Retired += () => order.Add("input");
             _client.ReceiveReject(RuntimeProtocolRejectCode.InvalidEnvelope, "Intentional client retirement.");
             Assert.That(order, Is.EqualTo(new[] { "scene", "input" }));
@@ -249,9 +249,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
 #if MIRROR
-        [TestCase(0)]
-        [TestCase(1)]
-        public void HostLocalAndRemoteProtocolRoutesCommitTheSameCapturedSampleAndSeparateProofs(int connectionId)
+        [TestCase(0, false, false)]
+        [TestCase(1, false, false)]
+        [TestCase(0, true, false)]
+        [TestCase(1, true, false)]
+        [TestCase(1, false, true)]
+        public void HostLocalAndRemoteProtocolRoutesCommitTheSameCapturedSampleAndSeparateProofs(int connectionId, bool recoverLostWindow, bool retireInputDuringBudget)
         {
             const int PACKET_BYTES = 400;
             RuntimeSessionManifestSnapshot manifest = null;
@@ -259,19 +262,30 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var applied = new List<RuntimeCoherentSampleProofResult>();
             var rejected = new List<string>();
             var fragments = 0;
+            var deliver = !recoverLostWindow;
+            var now = 0d;
+            RuntimeTickInputServerRegistration inputRegistration = null;
+            RuntimeTickInputBindingIdentity? inputBinding = null;
+            int PayloadBudget(int _)
+            {
+                if (retireInputDuringBudget)
+                    inputRegistration.Dispose();
+                return RuntimeCoherentSampleTransportBudget.GetPayloadBudget(PACKET_BYTES);
+            }
             RuntimeProtocolServerCoordinator server = null;
             var context = new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _codecs, _policies, _world, _streams, inputSchema: _inputs, tickInputs: _tickServer, coherentSampleProfiles: _profiles);
             server = Own(new RuntimeProtocolServerCoordinator(context, new RuntimeProtocolServerOutput((_, value) => manifest = value, (_, code, detail) => rejected.Add($"{code}: {detail}"), (_, value) => _client.ReceiveBaselineChunk(value, 0), (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, tickInputOwnership: (_, _) => { }, tickInputReceipt: (_, _) => { }, tickInputRetired: (_, _, _) => { }, coherentSampleFragment: (_, value) =>
             {
                 Assert.That(RuntimeCoherentSampleTransportBudget.Fits(value, PACKET_BYTES), Is.True);
                 fragments++;
-                _client.ReceiveCoherentSampleFragment(Woven(new RtCoherentSampleFragment { Value = value }).Value, 0);
-            }, coherentSamplePayloadBytes: _ => RuntimeCoherentSampleTransportBudget.GetPayloadBudget(PACKET_BYTES), coherentSampleRetired: (_, stream, reason) =>
+                if (deliver)
+                    _client.ReceiveCoherentSampleFragment(Woven(new RtCoherentSampleFragment { Value = value }).Value, now);
+            }, coherentSamplePayloadBytes: PayloadBudget, coherentSampleRetired: (_, stream, reason) =>
             {
                 var message = Woven(new RtCoherentSampleRetired { Stream = stream, Reason = reason });
                 _client.ReceiveCoherentSampleRetired(message.Stream, message.Reason);
-            }), firstSessionId: 7));
-            _client = new RuntimeProtocolClientCoordinator(Context(), new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, ack => server.ReceiveAck(connectionId, ack), _ => { }, _ => { }, tickInput: _ => { }, tickInputFitsTransport: _ => true, coherentSampleDecoded: proof => decoded.Add(server.ReceiveCoherentDecoded(connectionId, Woven(new RtCoherentSampleDecoded { Value = proof }).Value)), coherentSampleApplied: proof => applied.Add(server.ReceiveCoherentApplied(connectionId, Woven(new RtCoherentSampleApplied { Value = proof }).Value))), 1);
+            }, coherentSampleRetirement: (_, value) => _client.ReceiveCoherentSampleRetirement(Woven(new RtCoherentSampleRetirement { Value = value }).Value, now)), firstSessionId: 7));
+            _client = new RuntimeProtocolClientCoordinator(Context(), new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, ack => server.ReceiveAck(connectionId, ack), _ => { }, _ => { }, tickInput: _ => { }, tickInputFitsTransport: _ => true, coherentSampleDecoded: proof => decoded.Add(server.ReceiveCoherentDecoded(connectionId, Woven(new RtCoherentSampleDecoded { Value = proof }).Value, now)), coherentSampleApplied: proof => applied.Add(server.ReceiveCoherentApplied(connectionId, Woven(new RtCoherentSampleApplied { Value = proof }).Value, now)), coherentSampleRecovery: request => server.ReceiveCoherentRecovery(connectionId, Woven(new RtCoherentSampleRecovery { Value = request }).Value, now), coherentSampleRetired: (stream, reason) => server.ReceiveCoherentSampleRetired(connectionId, stream, reason), tickInputRetired: (binding, reason) => server.ReceiveTickInputRetired(connectionId, binding, reason)), 1);
             server.AddConnection(connectionId);
             _client.BeginHandshake();
             Assert.That(server.ReceiveHello(connectionId, _manifest.Descriptor, 11).Accepted, Is.True);
@@ -280,6 +294,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(server.ReceiveReady(connectionId, manifest.SessionId).Accepted, Is.True);
             Assert.That(_client.IsReplicaReady, Is.True);
             var receiver = Receiver(ClientStore(_first));
+            if (retireInputDuringBudget)
+            {
+                var binding = new RuntimeTickInputBindingIdentity(7, 1, 1, 1, new NetObjectRef(new NetStoreRef(_first.Id, _first.StoreGeneration), _actor), 1);
+                inputBinding = binding;
+                inputRegistration = Own(_tickServer.Register<RuntimeInputConsumptionAtomTestCommand>(binding, connectionId, (_, _, _) => { }, (in RuntimeInputConsumptionAtomTestCommand _, in RuntimeCommandAuthority _) => RuntimeCommandRejectCode.None, unit => new RuntimeTickInputServerAssignment(unit.Unit, 1, 1, 1, 11), new RuntimeTickInputServerPolicy(16, 16, 64 * 1024, 32, 5), new RuntimeCommandRatePolicy(100, 100), () => true));
+                var box = _client.CreateTickInputOutbox<RuntimeInputConsumptionAtomTestCommand>(binding, new RuntimeTickInputOutboxLimits(16, 16, 64 * 1024, 4, 1200, 5));
+                Assert.That(receiver.RegisterInput(box), Is.True);
+            }
             Assert.That(_client.RegisterCoherentSampleReceiver(receiver), Is.True);
             var initialHead = receiver.Binding.State.Head;
             var sourceBudget = new RuntimeTemporalHistoryBudget(16_000_000, 128);
@@ -294,14 +316,50 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(history.CaptureCompleted(10, out var capture), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
             var cache = Own(new RuntimeCoherentSampleCache(_codecs, _profile, receiver.Stream, sourceBudget, 4, 8));
             var codec = new RuntimeCoherentSampleCodec(_codecs, _profiles, cache);
-            var sender = Own(new RuntimeCoherentSampleSender(cache, codec, connectionId, new RuntimeCoherentSampleSenderLimits(8), () => true));
+            var sender = Own(new RuntimeCoherentSampleSender(cache, codec, connectionId, new RuntimeCoherentSampleSenderLimits(8), new RuntimeCoherentSampleRecoveryLimits(8, 4, 0.25, 10), () => true));
             Assert.That(server.RegisterCoherentSampleSender(connectionId, sender), Is.True);
             var identity = new RuntimeCoherentSampleIdentity(receiver.Stream, 1);
             var boundary = new RuntimeCoherentSampleBoundary(1, 1, 1, 10);
-            var inputs = new RuntimeCoherentSampleInputProofSet(identity, boundary, Array.Empty<RuntimeTickInputConsumptionProof>());
+            var proofRows = inputBinding.HasValue ? new[] { new RuntimeTickInputConsumptionProof(inputBinding.Value, identity, boundary, 0, Array.Empty<RuntimeTickInputUnitConsumption>()) } : Array.Empty<RuntimeTickInputConsumptionProof>();
+            var inputs = new RuntimeCoherentSampleInputProofSet(identity, boundary, proofRows);
             Assert.That(cache.TryCaptureCompleted(history, capture, identity, boundary, new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), inputs.ProofHash, out var sample), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
             Own(sample);
-            Assert.That(server.SendCoherentSample(sender, sample, inputs), Is.EqualTo(RuntimeCoherentSampleSendResult.Sent));
+            var sent = server.SendCoherentSample(sender, sample, inputs);
+            if (retireInputDuringBudget)
+            {
+                Assert.That(sent, Is.EqualTo(RuntimeCoherentSampleSendResult.Retired));
+                Assert.That(fragments, Is.Zero);
+                Assert.That(decoded, Is.Empty);
+                Assert.That(receiver.IsDisposed, Is.True);
+                Assert.That(inputRegistration.IsActive, Is.False);
+                Assert.That(receiver.Binding.State.Head, Is.EqualTo(initialHead));
+                return;
+            }
+            Assert.That(sent, Is.EqualTo(RuntimeCoherentSampleSendResult.Sent));
+            if (recoverLostWindow)
+            {
+                Assert.That(decoded, Is.Empty, "Every first-sample datagram was lost.");
+                sender.AbsoluteSampleRequested += _ =>
+                {
+                    identity = new RuntimeCoherentSampleIdentity(receiver.Stream, 2);
+                    inputs = new RuntimeCoherentSampleInputProofSet(identity, boundary, Array.Empty<RuntimeTickInputConsumptionProof>());
+                    Assert.That(cache.TryCaptureCompleted(history, capture, identity, boundary, new RuntimeCoherentSampleBase(RuntimeCoherentSampleEncoding.Absolute), Array.Empty<RuntimeCoherentDependency>(), inputs.ProofHash, out var recovery), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+                    Own(recovery);
+                    Assert.That(server.SendCoherentSample(sender, recovery, inputs), Is.EqualTo(RuntimeCoherentSampleSendResult.Sent));
+                };
+                now = 0.1;
+                Assert.That(_client.RequestCoherentRecovery(receiver.Stream, now), Is.True);
+                Assert.That(decoded, Is.Empty, "The initial recovery batch was also lost.");
+                Assert.That(sender.NeedsAbsolute, Is.True);
+                Assert.That(receiver.Binding.State.Head, Is.EqualTo(initialHead));
+                deliver = true;
+                now = 0.4;
+                server.MaintainCoherentSamples(now);
+                Assert.That(sender.NeedsAbsolute, Is.False);
+                Assert.That(receiver.IsRecovering, Is.False);
+                Assert.That(sender.RetiredThrough, Is.EqualTo(1));
+                Assert.That(receiver.RetiredThrough, Is.EqualTo(1));
+            }
             Assert.That(fragments, Is.GreaterThan(1));
             Assert.That(decoded, Is.EqualTo(new[] { RuntimeCoherentSampleProofResult.Accepted }));
             Assert.That(applied, Is.Empty);
@@ -335,6 +393,59 @@ namespace DingoGameObjectsCMS.Tests.Editor
             return result;
         }
 #endif
+
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        public void EveryHardCloseEntryPointRetiresTheWholeInputCohortBeforeEarlyUserObservers(int entryPoint)
+        {
+            MakeReady();
+            var receiver = Receiver(ClientStore(_first));
+            var actor = new NetObjectRef(new NetStoreRef(_first.Id, _first.StoreGeneration), _actor);
+            var firstBinding = new RuntimeTickInputBindingIdentity(7, 1, 1, 1, actor, 1);
+            var secondBinding = new RuntimeTickInputBindingIdentity(7, 2, 1, 1, actor, 1);
+            var first = Own(new RuntimeTickInputOutbox(_inputs, typeof(RuntimeInputConsumptionAtomTestCommand), RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Client), firstBinding, new RuntimeTickInputOutboxLimits(16, 16, 64 * 1024, 4, 1200, 5)));
+            var second = Own(new RuntimeTickInputOutbox(_inputs, typeof(RuntimeInputConsumptionAtomTestCommand), RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Client), secondBinding, new RuntimeTickInputOutboxLimits(16, 16, 64 * 1024, 4, 1200, 5)));
+            var notifications = new List<RuntimeTickInputBindingIdentity>();
+            first.Retired += () => Assert.That(second.IsRetired, Is.True);
+            receiver.Retired += () => { Assert.That(first.IsRetired, Is.True); Assert.That(second.IsRetired, Is.True); };
+            _client.TickInputRetired += (binding, _) => notifications.Add(binding);
+            Assert.That(_client.RegisterTickInputOutbox(first), Is.True);
+            Assert.That(_client.RegisterTickInputOutbox(second), Is.True);
+            Assert.That(receiver.RegisterInput(first), Is.True);
+            Assert.That(receiver.RegisterInput(second), Is.True);
+            Assert.That(_client.RegisterCoherentSampleReceiver(receiver), Is.True);
+            if (entryPoint == 0)
+                _client.RetireCoherentSampleStream(receiver.Stream, RuntimeCoherentSampleRetirementReason.AuthorizationChanged);
+            else if (entryPoint == 1)
+                receiver.Retire(RuntimeCoherentSampleRetirementReason.WindowExceeded);
+            else
+                first.Dispose();
+            Assert.That(receiver.IsDisposed, Is.True);
+            Assert.That(first.IsRetired && second.IsRetired, Is.True);
+            Assert.That(notifications, Is.EquivalentTo(new[] { firstBinding, secondBinding }));
+            Assert.That(_client.RequestCoherentRecovery(receiver.Stream, 1), Is.False);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void DisposedTemporalOwnersCloseTheirRegisteredCohortOnMaintenance(bool disposeState)
+        {
+            MakeReady();
+            var receiver = Receiver(ClientStore(_first));
+            var binding = new RuntimeTickInputBindingIdentity(7, 1, 1, 1, new NetObjectRef(new NetStoreRef(_first.Id, _first.StoreGeneration), _actor), 1);
+            var box = _client.CreateTickInputOutbox<RuntimeInputConsumptionAtomTestCommand>(binding, new RuntimeTickInputOutboxLimits(16, 16, 64 * 1024, 4, 1200, 5));
+            Assert.That(receiver.RegisterInput(box), Is.True);
+            Assert.That(_client.RegisterCoherentSampleReceiver(receiver), Is.True);
+            if (disposeState)
+                receiver.Binding.State.Dispose();
+            else
+                receiver.Binding.Dispose();
+            _client.MaintainCoherentSamples(1);
+            Assert.That(receiver.IsDisposed, Is.True);
+            Assert.That(box.IsRetired, Is.True);
+            Assert.That(_client.RetireCoherentSampleStream(receiver.Stream), Is.False);
+        }
 
         private void MakeReady(RuntimeProtocolFeatures? expectedFeatures = null)
         {
@@ -378,7 +489,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var stream = identity ?? Stream();
             var binding = Own(new RuntimeCoherentTemporalBinding(state, _profile, stream, (_, handle) => initial != null && initial.TryFind(handle, out var definition) ? definition : null));
             var cache = Own(new RuntimeCoherentSampleCache(_codecs, _profile, stream, budget, 4, 8));
-            return Own(new RuntimeCoherentSampleReceiver(binding, cache, _profiles, new RuntimeCoherentSampleAssemblyLimits(4, 4, 1_000_000, 256, 5), _ => RuntimeTemporalHistoryResult.Success));
+            return Own(new RuntimeCoherentSampleReceiver(binding, cache, _profiles, new RuntimeCoherentSampleAssemblyLimits(4, 4, 1_000_000, 256, 5), new RuntimeCoherentSampleRecoveryLimits(4, 2, 0.25, 20), _ => RuntimeTemporalHistoryResult.Success));
         }
 
         private RuntimeProtocolContext Context(RuntimeProtocolFeatures? expectedFeatures = null)
@@ -389,7 +500,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             return new RuntimeProtocolContext(new RuntimeSessionClientExpectation(descriptor, _manifest.Assets, new[] { _first.Id.ToString(), _second.Id.ToString() }), _catalog, _assets, _templates, _codecs, _policies, _world, _streams, inputSchema: _inputs, coherentSampleProfiles: _profiles);
         }
 
-        private static RuntimeProtocolClientOutput Output(bool decoded = true, bool applied = true) => new((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => { }, tickInput: _ => { }, tickInputFitsTransport: _ => true, coherentSampleDecoded: decoded ? _ => { } : null, coherentSampleApplied: applied ? _ => { } : null);
+        private static RuntimeProtocolClientOutput Output(bool decoded = true, bool applied = true) => new((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => { }, tickInput: _ => { }, tickInputFitsTransport: _ => true, coherentSampleDecoded: decoded ? _ => { } : null, coherentSampleApplied: applied ? _ => { } : null, coherentSampleRecovery: _ => { }, coherentSampleRetired: (_, _) => { }, tickInputRetired: (_, _) => { });
         private RuntimeCoherentStreamIdentity Stream() => new(7, ++_nextStream, 1, 1);
         private static RuntimeCoherentSampleFragment Fragment(RuntimeCoherentStreamIdentity stream) => new(new RuntimeCoherentSampleIdentity(stream, 1), Hash(), Hash(), 1, 1, 0, new byte[] { 0 });
         private static RuntimeStore ClientStore(RuntimeStore server) => RuntimeStores.GetRuntimeStore(server.Id, StoreRealm.Client);

@@ -27,6 +27,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Func<RuntimeTickInputPacket, bool> TickInputFitsTransport;
         public readonly Action<RuntimeCoherentDecodedProof> CoherentSampleDecoded;
         public readonly Action<RuntimeCoherentAppliedProof> CoherentSampleApplied;
+        public readonly Action<RuntimeCoherentSampleRecoveryRequest> CoherentSampleRecovery;
+        public readonly Action<RuntimeCoherentStreamIdentity, RuntimeCoherentSampleRetirementReason> CoherentSampleRetired;
+        public readonly Action<RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> TickInputRetired;
 
         public RuntimeProtocolClientOutput(
             Action<RuntimeSessionDescriptor, ulong> hello,
@@ -42,7 +45,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<RuntimeTickInputPacket> tickInput = null,
             Func<RuntimeTickInputPacket, bool> tickInputFitsTransport = null,
             Action<RuntimeCoherentDecodedProof> coherentSampleDecoded = null,
-            Action<RuntimeCoherentAppliedProof> coherentSampleApplied = null)
+            Action<RuntimeCoherentAppliedProof> coherentSampleApplied = null,
+            Action<RuntimeCoherentSampleRecoveryRequest> coherentSampleRecovery = null,
+            Action<RuntimeCoherentStreamIdentity, RuntimeCoherentSampleRetirementReason> coherentSampleRetired = null,
+            Action<RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> tickInputRetired = null)
         {
             Hello = hello ?? throw new ArgumentNullException(nameof(hello));
             Ready = ready ?? throw new ArgumentNullException(nameof(ready));
@@ -58,6 +64,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             TickInputFitsTransport = tickInputFitsTransport;
             CoherentSampleDecoded = coherentSampleDecoded;
             CoherentSampleApplied = coherentSampleApplied;
+            CoherentSampleRecovery = coherentSampleRecovery;
+            CoherentSampleRetired = coherentSampleRetired;
+            TickInputRetired = tickInputRetired;
         }
     }
 
@@ -130,10 +139,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             _context = context ?? throw new ArgumentNullException(nameof(context));
             _output = output ?? throw new ArgumentNullException(nameof(output));
-            if ((context.ClientExpectation.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0 && (output.TickInput == null || output.TickInputFitsTransport == null))
-                throw new InvalidOperationException("Tick Input capability requires a packet output and actual transport budget.");
-            if ((context.ClientExpectation.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.CoherentSamples) != 0 && (output.CoherentSampleDecoded == null || output.CoherentSampleApplied == null))
-                throw new InvalidOperationException("Coherent Samples capability requires decoded and applied proof outputs.");
+            if ((context.ClientExpectation.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0 && (output.TickInput == null || output.TickInputFitsTransport == null || output.TickInputRetired == null))
+                throw new InvalidOperationException("Tick Input capability requires packet, transport budget and reliable retirement outputs.");
+            if ((context.ClientExpectation.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.CoherentSamples) != 0 && (output.CoherentSampleDecoded == null || output.CoherentSampleApplied == null || output.CoherentSampleRecovery == null || output.CoherentSampleRetired == null))
+                throw new InvalidOperationException("Coherent Samples capability requires decoded, applied, recovery and retirement outputs.");
             _telemetry = telemetry ?? new RuntimeNetworkTelemetry();
             _handshake = new RuntimeSessionClientHandshake(clientNonce, context.ClientExpectation);
             _stagingRealms = new RuntimeReplicaStagingRealms();
@@ -569,7 +578,12 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return false;
             _tickInputOutboxes.Add(outbox.Binding, outbox);
             _usedTickInputBindings.Add(outbox.Binding);
-            outbox.Retired += () => OnTickInputOutboxRetired(outbox);
+            if (!outbox.BindRetirementOwner(() => OnTickInputOutboxRetired(outbox)))
+            {
+                _tickInputOutboxes.Remove(outbox.Binding);
+                _usedTickInputBindings.Remove(outbox.Binding);
+                return false;
+            }
             return true;
         }
 
@@ -577,11 +591,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (!_tickInputOutboxes.TryGetValue(outbox.Binding, out var current) || !ReferenceEquals(current, outbox))
                 return;
+            _tickInputOutboxes.Remove(outbox.Binding);
             if (_coherentInputOwners.TryGetValue(outbox.Binding, out var receiver))
                 RetireCoherentSampleStream(receiver.Stream);
-            _tickInputOutboxes.Remove(outbox.Binding);
             if (!_disposed && !_retiringTickInputs)
-                TickInputRetired?.Invoke(outbox.Binding, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+            {
+                SendTickInputRetirement(outbox.Binding, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+                NotifyTickInputRetired(outbox.Binding, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+            }
         }
 
         /// <summary>Called by the domain's live input cadence, including idle input steps needed for repair. Does not advance a simulation clock.</summary>
@@ -644,19 +661,42 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             return true;
         }
 
-        public bool RetireTickInput(RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason)
+        public bool RetireTickInput(RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason, bool notifyPeer = true)
         {
             if (_disposed || !Enum.IsDefined(typeof(RuntimeTickInputBindingRetirementReason), reason) || !_tickInputOutboxes.TryGetValue(binding, out var outbox) || outbox.IsRetired)
                 return false;
-            if (_coherentInputOwners.TryGetValue(binding, out var receiver))
-                RetireCoherentSampleStream(receiver.Stream);
             _tickInputOutboxes.Remove(binding);
-            outbox.Dispose();
-            TickInputRetired?.Invoke(binding, reason);
+            outbox.PrepareRetirement();
+            if (_coherentInputOwners.TryGetValue(binding, out var receiver))
+                RetireCoherentSampleStream(receiver.Stream, RuntimeCoherentSampleRetirementReason.OwnerRetired, notifyPeer);
+            outbox.PublishRetirement();
+            if (notifyPeer)
+                SendTickInputRetirement(binding, reason);
+            NotifyTickInputRetired(binding, reason);
             return true;
         }
 
-        private bool CanUseTickInputs() => !_disposed && !_retiringTickInputs && _initialPublicationComplete && _handshake.State == RuntimeSessionHandshakeState.Ready && _context.InputSchema != null && _output.TickInput != null && (_context.ClientExpectation.Descriptor.SupportedFeatures & _handshake.Manifest.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0;
+        private void SendTickInputRetirement(RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason)
+        {
+            if (!CanUseTickInputs() || binding.SessionId != SessionId)
+                return;
+            try { _output.TickInputRetired(binding, reason); }
+            catch (Exception exception) { Debug.LogException(exception); }
+        }
+
+        private void NotifyTickInputRetired(RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason)
+        {
+            var notification = TickInputRetired;
+            if (notification == null)
+                return;
+            foreach (Action<RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> callback in notification.GetInvocationList())
+            {
+                try { callback(binding, reason); }
+                catch (Exception exception) { Debug.LogException(exception); }
+            }
+        }
+
+        private bool CanUseTickInputs() => !_disposed && !_retiringTickInputs && !_retiringCoherentSamples && _initialPublicationComplete && _handshake.State == RuntimeSessionHandshakeState.Ready && _context.InputSchema != null && _output.TickInput != null && (_context.ClientExpectation.Descriptor.SupportedFeatures & _handshake.Manifest.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) != 0;
 
         private void ClearTickInputs(bool resetBindings = false)
         {
@@ -703,9 +743,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 if (outbox == null || !outbox.IsActive || outbox.Binding.SessionId != SessionId || !_tickInputOutboxes.TryGetValue(outbox.Binding, out var registered) || !ReferenceEquals(registered, outbox) || _coherentInputOwners.ContainsKey(outbox.Binding))
                     return false;
             }
-            var registration = new RuntimeCoherentClientReceiverRegistration(receiver, proof => OnCoherentDecoded(receiver, proof), proof => OnCoherentApplied(receiver, proof), () => RetireCoherentSampleStream(receiver.Stream));
+            var registration = new RuntimeCoherentClientReceiverRegistration(receiver, proof => OnCoherentDecoded(receiver, proof), proof => OnCoherentApplied(receiver, proof), () => RetireCoherentSampleStream(receiver.Stream, receiver.RetirementReason), request => OnCoherentRecovery(receiver, request));
             _coherentReceivers.Add(receiver.Stream, registration);
-            if (!receiver.BindProtocolOwner(() => IsCurrentCoherentReceiver(receiver)))
+            if (!receiver.BindProtocolOwner(() => IsCurrentCoherentReceiver(receiver), () => RetireCoherentSampleStream(receiver.Stream, receiver.RetirementReason)))
             {
                 _coherentReceivers.Remove(receiver.Stream);
                 return false;
@@ -718,25 +758,76 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             receiver.DecodedProof += registration.Decoded;
             receiver.AppliedProof += registration.Applied;
             receiver.Retired += registration.Retired;
+            receiver.RecoveryRequested += registration.Recovery;
             return true;
         }
 
-        public bool RetireCoherentSampleStream(RuntimeCoherentStreamIdentity stream)
+        public bool RetireCoherentSampleStream(RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason = RuntimeCoherentSampleRetirementReason.OwnerRetired, bool notifyPeer = true)
         {
-            if (!_coherentReceivers.TryGetValue(stream, out var registration))
+            if (!Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason) || !_coherentReceivers.TryGetValue(stream, out var registration))
                 return false;
             var receiver = registration.Receiver;
+            var sendNotice = notifyPeer && CanUseCoherentSamples() && stream.SessionId == SessionId;
+            var wasRetiring = _retiringCoherentSamples;
+            _retiringCoherentSamples = true;
             _coherentReceivers.Remove(stream);
             receiver.DecodedProof -= registration.Decoded;
             receiver.AppliedProof -= registration.Applied;
             receiver.Retired -= registration.Retired;
+            receiver.RecoveryRequested -= registration.Recovery;
+            var retiredInputs = new List<RuntimeTickInputOutbox>(registration.Inputs.Count);
             foreach (var outbox in registration.Inputs)
             {
                 if (_coherentInputOwners.TryGetValue(outbox.Binding, out var owner) && ReferenceEquals(owner, receiver))
                     _coherentInputOwners.Remove(outbox.Binding);
+                if (_tickInputOutboxes.TryGetValue(outbox.Binding, out var registered) && ReferenceEquals(registered, outbox))
+                {
+                    _tickInputOutboxes.Remove(outbox.Binding);
+                    retiredInputs.Add(outbox);
+                }
+                outbox.PrepareRetirement();
             }
-            receiver.Dispose();
+            try
+            {
+                receiver.Retire(reason);
+                foreach (var outbox in registration.Inputs)
+                {
+                    outbox.PublishRetirement();
+                }
+                foreach (var outbox in retiredInputs)
+                {
+                    NotifyTickInputRetired(outbox.Binding, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+                }
+            }
+            finally { _retiringCoherentSamples = wasRetiring; }
+            if (sendNotice && CanUseCoherentSamples() && stream.SessionId == SessionId)
+            {
+                try { _output.CoherentSampleRetired(stream, reason); }
+                catch (Exception exception) { Debug.LogException(exception); }
+                foreach (var outbox in retiredInputs)
+                {
+                    SendTickInputRetirement(outbox.Binding, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+                }
+            }
             return true;
+        }
+
+        public bool ReceiveCoherentSampleRetirement(RuntimeCoherentSampleRetirement retirement, double nowSeconds)
+        {
+            return CanUseCoherentSamples() && retirement.IsValid && retirement.Stream.SessionId == SessionId && _coherentReceivers.TryGetValue(retirement.Stream, out var registration) && IsCurrentCoherentReceiver(registration.Receiver) && registration.Receiver.ReceiveRetirement(retirement, nowSeconds);
+        }
+
+        public bool RequestCoherentRecovery(RuntimeCoherentStreamIdentity stream, double nowSeconds)
+        {
+            return CanUseCoherentSamples() && stream.SessionId == SessionId && _coherentReceivers.TryGetValue(stream, out var registration) && IsCurrentCoherentReceiver(registration.Receiver) && registration.Receiver.RequestFreshSample(nowSeconds);
+        }
+
+        private void OnCoherentRecovery(RuntimeCoherentSampleReceiver receiver, RuntimeCoherentSampleRecoveryRequest request)
+        {
+            if (!IsCurrentCoherentReceiver(receiver) || !request.IsValid || !request.Stream.Equals(receiver.Stream))
+                return;
+            try { _output.CoherentSampleRecovery(request); }
+            catch (Exception exception) { Debug.LogException(exception); RetireCoherentSampleStream(receiver.Stream, RuntimeCoherentSampleRetirementReason.TransportUnavailable); }
         }
 
         public RuntimeCoherentSampleReceiveResult ReceiveCoherentSampleFragment(RuntimeCoherentSampleFragment fragment, double nowSeconds)
@@ -749,7 +840,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return new RuntimeCoherentSampleReceiveResult(RuntimeCoherentSampleReceiveCode.StaleStream, fragment.Sample, "The coherent stream is not registered in the active session.");
             var receiver = registration.Receiver;
             if (!IsCurrentCoherentReceiver(receiver))
+            {
+                RetireCoherentSampleStream(receiver.Stream, RuntimeCoherentSampleRetirementReason.AuthorizationChanged);
                 return new RuntimeCoherentSampleReceiveResult(RuntimeCoherentSampleReceiveCode.StaleOwner, fragment.Sample, "The coherent receiver owner has retired.");
+            }
             try { return receiver.Receive(fragment, nowSeconds); }
             catch (Exception exception)
             {
@@ -768,7 +862,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             {
                 var receiver = registration.Receiver;
                 if (!IsCurrentCoherentReceiver(receiver))
+                {
+                    RetireCoherentSampleStream(receiver.Stream, RuntimeCoherentSampleRetirementReason.AuthorizationChanged);
                     continue;
+                }
                 try { completed += receiver.RetryPending(nowSeconds); }
                 catch (Exception exception) { Debug.LogException(exception); RetireCoherentSampleStream(receiver.Stream); }
             }
@@ -777,7 +874,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public bool ReceiveCoherentSampleRetired(RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason)
         {
-            return !_disposed && stream.SessionId == SessionId && Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason) && RetireCoherentSampleStream(stream);
+            return !_disposed && stream.SessionId == SessionId && Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason) && RetireCoherentSampleStream(stream, reason, false);
         }
 
         private void OnCoherentDecoded(RuntimeCoherentSampleReceiver receiver, RuntimeCoherentDecodedProof proof)
@@ -800,7 +897,20 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private bool IsCurrentCoherentReceiver(RuntimeCoherentSampleReceiver receiver)
         {
-            return CanUseCoherentSamples() && !receiver.IsDisposed && receiver.Stream.SessionId == SessionId && _coherentReceivers.TryGetValue(receiver.Stream, out var registration) && ReferenceEquals(registration.Receiver, receiver);
+            if (!CanUseCoherentSamples() || receiver.IsDisposed || receiver.Binding.IsDisposed || receiver.Binding.State.IsDisposed || receiver.Stream.SessionId != SessionId || !_coherentReceivers.TryGetValue(receiver.Stream, out var registration) || !ReferenceEquals(registration.Receiver, receiver))
+                return false;
+            foreach (var outbox in receiver.Inputs)
+            {
+                if (!outbox.IsActive)
+                    return false;
+            }
+            for (var i = 0; i < receiver.Binding.State.StoreCount; i++)
+            {
+                var selection = receiver.Binding.State.StoreAt(i);
+                if (!selection.IsCurrent || !RuntimeStores.TryGetRuntimeStore(selection.Store.Id, selection.StoreGeneration, StoreRealm.Client, out var active) || !ReferenceEquals(active, selection.Store))
+                    return false;
+            }
+            return true;
         }
 
         private void ClearCoherentSamples(bool resetStreams = false)
@@ -1776,8 +1886,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Action<RuntimeCoherentDecodedProof> Decoded;
         public readonly Action<RuntimeCoherentAppliedProof> Applied;
         public readonly Action Retired;
+        public readonly Action<RuntimeCoherentSampleRecoveryRequest> Recovery;
 
-        public RuntimeCoherentClientReceiverRegistration(RuntimeCoherentSampleReceiver receiver, Action<RuntimeCoherentDecodedProof> decoded, Action<RuntimeCoherentAppliedProof> applied, Action retired)
+        public RuntimeCoherentClientReceiverRegistration(RuntimeCoherentSampleReceiver receiver, Action<RuntimeCoherentDecodedProof> decoded, Action<RuntimeCoherentAppliedProof> applied, Action retired, Action<RuntimeCoherentSampleRecoveryRequest> recovery)
         {
             Receiver = receiver;
             var inputs = new RuntimeTickInputOutbox[receiver.Inputs.Count];
@@ -1789,6 +1900,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Decoded = decoded;
             Applied = applied;
             Retired = retired;
+            Recovery = recovery;
         }
     }
 

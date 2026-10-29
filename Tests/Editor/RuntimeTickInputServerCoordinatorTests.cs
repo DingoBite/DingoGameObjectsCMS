@@ -8,6 +8,7 @@ using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using DingoUnityExtensions;
@@ -501,6 +502,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void TerminalCachePrunesSafelyForLongRunningBindingAndOldIdsNeverExecute()
         {
             using var registration = Register(policy: new RuntimeTickInputServerPolicy(2, 2, 4096, 64, 5));
+            Assert.That(_server.CanAttachConsumptionJournal(registration), Is.True);
             for (ulong sequence = 1; sequence <= 100; sequence++)
             {
                 Receive(Packet(sequence, sequence, sequence, sequence, 1, 0, (int)sequence));
@@ -513,6 +515,133 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(Receive(Packet(101, 1, 1, 1, 1, 0, 999)), Is.EqualTo(RuntimeTickInputReceiveResult.Duplicate));
             Assert.That(_executed.Count, Is.EqualTo(100));
             Assert.That(_server.TryGetTerminalStatus(Unit(1), out _), Is.False, "A forgotten fingerprint is not falsely reported as an exact retained fact.");
+            Assert.That(_server.CanAttachConsumptionJournal(registration), Is.False, "Pruning transport evidence must never make an already used registration fresh again.");
+        }
+
+        [Test]
+        public void JournalFreshnessRejectsForeignRegistrationButAnUnauthorizedPacketDoesNotConsumeIt()
+        {
+            using var registration = Register();
+            using var foreign = new RuntimeTickInputServerCoordinator(_schema);
+            using var other = foreign.Register<RuntimeInputConsumptionTestCommand>(Binding(), 37, (component, context, completion) => component.Executor = () => { }, Accept, unit => new RuntimeTickInputServerAssignment(unit.Unit, 7, 8, 9, 106), new RuntimeTickInputServerPolicy(64, 64, 1024 * 1024, 256, 5), new RuntimeCommandRatePolicy(10000, 10000), () => true);
+            Assert.That(_server.CanAttachConsumptionJournal(other), Is.False);
+            Assert.That(_server.Receive(Packet(1, 1, 1, 1, 1, 0, 1), Authority(38), 0, _acks.Add, _receipts.Add, () => true), Is.EqualTo(RuntimeTickInputReceiveResult.InvalidAuthority));
+            Assert.That(_server.CanAttachConsumptionJournal(registration), Is.True);
+            Receive(Packet(1, 1, 1, 1, 1, 0, 1));
+            Assert.That(_server.CanAttachConsumptionJournal(registration), Is.False);
+        }
+
+        [Test]
+        public void JournalFreshnessIsRecheckedAfterTheOwnerPredicateAdmitsAPacket()
+        {
+            var admit = false;
+            using var registration = Register(current: () =>
+            {
+                if (admit)
+                {
+                    admit = false;
+                    Receive(Packet(1, 1, 1, 1, 1, 0, 1));
+                }
+                return true;
+            });
+            Assert.That(_server.CanAttachConsumptionJournal(registration), Is.True);
+            admit = true;
+            Assert.That(_server.CanAttachConsumptionJournal(registration), Is.False);
+            Assert.That(_executed.Count, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void AuthenticatedRetirementRequiresTheExactActiveBindingAndPreservesItsReason()
+        {
+            using var registration = Register();
+            Assert.That(_server.RetireBinding(Binding(), 38, RuntimeTickInputBindingRetirementReason.RepairExpired), Is.False);
+            Assert.That(_server.RetireBinding(Binding(2), 37, RuntimeTickInputBindingRetirementReason.RepairExpired), Is.False);
+            Assert.That(_server.RetireBinding(Binding(), 37, (RuntimeTickInputBindingRetirementReason)0), Is.False);
+            Assert.That(registration.IsActive, Is.True);
+            Assert.That(_server.RetireBinding(Binding(), 37, RuntimeTickInputBindingRetirementReason.RepairExpired), Is.True);
+            Assert.That(_server.RetireBinding(Binding(), 37, RuntimeTickInputBindingRetirementReason.OwnerRetired), Is.False);
+            Assert.That(registration.IsActive, Is.False);
+            Assert.That(_retirements, Is.EqualTo(new[] { RuntimeTickInputBindingRetirementReason.RepairExpired }));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void BatchRetirementClosesEverySiblingAndPendingCompletionBeforeAnyObserver(bool removeConnection)
+        {
+            using var first = Register();
+            using var second = Register(binding: Binding(2));
+            Receive(Packet(1, 1, 1, 1, 1, 0, 1));
+            Receive(Packet(1, 1, 1, 1, 1, 0, 2, binding: Binding(2)));
+            var observed = 0;
+            _server.BindingRetired += (_, _) =>
+            {
+                observed++;
+                Assert.That(first.IsActive || second.IsActive, Is.False);
+                Assert.That(_pending.All(value => value.State == RuntimeInputCompletionState.Retired), Is.True);
+                Assert.That(_server.TryGetRegistration(Binding(), out _) || _server.TryGetRegistration(Binding(2), out _), Is.False);
+            };
+            if (removeConnection)
+            {
+                _server.RemoveConnection(37);
+            }
+            else
+            {
+                Assert.That(_server.RetireBindings(new[] { Binding(), Binding(2), Binding() }, 38, RuntimeTickInputBindingRetirementReason.OwnerRetired), Is.Zero);
+                Assert.That(first.IsActive && second.IsActive, Is.True);
+                Assert.That(_server.RetireBindings(new[] { Binding(), Binding(2), Binding() }, 37, RuntimeTickInputBindingRetirementReason.OwnerRetired), Is.EqualTo(2));
+            }
+            Assert.That(observed, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void ConnectionRetirementCannotClearAReplacementRegistrationCreatedByAnObserver()
+        {
+            using var first = Register();
+            RuntimeTickInputServerRegistration replacement = null;
+            _server.BindingRetired += (registration, reason) =>
+            {
+                if (ReferenceEquals(registration, first))
+                    replacement = Register(binding: Binding(2));
+            };
+            try
+            {
+                _server.RemoveConnection(37);
+                Assert.That(_server.TryGetRegistration(Binding(2), out var current), Is.True);
+                Assert.That(ReferenceEquals(current, replacement), Is.True);
+                Assert.Throws<InvalidOperationException>(() => Register(binding: Binding(2)), "The replacement's lifetime certificate must survive cleanup of the previous connection.");
+            }
+            finally { replacement?.Dispose(); }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ThrowingObserverCannotHideFactsOrRetirementFromTheConsumptionJournal(bool retirement)
+        {
+            using var registration = Register();
+            if (retirement)
+                _server.BindingRetired += (_, _) => throw new InvalidOperationException("retirement observer");
+            else
+                _server.UnitFinalized += (_, _) => throw new InvalidOperationException("terminal observer");
+            var budget = new RuntimeTemporalHistoryBudget(10000, 4);
+            using (var journal = new RuntimeTickInputConsumptionJournal(_server, new RuntimeCoherentStreamIdentity(1, 9, 8, 7), budget, new RuntimeTickInputConsumptionJournalLimits(1, 4, 1)))
+            {
+                Assert.That(journal.Register(registration), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+                LogAssert.Expect(LogType.Exception, new Regex(retirement ? "retirement observer" : "terminal observer"));
+                if (retirement)
+                {
+                    registration.Dispose();
+                    Assert.That(journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+                }
+                else
+                {
+                    Receive(Packet(1, 1, 1, 1, 1, 0, 1));
+                    _pending.Single().Processed(_first);
+                    _server.FlushCompletions();
+                    Assert.That(journal.FactCount, Is.EqualTo(1));
+                }
+            }
+            Assert.That(budget.ActiveReadLeases, Is.Zero);
+            Assert.That(budget.RetainedBytes, Is.Zero);
         }
 
         [Test]

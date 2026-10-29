@@ -221,6 +221,21 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_state.HasOpenOperation, Is.False);
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FinalDependencyFenceRunsOnceForNewAndHistoricalAcceptance(bool historical)
+        {
+            if (historical)
+                Success(_binding.TryCommitConfirmed(Sample(20, 20, 20), out _));
+            var previous = _state.Confirmed;
+            var calls = 0;
+            var sample = Sample(historical ? 10ul : 30ul, historical ? 10 : 30, 30);
+            Assert.That(_binding.TryCommitConfirmed(sample, out _, null, () => { calls++; return RuntimeTemporalHistoryResult.HistoryUnavailable; }), Is.EqualTo(RuntimeTemporalHistoryResult.HistoryUnavailable));
+            Assert.That(calls, Is.EqualTo(1));
+            Assert.That(_state.Confirmed, Is.EqualTo(previous));
+            Assert.That(_state.HasOpenOperation, Is.False);
+        }
+
         [Test]
         public void NonGenericImportRejectsForeignRegistryAndCannotMasqueradeAsPrediction()
         {

@@ -31,6 +31,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public int IndexedCount => _indexed.Count;
         public int RetainedCount => _retained;
         public bool IsDisposed => _disposed;
+        public ulong RetiredThrough { get; private set; }
 
         public RuntimeCoherentSampleCache(RuntimePatchCodecRegistry codecs, RuntimeCoherentSampleProfile profile, RuntimeCoherentStreamIdentity stream, RuntimeTemporalHistoryBudget budget, int maxIndexedEntries, int maxRetainedEntries)
         {
@@ -54,6 +55,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return RuntimeTemporalHistoryResult.StaleOwner;
             if (!sample.Stream.Equals(Stream))
                 return RuntimeTemporalHistoryResult.StaleBinding;
+            if (sample.Sequence <= RetiredThrough)
+                return RuntimeTemporalHistoryResult.HistoryUnavailable;
             if (!_indexed.TryGetValue(sample, out var entry))
                 return RuntimeTemporalHistoryResult.HistoryUnavailable;
             if (!string.Equals(entry.Frame.Manifest.ManifestHash, manifestHash, StringComparison.Ordinal))
@@ -88,6 +91,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new ArgumentNullException("Coherent admission requires an exact manifest, frozen references and complete values.");
             if (!manifest.Sample.Stream.Equals(Stream))
                 return RuntimeTemporalHistoryResult.StaleBinding;
+            if (manifest.Sample.Sequence <= RetiredThrough)
+                return RuntimeTemporalHistoryResult.HistoryUnavailable;
             if (!string.Equals(manifest.Profile.ProfileHash, Profile.ProfileHash, StringComparison.Ordinal))
                 return RuntimeTemporalHistoryResult.SchemaMismatch;
             references.ValidateStores(manifest.Stores);
@@ -107,6 +112,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 var hash = RuntimeCoherentSampleStateCanonical.CalculateHash(Codecs, scoped.Context, manifest, values);
                 if (_disposed)
                     return RuntimeTemporalHistoryResult.StaleOwner;
+                if (manifest.Sample.Sequence <= RetiredThrough)
+                    return RuntimeTemporalHistoryResult.HistoryUnavailable;
                 if (!string.Equals(hash, manifest.CanonicalStateHash, StringComparison.Ordinal))
                     return RuntimeTemporalHistoryResult.BaselineMismatch;
                 if (_retainedEntries.TryGetValue(manifest.Sample, out var existing))
@@ -156,6 +163,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new ArgumentNullException("An authoritative sample requires its history owner and explicit dependency list.");
             if (!sample.Stream.Equals(Stream))
                 return RuntimeTemporalHistoryResult.StaleBinding;
+            if (sample.Sequence <= RetiredThrough)
+                return RuntimeTemporalHistoryResult.HistoryUnavailable;
             if (!boundary.IsValid || capture.Boundary != boundary.CompletedTick || !history.OwnsCapture(capture))
                 return RuntimeTemporalHistoryResult.StaleOperation;
             var result = history.TryRead(capture, out var source);
@@ -224,6 +233,30 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     Budget.Release(stagingBytes);
                 }
             }
+        }
+
+        /// <summary>Retires network discoverability and admission. Existing read pins retain immutable values and their charges.</summary>
+        public int RetireThrough(ulong sequence)
+        {
+            if (_disposed || sequence <= RetiredThrough)
+                return 0;
+            RetiredThrough = sequence;
+            var retired = 0;
+            var node = _order.First;
+            while (node != null)
+            {
+                var next = node.Next;
+                if (node.Value.Sequence <= sequence)
+                {
+                    var entry = _indexed[node.Value];
+                    _indexed.Remove(node.Value);
+                    _order.Remove(node);
+                    entry.DropIndex();
+                    retired++;
+                }
+                node = next;
+            }
+            return retired;
         }
 
         public void Dispose()

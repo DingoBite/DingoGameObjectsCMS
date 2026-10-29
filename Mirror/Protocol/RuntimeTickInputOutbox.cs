@@ -49,6 +49,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private readonly RuntimeTickInputOutboxLimits _limits;
         private readonly Func<RuntimeTickInputPacket, bool> _fitsTransport;
         private Func<RuntimeTickInputPacket, bool> _sessionFitsTransport;
+        private Action _retirementOwner;
         private readonly SortedDictionary<ulong, RuntimeTickInputOutboxUnit> _units = new();
         private readonly Dictionary<ulong, RuntimeTickInputOutboxOrigin> _origins = new();
         private readonly Dictionary<uint, ulong> _latestContinuous = new();
@@ -56,6 +57,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private ulong _lastOrigin, _lastUnit, _lastPacket, _lastRequired, _retiredThrough;
         private long _retainedBytes;
         private bool _busy, _preferFresh = true;
+        private bool _retirementPublished;
         private RuntimeTickInputAppliedRelease _preparedRelease;
         private RuntimeTickInputOutboxUnit[] _preparedUnits;
         private long _preparedBytes;
@@ -93,6 +95,15 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (!IsActive || _busy || _lastUnit != 0 || fitsTransport == null || _sessionFitsTransport != null)
                 return false;
             _sessionFitsTransport = fitsTransport;
+            return true;
+        }
+
+        /// <summary>Installs one priority lifecycle owner before producing input. Its cohort closes before any public retirement observer.</summary>
+        public bool BindRetirementOwner(Action beforeRetired)
+        {
+            if (!IsActive || _busy || _lastUnit != 0 || beforeRetired == null || _retirementOwner != null)
+                return false;
+            _retirementOwner = beforeRetired;
             return true;
         }
 
@@ -430,7 +441,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             return true;
         }
 
-        public void Dispose()
+        /// <summary>Closes this producer and releases its trace before its priority owner hook. Cohort owners prepare every sibling before public notifications.</summary>
+        public void PrepareRetirement()
         {
             if (IsRetired)
                 return;
@@ -442,11 +454,35 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _repairOrder.Clear();
             _sessionFitsTransport = null;
             _retainedBytes = 0;
-            try { Retired?.Invoke(); }
-            catch (Exception error) { Debug.LogException(error); }
             ReceiptReceived = null;
-            Retired = null;
+            var owner = _retirementOwner;
+            _retirementOwner = null;
+            try { owner?.Invoke(); }
+            catch (Exception error) { Debug.LogException(error); }
         }
+
+        /// <summary>Publishes an already prepared retirement once. One observer cannot hide closure from another owner.</summary>
+        public void PublishRetirement()
+        {
+            if (!IsRetired || _retirementPublished)
+                return;
+            _retirementPublished = true;
+            var retired = Retired;
+            Retired = null;
+            if (retired == null)
+                return;
+            try
+            {
+                foreach (Action callback in retired.GetInvocationList())
+                {
+                    try { callback(); }
+                    catch (Exception error) { Debug.LogException(error); }
+                }
+            }
+            finally { Retired = null; }
+        }
+
+        public void Dispose() { PrepareRetirement(); PublishRetirement(); }
 
         private RuntimeTickInputPacket Packet(IEnumerable<RuntimeTickInputOutboxUnit> units)
         {

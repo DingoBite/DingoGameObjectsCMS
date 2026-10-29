@@ -1,4 +1,4 @@
-# Temporal protocol contracts (K2 phases 1–4)
+# Temporal protocol contracts (K2 phases 1–5)
 
 The temporal protocol extends the existing CMS command codecs and K1 value
 history. Typed tick-input delivery is implemented as an opt-in profile. Coherent
@@ -78,8 +78,8 @@ transport ownership and sample application do not imply one another.
 
 ## Negotiation and implementation gate
 
-Protocol version 7 changes the session descriptor layout. There is no version 6
-fallback. The descriptor carries separate input consumption/coherent profile
+Protocol version 8 requires the reliable recovery, retirement-floor and duplex
+owner-close controls. There is no version 6/7 fallback. The descriptor carries separate input consumption/coherent profile
 catalog hashes plus supported/required feature masks. Unknown bits, invalid
 declarations, incompatible catalogs and unmet peer requirements fail before
 session readiness. Null/empty new catalog means no corresponding declarations;
@@ -95,7 +95,8 @@ An authoritative TickInput capability requires an installed
 consumption catalogs. Both peers must advertise support before any tick data is
 admitted. A client capability also requires packet output and a real transport
 budget. CoherentSamples requires an exact sealed profile catalog and the
-decoded/applied/retirement outputs. Both peers must negotiate the capability.
+decoded/applied/recovery/retirement outputs. TickInput also requires its reliable
+client-to-server close output. Both peers must negotiate the capability.
 
 ## Tick Input delivery and ownership
 
@@ -173,7 +174,7 @@ after domain ingestion or flush retire the binding for recovery rather than clai
 a no-effect rejection. Exact binding identities cannot be reused within a session;
 new owners require a new registration epoch. Session/connection replacement and
 disposal release pending resources and fence late completions. Advanced recovery
-policy remains phase 5; completed-sample integration is implemented in phase 4.
+policy is implemented in phase 5; completed-sample integration is implemented in phase 4.
 
 The protocol context validates generated input semantics and coherent profiles
 against its exact schemas. The future physics module supplies completed clock
@@ -216,8 +217,9 @@ latest cached sample are never implicit decode bases.
 One sample identity commits to one encoding/base and manifest. A sender cannot
 relabel a delta as an absolute retry with the same identity; a new absolute
 sample needs a new sequence. Reusing an indexed or still-pinned identity with
-conflicting content fails. Protocol-level retirement certificates and reset policy
-will extend this invariant beyond released cache entries in the lifecycle phase.
+conflicting content fails. Protocol-level retirement floors extend this invariant
+beyond released cache entries: lookup/admission at or below the floor is refused.
+Previously borrowed leases remain readable and charged until their last Dispose.
 
 ## Fragment assembly and the ingest boundary
 
@@ -344,6 +346,76 @@ emission entry after callbacks, immediately before each offered fragment.
 
 Protocol/session retirement detaches exact receiver/sender owners. Replacements
 cannot reuse the old stream identity within the session; late callbacks are
-fenced. Phase 5 will add coordinated retirement/recovery/keyframe policy and
+fenced. Phase 5 implements coordinated retirement/recovery policy;
 phase 6 expands the fault harness. Neither capability is enabled by default in
 Diggers; reliable digging, FishNet and current visibility remain unchanged.
+
+## Bounded recovery and retirement
+
+Every sender and receiver requires an explicit `RuntimeCoherentSampleRecoveryLimits`
+policy: attempts, retries per maintenance, retry interval and original episode
+timeout. Maintenance uses the caller's finite monotonic clock. It neither advances
+a simulation nor creates captures. Pending retries are due-limited and fair;
+duplicate fragments and advisory requests never refresh the original deadlines.
+Data, retirement floors and decoded/applied protocol controls observe the fresh
+owner time before admission or recovery completion. A main-thread pause cannot
+let an already expired episode complete before the next maintenance callback.
+Bare sender consumers must observe their owner clock before processing controls;
+the CMS coordinator and Mirror endpoints provide this fence directly.
+
+The reliable `RuntimeCoherentSampleRetirement` floor F promises that no still
+admissible sample above F requires a base at or below F. Normal sender pruning
+accounts for every unconfirmed successor's exact base. The receiver abandons
+older fragments, certificates, pending envelopes and cache indexes. Its current
+replay anchor can survive below F as an independently charged pin; that pin is
+not a valid base for new deltas. Floor delivery during a synchronous decoded ACK
+is deferred until the active receiver operation has unwound.
+
+Missing bases, expired assemblies/dependencies and exhausted windows request
+fresh values through reliable `RuntimeCoherentSampleRecoveryRequest`. It is an
+advisory request for an exact authenticated stream, with no decoded/applied/input
+acknowledgement semantics. If all datagrams were lost, the domain knows whether
+a sample was expected and calls `RequestCoherentRecovery` / `RequestFreshSample`.
+The SDK does not infer a new inactivity timeout from an idle scene or held input.
+
+The sender abandons its old offered window, reliably sends its floor and sets
+`NeedsAbsolute`. `AbsoluteSampleRequested` asks the domain for a new completed
+capture under a new sample sequence; no previous delta can be relabelled. Until
+the new absolute is decoded, the sender retains and retries its exact original
+fragments/partition within the shared budget. A smaller MTU cannot reframe an
+existing identity. New deltas and competing recovery samples are refused.
+Local send budget exhaustion remains an explicit failure, never a fabricated
+peer request or successful receipt.
+
+Recovery finishes only after both the matching request's floor and an accepted
+absolute above that floor, in either arrival order. An old in-flight absolute
+covered by the later floor cannot prematurely complete recovery. The episode
+deadline and counters survive reordered controls and retries. Soft recovery
+preserves confirmed/head, Input identities, original freshness and pending traces.
+It never claims native recovery or application: those still require the K1 common
+publication barrier. Lost history and native restore failure cannot become a
+partial success through a full sample.
+
+## Cohort ownership and terminal failure
+
+Reliable close travels in both directions for exact coherent streams and Input
+bindings. Server handlers require the authenticated connection, current session,
+negotiated capability and live admission. Hard retirement detaches the whole
+linked cohort and pending completion tokens before public retirement callbacks.
+Priority SDK owner hooks also cover direct outbox/receiver/sender disposal.
+Observers are isolated: one throwing callback cannot prevent sibling retirement
+or journal delivery. A connection identity cannot be reused inside its previous
+owner's retirement callbacks; replacement starts after cleanup, with new epochs.
+
+`RuntimeTickInputConsumptionJournal` accepts only a fresh exact registration from
+its own coordinator, before any admitted packet. It seals its roster on the first
+successful capture. Changing a sealed roster, retiring a member, conflicting
+facts or dropping a terminal fact produces a sticky `Failure` and one `Failed`
+notification to the domain owner. The owner must close/rebind that cohort. A fresh
+absolute sample cannot reconstruct missing facts or clear this failure. Soft
+recovery keeps the existing journal; a new journal requires fresh Input epochs.
+
+Authorization, Store generation, schema/scope or scene-owner replacement requires
+a new stream lifetime. Retirement floors only discard transport history; they do
+not retire Input units or authorize a broader scope. Accepted confirmed values
+remain distinct from an operational native head, including during RecoveryFailed.

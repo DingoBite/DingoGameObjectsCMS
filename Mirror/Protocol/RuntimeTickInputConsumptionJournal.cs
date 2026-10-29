@@ -88,8 +88,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimeCoherentStreamIdentity Stream;
         public readonly RuntimeTemporalHistoryBudget Budget;
         public RuntimeTemporalHistoryResult Failure { get; private set; } = RuntimeTemporalHistoryResult.Success;
+        public bool IsSealed { get; private set; }
         public int FactCount => _facts;
         public int BindingCount => _bindings.Count;
+        /// <summary>First irreversible loss of this cohort's proof history. Its domain owner must close the linked stream and bindings.</summary>
+        public event Action<RuntimeTemporalHistoryResult> Failed;
 
         public RuntimeTickInputConsumptionJournal(RuntimeTickInputServerCoordinator inputs, RuntimeCoherentStreamIdentity stream, RuntimeTemporalHistoryBudget budget, RuntimeTickInputConsumptionJournalLimits limits)
         {
@@ -111,19 +114,32 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (_disposed || registration == null)
                 return RuntimeTemporalHistoryResult.StaleOwner;
+            if (Failure != RuntimeTemporalHistoryResult.Success)
+                return Failure;
             if (_checkingOwners)
                 return RuntimeTemporalHistoryResult.Busy;
+            if (_bindings.TryGetValue(registration.Binding, out var enrolled))
+                return ReferenceEquals(enrolled.Registration, registration) ? RuntimeTemporalHistoryResult.AlreadyEnrolled : RuntimeTemporalHistoryResult.StaleBinding;
+            if (registration.Binding.SessionId != Stream.SessionId)
+                return RuntimeTemporalHistoryResult.StaleBinding;
             var revision = _revision;
             _checkingOwners = true;
             bool current;
-            try { current = RegistrationCurrent(registration); }
+            try { current = _inputs.CanAttachConsumptionJournal(registration); }
             finally { _checkingOwners = false; }
-            if (!current || revision != _revision)
+            if (_disposed)
                 return RuntimeTemporalHistoryResult.StaleOwner;
-            if (registration.Binding.SessionId != Stream.SessionId)
+            if (Failure != RuntimeTemporalHistoryResult.Success)
+                return Failure;
+            if (revision != _revision)
+                return RuntimeTemporalHistoryResult.StaleOperation;
+            if (!current)
                 return RuntimeTemporalHistoryResult.StaleBinding;
-            if (_bindings.ContainsKey(registration.Binding))
-                return RuntimeTemporalHistoryResult.AlreadyEnrolled;
+            if (IsSealed)
+            {
+                Fail(RuntimeTemporalHistoryResult.StaleBinding);
+                return RuntimeTemporalHistoryResult.StaleBinding;
+            }
             if (_bindings.Count >= _limits.MaxBindings || !Budget.TryReserve(BINDING_BYTES))
                 return RuntimeTemporalHistoryResult.BudgetExceeded;
             _bindings.Add(registration.Binding, new RuntimeTickInputConsumptionJournalBinding(registration));
@@ -144,7 +160,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (!sample.Stream.Equals(Stream) || !boundary.IsValid || _lastSample != 0 && (sample.Sequence <= _lastSample || !SameClock(boundary, _lastBoundary) || boundary.CompletedTick < _lastBoundary.CompletedTick))
                 return RuntimeTemporalHistoryResult.StaleOperation;
             if (!RegistrationsCurrent(_revision))
-                return RuntimeTemporalHistoryResult.StaleOwner;
+                return _disposed || Failure == RuntimeTemporalHistoryResult.Success ? RuntimeTemporalHistoryResult.StaleOwner : Failure;
             var bytes = checked(CAPTURE_BYTES + _bindings.Count * BINDING_BYTES + _facts * FACT_BYTES);
             if (!Budget.TryReserve(bytes))
                 return RuntimeTemporalHistoryResult.BudgetExceeded;
@@ -204,6 +220,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             }
             _lastSample = capture.Proofs.Sample.Sequence;
             _lastBoundary = capture.Proofs.Boundary;
+            IsSealed = true;
             _captured.Enqueue(capture.Proofs.Sample);
             if (_captured.Count > _limits.MaxCapturedSamples)
             {
@@ -254,23 +271,24 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _facts = 0;
             Budget.Release(_ownerBytes);
             _ownerBytes = 0;
+            Failed = null;
         }
 
         private void OnFinalized(RuntimeTickInputServerRegistration registration, RuntimeTickInputUnitConsumption consumption)
         {
-            if (_disposed || !_bindings.TryGetValue(registration.Binding, out var binding) || !ReferenceEquals(binding.Registration, registration))
+            if (_disposed || Failure != RuntimeTemporalHistoryResult.Success || !_bindings.TryGetValue(registration.Binding, out var binding) || !ReferenceEquals(binding.Registration, registration))
                 return;
             if (binding.Facts.TryGetValue(consumption.Unit.Sequence, out var existing))
             {
                 if (!SameFact(existing.Consumption, consumption))
-                    Failure = RuntimeTemporalHistoryResult.BaselineMismatch;
+                    Fail(RuntimeTemporalHistoryResult.BaselineMismatch);
                 return;
             }
             if (consumption.Unit.Sequence <= binding.CoveredThrough)
                 return;
             if (_facts >= _limits.MaxFacts || !Budget.TryReserve(FACT_BYTES))
             {
-                Failure = RuntimeTemporalHistoryResult.BudgetExceeded;
+                Fail(RuntimeTemporalHistoryResult.BudgetExceeded);
                 return;
             }
             binding.Facts.Add(consumption.Unit.Sequence, new RuntimeTickInputConsumptionJournalFact(consumption));
@@ -281,7 +299,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private void OnRetired(RuntimeTickInputServerRegistration registration, RuntimeTickInputBindingRetirementReason reason)
         {
-            if (!_bindings.TryGetValue(registration.Binding, out var binding) || !ReferenceEquals(binding.Registration, registration))
+            if (_disposed || !_bindings.TryGetValue(registration.Binding, out var binding) || !ReferenceEquals(binding.Registration, registration))
                 return;
             _bindings.Remove(registration.Binding);
             var bytes = BINDING_BYTES + FACT_BYTES * binding.Facts.Count;
@@ -289,6 +307,24 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _ownerBytes -= bytes;
             Budget.Release(bytes);
             _revision++;
+            Fail(RuntimeTemporalHistoryResult.StaleBinding);
+        }
+
+        private void Fail(RuntimeTemporalHistoryResult result)
+        {
+            if (_disposed || Failure != RuntimeTemporalHistoryResult.Success)
+                return;
+            Failure = result;
+            _revision++;
+            if (Failed == null)
+                return;
+            foreach (Action<RuntimeTemporalHistoryResult> callback in Failed.GetInvocationList())
+            {
+                if (_disposed)
+                    break;
+                try { callback(result); }
+                catch (Exception error) { Debug.LogException(error); }
+            }
         }
 
         private static bool Eligible(RuntimeTickInputUnitConsumption value, RuntimeCoherentSampleBoundary boundary) => value.Disposition == RuntimeTickInputUnitDisposition.Rejected || value.Assignment.IsCoveredBy(boundary);

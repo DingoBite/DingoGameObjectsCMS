@@ -33,6 +33,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly Action<int, RuntimeCoherentSampleFragment> CoherentSampleFragment;
         public readonly Func<int, int> CoherentSamplePayloadBytes;
         public readonly Action<int, RuntimeCoherentStreamIdentity, RuntimeCoherentSampleRetirementReason> CoherentSampleRetired;
+        public readonly Action<int, RuntimeCoherentSampleRetirement> CoherentSampleRetirement;
 
         public RuntimeProtocolServerOutput(
             Action<int, RuntimeSessionManifestSnapshot> manifest,
@@ -56,7 +57,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             Action<int, RuntimeTickInputBindingIdentity, RuntimeTickInputBindingRetirementReason> tickInputRetired = null,
             Action<int, RuntimeCoherentSampleFragment> coherentSampleFragment = null,
             Func<int, int> coherentSamplePayloadBytes = null,
-            Action<int, RuntimeCoherentStreamIdentity, RuntimeCoherentSampleRetirementReason> coherentSampleRetired = null)
+            Action<int, RuntimeCoherentStreamIdentity, RuntimeCoherentSampleRetirementReason> coherentSampleRetired = null,
+            Action<int, RuntimeCoherentSampleRetirement> coherentSampleRetirement = null)
         {
             Manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
             Reject = reject ?? throw new ArgumentNullException(nameof(reject));
@@ -80,6 +82,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             CoherentSampleFragment = coherentSampleFragment;
             CoherentSamplePayloadBytes = coherentSamplePayloadBytes;
             CoherentSampleRetired = coherentSampleRetired;
+            CoherentSampleRetirement = coherentSampleRetirement;
             BaselineChunkPayloadBytes = baselineChunkPayloadBytes
                                         ?? throw new ArgumentNullException(
                                             nameof(baselineChunkPayloadBytes));
@@ -99,6 +102,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         private readonly RuntimeStateStreamFrameCodec _stateStreamCodec = new();
         private readonly RuntimeNetworkTelemetry _telemetry;
         private readonly Dictionary<int, ConnectionState> _connections = new();
+        private readonly HashSet<int> _closingConnections = new();
         private readonly Dictionary<NetStoreRef, StoreState> _stores = new();
         private readonly Func<ulong> _allocateSessionId;
         private ulong _nextSessionId;
@@ -130,8 +134,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new InvalidOperationException("Input processing requires a protocol receipt output.");
             if (context.TickInputs != null && (output.TickInputOwnership == null || output.TickInputReceipt == null || output.TickInputRetired == null))
                 throw new InvalidOperationException("Tick Input processing requires ownership, final receipt and retirement outputs.");
-            if ((context.ManifestTemplate.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.CoherentSamples) != 0 && (output.CoherentSampleFragment == null || output.CoherentSamplePayloadBytes == null || output.CoherentSampleRetired == null))
-                throw new InvalidOperationException("Coherent sample delivery requires fragment, actual transport budget and retirement outputs.");
+            if ((context.ManifestTemplate.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.CoherentSamples) != 0 && (output.CoherentSampleFragment == null || output.CoherentSamplePayloadBytes == null || output.CoherentSampleRetired == null || output.CoherentSampleRetirement == null))
+                throw new InvalidOperationException("Coherent sample delivery requires fragment, transport budget, stream and sample retirement outputs.");
             if (firstSessionId == 0)
                 throw new ArgumentOutOfRangeException(nameof(firstSessionId));
 
@@ -181,6 +185,8 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public void AddConnection(int connectionId)
         {
             ThrowIfDisposed();
+            if (_closingConnections.Contains(connectionId))
+                throw new InvalidOperationException("A connection identity cannot be reused during its previous owner's retirement callbacks.");
             if (!_connections.TryAdd(connectionId, new ConnectionState()))
                 throw new InvalidOperationException($"Protocol connection {connectionId} is already registered.");
         }
@@ -189,12 +195,22 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (!_connections.Remove(connectionId, out var connection))
                 return;
-            ClearCoherentSampleSenders(connection, RuntimeCoherentSampleRetirementReason.SessionChanged);
-            _telemetry.RemoveConnection(connectionId);
-            _context.CommandRegistry?.RemoveConnection(connectionId);
-            _context.Inputs?.RemoveConnection(connectionId);
-            _context.TickInputs?.RemoveConnection(connectionId);
-            _context.TypedCommands?.RemoveConnection(connectionId);
+            var ownsClose = _closingConnections.Add(connectionId);
+            connection.LiveCommandsReady = false;
+            try
+            {
+                _telemetry.RemoveConnection(connectionId);
+                _context.CommandRegistry?.RemoveConnection(connectionId);
+                _context.Inputs?.RemoveConnection(connectionId);
+                _context.TypedCommands?.RemoveConnection(connectionId);
+                _context.TickInputs?.RemoveConnection(connectionId);
+                ClearCoherentSampleSenders(connection, RuntimeCoherentSampleRetirementReason.SessionChanged);
+            }
+            finally
+            {
+                if (ownsClose)
+                    _closingConnections.Remove(connectionId);
+            }
             ConnectionRemoved?.Invoke(connectionId);
         }
 
@@ -771,7 +787,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (_disposed || _sessionInvalidated || packet == null || _context.TickInputs == null || !_connections.TryGetValue(connectionId, out var connection))
                 return false;
             var binding = packet.Identity.Binding;
-            bool IsCurrent() => !_disposed && !_sessionInvalidated && IsCurrentConnection(connectionId, connection) && connection.Handshake?.CanCreateReplica == true && connection.Handshake.SessionId == binding.SessionId;
+            bool IsCurrent() => !_disposed && !_sessionInvalidated && IsCurrentConnection(connectionId, connection) && connection.LiveCommandsReady && connection.Handshake?.CanCreateReplica == true && connection.Handshake.SessionId == binding.SessionId;
             if (!IsCurrent() || (connection.Handshake.PeerFeatures & _context.ManifestTemplate.Descriptor.SupportedFeatures & RuntimeProtocolFeatures.TickInput) == 0)
                 return false;
             var authority = new RuntimeCommandAuthority(connectionId, true, generation => AllowsGeneration(connection, generation), binding.Actor.Store.StoreGeneration, target => IsAcknowledged(connection, target));
@@ -794,35 +810,102 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             if (!ReferenceEquals(sender.Cache.Codecs, _context.PatchCodecs) || !_context.CoherentSampleProfiles.TryGet(sender.Profile.StableKey, out var profile) || profile.ProfileHash != sender.Profile.ProfileHash)
                 return false;
             bool Current() => CanUseCoherentSamples(connectionId, connection, sender.Stream.SessionId) && connection.CoherentSampleSenders.TryGetValue(sender.Stream, out var registered) && ReferenceEquals(registered, sender);
-            if (!sender.BindProtocolOwner(Current, manifest => AuthorizeCoherentSample(connectionId, connection, sender, manifest)))
+            if (!sender.BindProtocolOwner(Current, manifest => AuthorizeCoherentSample(connectionId, connection, sender, manifest), _ => _context.TickInputs?.RetireBindings(sender.InputBindings, connectionId, RuntimeTickInputBindingRetirementReason.OwnerRetired)))
                 return false;
             connection.CoherentSampleSenders.Add(sender.Stream, sender);
             connection.UsedCoherentSampleStreams.Add(sender.Stream);
             sender.Retired += reason => OnCoherentSampleSenderRetired(connectionId, connection, sender, reason);
+            sender.RetirementAdvanced += retirement =>
+            {
+                if (!Current())
+                    return;
+                try { _output.CoherentSampleRetirement(connectionId, retirement); }
+                catch (Exception exception) { Debug.LogException(exception); sender.Retire(RuntimeCoherentSampleRetirementReason.TransportUnavailable); }
+            };
             return true;
+        }
+
+        public RuntimeCoherentSampleRecoveryResult ReceiveCoherentRecovery(int connectionId, RuntimeCoherentSampleRecoveryRequest request, double nowSeconds)
+        {
+            return request.IsValid && TryGetCoherentSampleSender(connectionId, request.Stream, out var sender) ? sender.ReceiveRecovery(request, nowSeconds) : RuntimeCoherentSampleRecoveryResult.Invalid;
+        }
+
+        public bool ReceiveCoherentSampleRetired(int connectionId, RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason)
+        {
+            return Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason) && TryGetCoherentSampleSender(connectionId, stream, out var sender) && RetireCoherentSampleStream(connectionId, stream, reason);
+        }
+
+        public bool ReceiveTickInputRetired(int connectionId, RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason)
+        {
+            return !_disposed && !_sessionInvalidated && _context.TickInputs != null && _connections.TryGetValue(connectionId, out var connection) && CanUseTickInputRetirement(connection, binding.SessionId) && _context.TickInputs.RetireBinding(binding, connectionId, reason);
+        }
+
+        private bool CanUseTickInputRetirement(ConnectionState connection, ulong sessionId) => connection.LiveCommandsReady && connection.Handshake?.CanCreateReplica == true && connection.Handshake.SessionId == sessionId && (_context.ManifestTemplate.Descriptor.SupportedFeatures & connection.Handshake.PeerFeatures & RuntimeProtocolFeatures.TickInput) != 0;
+
+        public void MaintainCoherentSamples(double nowSeconds)
+        {
+            if (_disposed || _sessionInvalidated)
+                return;
+            foreach (var pair in new List<KeyValuePair<int, ConnectionState>>(_connections))
+            {
+                foreach (var sender in new List<RuntimeCoherentSampleSender>(pair.Value.CoherentSampleSenders.Values))
+                {
+                    if (!CanUseCoherentSamples(pair.Key, pair.Value, sender.Stream.SessionId))
+                        continue;
+                    try
+                    {
+                        if (sender.MaintainRecovery(nowSeconds) > 0)
+                            sender.ResendRecovery(_output.CoherentSamplePayloadBytes(pair.Key), fragment => _output.CoherentSampleFragment(pair.Key, fragment));
+                    }
+                    catch (Exception exception) { Debug.LogException(exception); sender.Retire(RuntimeCoherentSampleRetirementReason.HandlerFailed); }
+                }
+            }
         }
 
         public RuntimeCoherentSampleSendResult SendCoherentSample(RuntimeCoherentSampleSender sender, RuntimeCoherentSampleLease sample, RuntimeCoherentSampleInputProofSet inputs)
         {
             if (sender == null || !_connections.TryGetValue(sender.ConnectionId, out var connection) || !CanUseCoherentSamples(sender.ConnectionId, connection, sender.Stream.SessionId) || !connection.CoherentSampleSenders.TryGetValue(sender.Stream, out var registered) || !ReferenceEquals(registered, sender))
                 return RuntimeCoherentSampleSendResult.NotReady;
+            if (inputs == null)
+                return RuntimeCoherentSampleSendResult.InvalidSample;
+            foreach (var proof in inputs.Proofs)
+            {
+                if (_context.TickInputs == null || !_context.TickInputs.TryGetRegistration(proof.Binding, out var input) || input.SenderConnectionId != sender.ConnectionId || proof.Binding.SessionId != sender.Stream.SessionId)
+                    return RuntimeCoherentSampleSendResult.InvalidSample;
+                foreach (var other in connection.CoherentSampleSenders.Values)
+                {
+                    if (ReferenceEquals(other, sender))
+                        continue;
+                    foreach (var binding in other.InputBindings)
+                    {
+                        if (binding.Equals(proof.Binding))
+                            return RuntimeCoherentSampleSendResult.InvalidSample;
+                    }
+                }
+            }
+            if (!sender.TryBindInputRoster(inputs))
+                return RuntimeCoherentSampleSendResult.InvalidSample;
             var payloadBytes = _output.CoherentSamplePayloadBytes(sender.ConnectionId);
             if (!CanUseCoherentSamples(sender.ConnectionId, connection, sender.Stream.SessionId) || sender.IsDisposed)
                 return RuntimeCoherentSampleSendResult.Retired;
             return sender.SendCompleted(sample, inputs, payloadBytes, fragment => _output.CoherentSampleFragment(sender.ConnectionId, fragment));
         }
 
-        public RuntimeCoherentSampleProofResult ReceiveCoherentDecoded(int connectionId, RuntimeCoherentDecodedProof proof)
+        public RuntimeCoherentSampleProofResult ReceiveCoherentDecoded(int connectionId, RuntimeCoherentDecodedProof proof, double nowSeconds)
         {
             if (!TryGetCoherentSampleSender(connectionId, proof.Sample.Stream, out var sender))
                 return RuntimeCoherentSampleProofResult.InvalidProof;
+            if (!sender.ObserveRecoveryTime(nowSeconds))
+                return sender.IsDisposed ? RuntimeCoherentSampleProofResult.Retired : RuntimeCoherentSampleProofResult.InvalidProof;
             return sender.ReceiveDecoded(proof);
         }
 
-        public RuntimeCoherentSampleProofResult ReceiveCoherentApplied(int connectionId, RuntimeCoherentAppliedProof proof)
+        public RuntimeCoherentSampleProofResult ReceiveCoherentApplied(int connectionId, RuntimeCoherentAppliedProof proof, double nowSeconds)
         {
             if (!TryGetCoherentSampleSender(connectionId, proof.Sample.Stream, out var sender))
                 return RuntimeCoherentSampleProofResult.InvalidProof;
+            if (!sender.ObserveRecoveryTime(nowSeconds))
+                return sender.IsDisposed ? RuntimeCoherentSampleProofResult.Retired : RuntimeCoherentSampleProofResult.InvalidProof;
             return sender.ReceiveApplied(proof);
         }
 
@@ -844,6 +927,23 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private bool AuthorizeCoherentSample(int connectionId, ConnectionState connection, RuntimeCoherentSampleSender sender, RuntimeCoherentSampleManifest manifest)
         {
+            if (!CanUseCoherentSamples(connectionId, connection, manifest.Sample.Stream.SessionId))
+                return false;
+            foreach (var binding in sender.InputBindings)
+            {
+                if (_context.TickInputs == null || !_context.TickInputs.TryGetRegistration(binding, out var input) || input.SenderConnectionId != connectionId || binding.SessionId != sender.Stream.SessionId || !(input.Current?.Invoke() ?? true) || !input.IsActive)
+                    return false;
+                foreach (var other in connection.CoherentSampleSenders.Values)
+                {
+                    if (ReferenceEquals(other, sender))
+                        continue;
+                    foreach (var otherBinding in other.InputBindings)
+                    {
+                        if (otherBinding.Equals(binding))
+                            return false;
+                    }
+                }
+            }
             if (!CanUseCoherentSamples(connectionId, connection, manifest.Sample.Stream.SessionId))
                 return false;
             foreach (var dependency in manifest.Stores)
@@ -888,6 +988,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public void MaintainTickInputs(double nowSeconds)
         {
+            MaintainCoherentSamples(nowSeconds);
             if (!_disposed && !_sessionInvalidated)
                 _context.TickInputs?.Tick(nowSeconds);
         }
@@ -896,7 +997,22 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (_disposed || _sessionInvalidated || !_connections.TryGetValue(registration.SenderConnectionId, out var connection) || connection.Handshake?.CanCreateReplica != true || connection.Handshake.SessionId != registration.Binding.SessionId)
                 return;
-            _output.TickInputRetired(registration.SenderConnectionId, registration.Binding, reason);
+            foreach (var sender in new List<RuntimeCoherentSampleSender>(connection.CoherentSampleSenders.Values))
+            {
+                if (sender.IsDisposed)
+                    continue;
+                foreach (var binding in sender.InputBindings)
+                {
+                    if (!binding.Equals(registration.Binding))
+                        continue;
+                    sender.Retire(RuntimeCoherentSampleRetirementReason.OwnerRetired);
+                    break;
+                }
+            }
+            if (!IsCurrentConnection(registration.SenderConnectionId, connection) || !connection.LiveCommandsReady)
+                return;
+            try { _output.TickInputRetired(registration.SenderConnectionId, registration.Binding, reason); }
+            catch (Exception exception) { Debug.LogException(exception); }
         }
 
         public void ReceiveInput(int connectionId, ulong sessionId, in RuntimeCommandEnvelope envelope, double nowSeconds)
@@ -1856,8 +1972,18 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private void RejectConnection(int connectionId, ConnectionState connection, RuntimeProtocolRejectCode code, string detail)
         {
+            var ownsClose = _closingConnections.Add(connectionId);
             connection.LiveCommandsReady = false;
-            ClearCoherentSampleSenders(connection, RuntimeCoherentSampleRetirementReason.SessionChanged);
+            try
+            {
+                ClearCoherentSampleSenders(connection, RuntimeCoherentSampleRetirementReason.SessionChanged);
+                _context.TickInputs?.RemoveConnection(connectionId);
+            }
+            finally
+            {
+                if (ownsClose)
+                    _closingConnections.Remove(connectionId);
+            }
             try
             {
                 _output.Reject(connectionId, code, detail);

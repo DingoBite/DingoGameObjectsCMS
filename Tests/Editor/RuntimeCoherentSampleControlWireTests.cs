@@ -67,6 +67,55 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(RuntimeCoherentSampleControlTransportBudget.FitsPacket(message, budget - 1), Is.False);
         }
 
+        [Test]
+        public void RecoveryAndRetirementControlsPreserveTheirExactNamespaceWithoutPretendingToBeProofs()
+        {
+            var stream = new RuntimeCoherentStreamIdentity(1, 2, 3, 4);
+            var request = RoundTrip(new RtCoherentSampleRecovery { Value = new RuntimeCoherentSampleRecoveryRequest(stream, 7, RuntimeCoherentSampleRecoveryReason.MissingBase) });
+            var floor = RoundTrip(new RtCoherentSampleRetirement { Value = new RuntimeCoherentSampleRetirement(stream, 99, 7) });
+            var initial = RoundTrip(new RtCoherentSampleRetirement { Value = new RuntimeCoherentSampleRetirement(stream, 0, 7) });
+            Assert.That(request.Value.Stream, Is.EqualTo(stream));
+            Assert.That(request.Value.RequestId, Is.EqualTo(7));
+            Assert.That(request.Value.Reason, Is.EqualTo(RuntimeCoherentSampleRecoveryReason.MissingBase));
+            Assert.That(floor.Value.Stream, Is.EqualTo(stream));
+            Assert.That(floor.Value.RetiredThrough, Is.EqualTo(99));
+            Assert.That(floor.Value.RequestId, Is.EqualTo(7));
+            Assert.That(initial.Value.RetiredThrough, Is.Zero);
+            Assert.That(NetworkMessageId<RtCoherentSampleRecovery>.Id, Is.Not.EqualTo(NetworkMessageId<RtCoherentSampleDecoded>.Id));
+        }
+
+        [Test]
+        public void RecoveryControlsRejectTruncationUnknownReasonsZeroRequestAndTrailingBytes()
+        {
+            var stream = new RuntimeCoherentStreamIdentity(1, 2, 3, 4);
+            var request = new RtCoherentSampleRecovery { Value = new RuntimeCoherentSampleRecoveryRequest(stream, 1, RuntimeCoherentSampleRecoveryReason.NoProgress) };
+            var floor = new RtCoherentSampleRetirement { Value = new RuntimeCoherentSampleRetirement(stream, 2) };
+            TruncatedPrefixesFail(request);
+            TruncatedPrefixesFail(floor);
+            var bytes = Pack(request);
+            bytes[bytes.Length - 1] = 255;
+            Assert.Catch(() => Unpack<RtCoherentSampleRecovery>(bytes));
+            bytes = Pack(request);
+            Array.Clear(bytes, 34, 8);
+            Assert.Catch(() => Unpack<RtCoherentSampleRecovery>(bytes));
+            bytes = Pack(floor);
+            Array.Resize(ref bytes, bytes.Length + 1);
+            Assert.Throws<FormatException>(() => Unpack<RtCoherentSampleRetirement>(bytes));
+            Assert.Throws<ArgumentException>(() => Pack(default(RtCoherentSampleRecovery)));
+            Assert.Throws<ArgumentException>(() => Pack(default(RtCoherentSampleRetirement)));
+        }
+
+        private static void TruncatedPrefixesFail<T>(T message) where T : struct, NetworkMessage
+        {
+            var bytes = Pack(message);
+            for (var length = 2; length < bytes.Length; length++)
+            {
+                var truncated = new byte[length];
+                Array.Copy(bytes, truncated, length);
+                Assert.Catch(() => Unpack<T>(truncated), $"Truncated {typeof(T).Name}: {length}");
+            }
+        }
+
         private static byte[] Pack<T>(T value) where T : struct, NetworkMessage
         {
             using var writer = NetworkWriterPool.Get();

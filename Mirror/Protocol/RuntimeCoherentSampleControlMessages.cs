@@ -12,9 +12,45 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
     public struct RtCoherentSampleApplied : NetworkMessage { [NonSerialized] public RuntimeCoherentAppliedProof Value; }
     [Serializable, Preserve]
     public struct RtCoherentSampleRetired : NetworkMessage { [NonSerialized] public RuntimeCoherentStreamIdentity Stream; public RuntimeCoherentSampleRetirementReason Reason; }
+    [Serializable, Preserve]
+    public struct RtCoherentSampleRecovery : NetworkMessage { [NonSerialized] public RuntimeCoherentSampleRecoveryRequest Value; }
+    [Serializable, Preserve]
+    public struct RtCoherentSampleRetirement : NetworkMessage { [NonSerialized] public RuntimeCoherentSampleRetirement Value; }
 
     public static class RuntimeCoherentSampleControlWireSerialization
     {
+        public static void WriteRtCoherentSampleRecovery(this NetworkWriter writer, RtCoherentSampleRecovery message)
+        {
+            if (!message.Value.IsValid)
+                throw new ArgumentException("Recovery requires an exact stream, positive request and known reason.");
+            WriteStream(writer, message.Value.Stream);
+            writer.WriteULong(message.Value.RequestId);
+            writer.WriteByte((byte)message.Value.Reason);
+        }
+        public static RtCoherentSampleRecovery ReadRtCoherentSampleRecovery(this NetworkReader reader)
+        {
+            var value = new RuntimeCoherentSampleRecoveryRequest(ReadStream(reader), reader.ReadULong(), (RuntimeCoherentSampleRecoveryReason)reader.ReadByte());
+            if (!value.IsValid)
+                throw new FormatException("Invalid coherent recovery request.");
+            RequireEnd(reader);
+            return new RtCoherentSampleRecovery { Value = value };
+        }
+        public static void WriteRtCoherentSampleRetirement(this NetworkWriter writer, RtCoherentSampleRetirement message)
+        {
+            if (!message.Value.IsValid)
+                throw new ArgumentException("Retirement requires an exact stream and a floor or recovery request.");
+            WriteStream(writer, message.Value.Stream);
+            writer.WriteULong(message.Value.RetiredThrough);
+            writer.WriteULong(message.Value.RequestId);
+        }
+        public static RtCoherentSampleRetirement ReadRtCoherentSampleRetirement(this NetworkReader reader)
+        {
+            var value = new RuntimeCoherentSampleRetirement(ReadStream(reader), reader.ReadULong(), reader.ReadULong());
+            if (!value.IsValid)
+                throw new FormatException("Invalid coherent retirement floor.");
+            RequireEnd(reader);
+            return new RtCoherentSampleRetirement { Value = value };
+        }
         public static void WriteRtCoherentSampleDecoded(this NetworkWriter writer, RtCoherentSampleDecoded message) => WriteProof(writer, message.Value.Sample, message.Value.ManifestHash, message.Value.IsValid);
         public static RtCoherentSampleDecoded ReadRtCoherentSampleDecoded(this NetworkReader reader)
         {

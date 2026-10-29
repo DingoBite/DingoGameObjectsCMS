@@ -194,6 +194,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public int RetainedBytes;
         public double GapStarted;
         public bool HasGap;
+        public bool HasAdmittedPacket;
         public double RateTokens;
         public double RateTime;
         public bool RateInitialized;
@@ -251,6 +252,39 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             registration = _bindings.TryGetValue(binding, out var state) ? state.Registration : null;
             return registration != null && registration.IsActive;
+        }
+
+        /// <summary>A journal must observe the exact registration before any packet admission, including facts later pruned from transport caches.</summary>
+        public bool CanAttachConsumptionJournal(RuntimeTickInputServerRegistration registration)
+        {
+            return !_disposed && registration != null && _bindings.TryGetValue(registration.Binding, out var state) && ReferenceEquals(state.Registration, registration) && !state.HasAdmittedPacket && Current(state) && !state.HasAdmittedPacket;
+        }
+
+        /// <summary>Retires only the authenticated sender's current exact binding; a client cannot establish its replacement.</summary>
+        public bool RetireBinding(RuntimeTickInputBindingIdentity binding, int senderConnectionId, RuntimeTickInputBindingRetirementReason reason)
+        {
+            if (_disposed || !Enum.IsDefined(typeof(RuntimeTickInputBindingRetirementReason), reason) || !_bindings.TryGetValue(binding, out var state) || !state.Registration.IsActive || state.Registration.SenderConnectionId != senderConnectionId)
+                return false;
+            Retire(state, reason);
+            return true;
+        }
+
+        /// <summary>Closes all matching cohort registrations and pending completions before the first retirement observer runs.</summary>
+        public int RetireBindings(IReadOnlyList<RuntimeTickInputBindingIdentity> bindings, int senderConnectionId, RuntimeTickInputBindingRetirementReason reason)
+        {
+            if (_disposed || bindings == null || !Enum.IsDefined(typeof(RuntimeTickInputBindingRetirementReason), reason))
+                return 0;
+            var retired = new List<RuntimeTickInputServerBinding>();
+            foreach (var binding in bindings)
+            {
+                if (_bindings.TryGetValue(binding, out var state) && state.Registration.IsActive && state.Registration.SenderConnectionId == senderConnectionId && Detach(state))
+                    retired.Add(state);
+            }
+            foreach (var state in retired)
+            {
+                NotifyRetired(state, reason);
+            }
+            return retired.Count;
         }
 
         public RuntimeTickInputReceiveResult Receive(RuntimeTickInputPacket packet, in RuntimeCommandAuthority authority, double nowSeconds, Action<RuntimeTickInputOwnershipAck> ownershipAck, Action<RuntimeTickInputReceiptEnvelope> receipt, Func<bool> connectionCurrent)
@@ -337,6 +371,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             var extraBytes = additions.Count * UNIT_RETAINED_BYTES + origins.Values.Sum(value => value.Payload.Length + ORIGIN_RETAINED_BYTES);
             if (state.Units.Count + additions.Count > registration.Policy.MaximumRetainedUnits || state.Origins.Count + origins.Count > registration.Policy.MaximumRetainedOrigins || (long)state.RetainedBytes + extraBytes > registration.Policy.MaximumRetainedBytes)
                 return WindowExceeded(state);
+            state.HasAdmittedPacket = true;
             foreach (var origin in origins.Values)
             {
                 state.Origins.Add(origin.Identity.Sequence, origin);
@@ -533,13 +568,18 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public void RemoveConnection(int connectionId)
         {
-            foreach (var state in _bindings.Values.Where(value => value.Registration.SenderConnectionId == connectionId).ToArray())
+            var retired = _bindings.Values.Where(value => value.Registration.SenderConnectionId == connectionId).ToArray();
+            foreach (var state in retired)
             {
-                Retire(state, RuntimeTickInputBindingRetirementReason.ConnectionRemoved);
+                Detach(state);
             }
             foreach (var pair in _usedBindings.Where(pair => pair.Value == connectionId).ToArray())
             {
                 _usedBindings.Remove(pair.Key);
+            }
+            foreach (var state in retired)
+            {
+                NotifyRetired(state, RuntimeTickInputBindingRetirementReason.ConnectionRemoved);
             }
         }
 
@@ -550,11 +590,16 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _disposed = true;
             CoroutineParent.RemoveLateUpdater(this);
             _scheduled = false;
-            foreach (var state in _bindings.Values.ToArray())
+            var retired = _bindings.Values.ToArray();
+            foreach (var state in retired)
             {
-                Retire(state, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+                Detach(state);
             }
             _usedBindings.Clear();
+            foreach (var state in retired)
+            {
+                NotifyRetired(state, RuntimeTickInputBindingRetirementReason.OwnerRetired);
+            }
         }
 
         private void DrainAll(double nowSeconds)
@@ -708,8 +753,15 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     dependencies[dependency.Store] = dependency.StoreRevision;
             }
             entry.FinalReceipt = new RuntimeTickInputReceiptEnvelope(entry.Wire.Descriptor.Unit, new RuntimeInputReceipt(sequence, code == RuntimeCommandRejectCode.None ? state.TerminalThrough : 0, code, code == RuntimeCommandRejectCode.None ? dependencies.Select(pair => new RuntimeInputStoreRevision(pair.Key, pair.Value)).ToArray() : null));
-            if (OwnsEntry(state, entry))
-                Publish(state, () => UnitFinalized?.Invoke(state.Registration, entry.Consumption));
+            if (OwnsEntry(state, entry) && UnitFinalized != null)
+            {
+                foreach (Action<RuntimeTickInputServerRegistration, RuntimeTickInputUnitConsumption> callback in UnitFinalized.GetInvocationList())
+                {
+                    if (!OwnsEntry(state, entry))
+                        break;
+                    Publish(state, () => callback(state.Registration, entry.Consumption));
+                }
+            }
             if (OwnsEntry(state, entry))
             {
                 try { entry.Receipt(entry.FinalReceipt); }
@@ -797,8 +849,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         private void Retire(RuntimeTickInputServerBinding state, RuntimeTickInputBindingRetirementReason reason)
         {
+            if (Detach(state))
+                NotifyRetired(state, reason);
+        }
+
+        private bool Detach(RuntimeTickInputServerBinding state)
+        {
             if (!_bindings.TryGetValue(state.Registration.Binding, out var current) || !ReferenceEquals(current, state))
-                return;
+                return false;
             _bindings.Remove(state.Registration.Binding);
             foreach (var entry in state.Units.Values)
             {
@@ -814,8 +872,18 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             state.RetainedStoreReferences.Clear();
             state.RetainedBytes = 0;
             state.Registration.Dispose();
-            try { BindingRetired?.Invoke(state.Registration, reason); }
-            catch (Exception error) { Debug.LogException(error); }
+            return true;
+        }
+
+        private void NotifyRetired(RuntimeTickInputServerBinding state, RuntimeTickInputBindingRetirementReason reason)
+        {
+            if (BindingRetired == null)
+                return;
+            foreach (Action<RuntimeTickInputServerRegistration, RuntimeTickInputBindingRetirementReason> callback in BindingRetired.GetInvocationList())
+            {
+                try { callback(state.Registration, reason); }
+                catch (Exception error) { Debug.LogException(error); }
+            }
         }
 
         private bool Current(RuntimeTickInputServerBinding state) => !_disposed && _bindings.TryGetValue(state.Registration.Binding, out var current) && ReferenceEquals(current, state) && state.Registration.IsActive && CallbackCurrent(state.Registration.Current) && _bindings.TryGetValue(state.Registration.Binding, out current) && ReferenceEquals(current, state) && state.Registration.IsActive;

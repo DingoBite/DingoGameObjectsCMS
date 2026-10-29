@@ -36,7 +36,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             _confirmed = state.Confirmed;
         }
 
-        public RuntimeTemporalHistoryResult TryCommitConfirmed(RuntimeCoherentSampleLease sample, out RuntimeTemporalConfirmedHandle confirmed, Func<RuntimeTemporalHistoryResult> validateCommit = null)
+        public RuntimeTemporalHistoryResult TryCommitConfirmed(RuntimeCoherentSampleLease sample, out RuntimeTemporalConfirmedHandle confirmed, Func<RuntimeTemporalHistoryResult> validateCommit = null, Func<RuntimeTemporalHistoryResult> validateFinalCommit = null)
         {
             confirmed = default;
             var result = Current();
@@ -58,6 +58,14 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     return current;
                 current = validateCommit?.Invoke() ?? RuntimeTemporalHistoryResult.Success;
                 return current == RuntimeTemporalHistoryResult.Success ? Current() : current;
+            }
+            RuntimeTemporalHistoryResult ValidateFinalCommit()
+            {
+                var current = ValidateCommit();
+                if (current != RuntimeTemporalHistoryResult.Success)
+                    return current;
+                current = validateFinalCommit?.Invoke() ?? RuntimeTemporalHistoryResult.Success;
+                return current == RuntimeTemporalHistoryResult.Success ? ValidateCommit() : current;
             }
             try
             {
@@ -164,6 +172,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     return result;
                 if (older)
                 {
+                    result = ValidateFinalCommit();
+                    if (result != RuntimeTemporalHistoryResult.Success)
+                        return result;
                     confirmed = _confirmed;
                     return RuntimeTemporalHistoryResult.Success;
                 }
@@ -190,7 +201,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                         if (result != RuntimeTemporalHistoryResult.Success)
                             return result;
                     }
-                    result = workspace.CommitConfirmed(out var accepted, ValidateCommit);
+                    result = workspace.CommitConfirmed(out var accepted, ValidateFinalCommit);
                     if (result != RuntimeTemporalHistoryResult.Success)
                         return result;
                     _confirmed = accepted;

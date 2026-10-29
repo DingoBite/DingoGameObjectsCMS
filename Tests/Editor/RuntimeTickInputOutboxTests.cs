@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using DingoGameObjectsCMS.Mirror.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using NUnit.Framework;
+using UnityEngine;
+using UnityEngine.TestTools;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -516,12 +519,82 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(next.RetainedUnitCount, Is.EqualTo(input.Units.Count));
         }
 
+        [Test]
+        public void TwoStageRetirementClosesEverySiblingTraceBeforeAnyNotification()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var first = Box(schema);
+            using var second = Box(schema, binding: Binding(2));
+            first.Submit(Input(1), 100, 0, Groups(schema));
+            second.Submit(Input(2), 100, 0, Groups(schema));
+            var notifications = 0;
+            void Observe()
+            {
+                notifications++;
+                Assert.That(first.IsRetired && second.IsRetired, Is.True);
+                Assert.That(first.RetainedBytes + second.RetainedBytes, Is.Zero);
+                Assert.That(first.Submit(Input(3), 101, 0, Groups(schema)).Code, Is.EqualTo(RuntimeTickInputOutboxCode.Retired));
+                Assert.That(second.BuildPacket(1).Code, Is.EqualTo(RuntimeTickInputOutboxCode.Retired));
+            }
+            first.Retired += Observe;
+            second.Retired += Observe;
+            first.PrepareRetirement();
+            second.PrepareRetirement();
+            Assert.That(notifications, Is.Zero);
+            first.PublishRetirement();
+            second.Dispose();
+            first.Dispose();
+            second.PublishRetirement();
+            Assert.That(notifications, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void ThrowingRetirementObserverCannotHideClosureOrRepeatPublication()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var observed = 0;
+            box.Retired += () => throw new InvalidOperationException("outbox retirement observer");
+            box.Retired += () =>
+            {
+                observed++;
+                box.Dispose();
+            };
+            box.PrepareRetirement();
+            Assert.That(observed, Is.Zero);
+            LogAssert.Expect(LogType.Exception, new Regex("outbox retirement observer"));
+            box.PublishRetirement();
+            box.Dispose();
+            box.PublishRetirement();
+            Assert.That(observed, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void PriorityOwnerClosesSiblingsBeforeAnEarlierPublicObserver()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var first = Box(schema);
+            using var second = Box(schema, binding: Binding(2));
+            var observed = 0;
+            first.Retired += () =>
+            {
+                observed++;
+                Assert.That(second.IsRetired, Is.True);
+                Assert.That(second.RetainedBytes, Is.Zero);
+            };
+            Assert.That(first.BindRetirementOwner(second.PrepareRetirement), Is.True);
+            Assert.That(first.BindRetirementOwner(() => { }), Is.False);
+            second.Submit(Input(2), 100, 0, Groups(schema));
+            first.Dispose();
+            Assert.That(observed, Is.EqualTo(1));
+        }
+
         private RuntimeInputUnitSchema[] Groups(RuntimeCommandSchemaRegistry schema) => schema.GetConsumption(typeof(RuntimeInputConsumptionTestCommand)).Units.ToArray();
         private RuntimeInputUnitSchema[] SignalGroups(RuntimeCommandSchemaRegistry schema) => schema.GetConsumption(typeof(RuntimeInputConsumptionSignalTestCommand)).Units.ToArray();
         private RuntimeInputConsumptionTestCommand Input(int aim, RuntimeInputConsumptionTestTransitionKind kind = RuntimeInputConsumptionTestTransitionKind.Press) => new() { Actor = 7, Motion = new RuntimeInputConsumptionTestMotion { Axes = 3, Look = 9 }, Transitions = new List<RuntimeInputConsumptionTestTransition> { new(kind, aim, 100) } };
         private RuntimeTickInputBindingIdentity Binding(ulong epoch = 1) => new(1, 2, epoch, 4, new NetObjectRef(new NetStoreRef("tick-input", 1), 7), 5);
         private RuntimeTickInputOutboxLimits Limits(int maxUnits = 64, int maxOrigins = 64, long maxBytes = 1024 * 1024, int maxUnitsPerPacket = 64, int maxPacketBytes = 1000, double repairAge = 10) => new(maxUnits, maxOrigins, maxBytes, maxUnitsPerPacket, maxPacketBytes, repairAge);
-        private RuntimeTickInputOutbox Box(RuntimeCommandSchemaRegistry schema, RuntimeTickInputOutboxLimits limits = null, Func<RuntimeTickInputPacket, bool> fits = null) => new(schema, typeof(RuntimeInputConsumptionTestCommand), new RuntimeCommandSchemaTestContext(), Binding(), limits ?? Limits(), fits);
+        private RuntimeTickInputOutbox Box(RuntimeCommandSchemaRegistry schema, RuntimeTickInputOutboxLimits limits = null, Func<RuntimeTickInputPacket, bool> fits = null, RuntimeTickInputBindingIdentity? binding = null) => new(schema, typeof(RuntimeInputConsumptionTestCommand), new RuntimeCommandSchemaTestContext(), binding ?? Binding(), limits ?? Limits(), fits);
         private RuntimeTickInputOutbox SignalBox(RuntimeCommandSchemaRegistry schema, RuntimeTickInputOutboxLimits limits = null, Func<RuntimeTickInputPacket, bool> fits = null, RuntimeTickInputBindingIdentity? binding = null) => new(schema, typeof(RuntimeInputConsumptionSignalTestCommand), new RuntimeCommandSchemaTestContext(), binding ?? Binding(), limits ?? Limits(), fits);
         private RuntimeTickInputReceiptEnvelope Receipt(RuntimeTickInputUnitIdentity unit, RuntimeCommandRejectCode reject = RuntimeCommandRejectCode.None) => new(unit, new RuntimeInputReceipt(unit.Sequence, 0, reject, null));
         private RuntimeTickInputConsumptionProof Proof(RuntimeTickInputBindingIdentity binding, ulong through, RuntimeTickInputUnitConsumption[] sparse = null) => new(binding, new RuntimeCoherentSampleIdentity(new RuntimeCoherentStreamIdentity(binding.SessionId, 2, 3, 4), 1), new RuntimeCoherentSampleBoundary(7, 8, 9, 106), through, sparse);

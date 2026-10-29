@@ -120,12 +120,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 Assert.That(cancelled.Proofs.Proofs.Single().CoveredThrough, Is.EqualTo(1));
             }
+            Assert.That(_journal.IsSealed, Is.False);
             Assert.That(_journal.TryGetFirstIncluded(new RuntimeTickInputUnitIdentity(Binding(), 1), out _), Is.False);
             using var capture = Prepare(1, 106);
             var other = new RuntimeCoherentSampleInputProofSet(new RuntimeCoherentSampleIdentity(_stream, 2), capture.Proofs.Boundary, Array.Empty<RuntimeTickInputConsumptionProof>());
             using var wrong = Sample(other);
             Assert.That(capture.MarkCaptured(wrong), Is.EqualTo(RuntimeTemporalHistoryResult.BaselineMismatch));
             Assert.That(capture.IsCurrent, Is.True);
+            Assert.That(_journal.IsSealed, Is.False);
             Assert.That(_journal.TryGetFirstIncluded(new RuntimeTickInputUnitIdentity(Binding(), 1), out _), Is.False);
         }
 
@@ -152,6 +154,90 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _registration.Dispose();
             Assert.That(capture.IsCurrent, Is.False);
             Assert.That(capture.MarkCaptured(sample), Is.EqualTo(RuntimeTemporalHistoryResult.StaleOperation));
+            Assert.That(_journal.BindingCount, Is.Zero);
+            Assert.That(_journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+        }
+
+        [Test]
+        public void ForeignCoordinatorRegistrationCannotAttachEvenWithTheSameBindingIdentity()
+        {
+            using var foreign = new RuntimeTickInputServerCoordinator(_schema);
+            using var registration = Registration(foreign, Binding());
+            Assert.That(_journal.Register(registration), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            _journal.Dispose();
+            _journal = new RuntimeTickInputConsumptionJournal(_server, _stream, _budget, new RuntimeTickInputConsumptionJournalLimits(4, 64, 4));
+            Assert.That(_journal.Register(registration), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            Assert.That(_journal.BindingCount, Is.Zero);
+            Assert.That(_journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+        }
+
+        [Test]
+        public void RegistrationWithAlreadyAdmittedInputsCannotStartANewJournal()
+        {
+            Submit();
+            _journal.Dispose();
+            _journal = new RuntimeTickInputConsumptionJournal(_server, _stream, _budget, new RuntimeTickInputConsumptionJournalLimits(4, 64, 4));
+            Assert.That(_journal.Register(_registration), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            Assert.That(_journal.BindingCount, Is.Zero);
+            Assert.That(_journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+        }
+
+        [Test]
+        public void FirstSuccessfulCaptureSealsTheRosterAndLaterEnrollmentFailsTheCohort()
+        {
+            using (var capture = Prepare(1, 106))
+            using (var sample = Sample(capture.Proofs))
+            {
+                Assert.That(_journal.IsSealed, Is.False);
+                Success(capture.MarkCaptured(sample));
+            }
+            Assert.That(_journal.IsSealed, Is.True);
+            Assert.That(_journal.Register(_registration), Is.EqualTo(RuntimeTemporalHistoryResult.AlreadyEnrolled));
+            using var next = Registration(_server, Binding(5));
+            var failed = new List<RuntimeTemporalHistoryResult>();
+            _journal.Failed += failed.Add;
+            Assert.That(_journal.Register(next), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            Assert.That(_journal.BindingCount, Is.EqualTo(1));
+            Assert.That(_journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            Assert.That(_journal.PrepareCapture(new RuntimeCoherentSampleIdentity(_stream, 2), new RuntimeCoherentSampleBoundary(7, 8, 9, 107), out _), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            _registration.Dispose();
+            Assert.That(failed, Is.EqualTo(new[] { RuntimeTemporalHistoryResult.StaleBinding }));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RegisteredRetirementInvalidatesTheWholeCohortExactlyOnce(bool captured)
+        {
+            if (captured)
+            {
+                using var capture = Prepare(1, 106);
+                using var sample = Sample(capture.Proofs);
+                Success(capture.MarkCaptured(sample));
+            }
+            var failed = new List<RuntimeTemporalHistoryResult>();
+            _journal.Failed += failed.Add;
+            _registration.Dispose();
+            _registration.Dispose();
+            Assert.That(_journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            Assert.That(_journal.PrepareCapture(new RuntimeCoherentSampleIdentity(_stream, 2), new RuntimeCoherentSampleBoundary(7, 8, 9, 107), out _), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            Assert.That(failed, Is.EqualTo(new[] { RuntimeTemporalHistoryResult.StaleBinding }));
+        }
+
+        [Test]
+        public void FailureOwnerMayDisposeTheJournalWithoutLeakingThePreparedCapture()
+        {
+            using var capture = Prepare(1, 106);
+            using var sample = Sample(capture.Proofs);
+            var calls = 0;
+            _journal.Failed += result =>
+            {
+                calls++;
+                _journal.Dispose();
+            };
+            _registration.Dispose();
+            Assert.That(calls, Is.EqualTo(1));
+            Assert.That(capture.IsCurrent, Is.False);
+            Assert.That(capture.MarkCaptured(sample), Is.EqualTo(RuntimeTemporalHistoryResult.StaleOwner));
             Assert.That(_journal.BindingCount, Is.Zero);
         }
 
@@ -187,12 +273,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             _journal.Dispose();
             _journal = Journal(maxFacts: 1);
+            var failed = new List<RuntimeTemporalHistoryResult>();
+            _journal.Failed += failed.Add;
             Submit();
             _pending[1].Reject(RuntimeCommandRejectCode.ValidationFailed);
             _pending[0].Processed();
             _server.FlushCompletions();
             Assert.That(_journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.BudgetExceeded));
             Assert.That(_journal.PrepareCapture(new RuntimeCoherentSampleIdentity(_stream, 1), new RuntimeCoherentSampleBoundary(7, 8, 9, 106), out _), Is.EqualTo(RuntimeTemporalHistoryResult.BudgetExceeded));
+            _registration.Dispose();
+            Assert.That(_journal.Failure, Is.EqualTo(RuntimeTemporalHistoryResult.BudgetExceeded));
+            Assert.That(failed, Is.EqualTo(new[] { RuntimeTemporalHistoryResult.BudgetExceeded }));
         }
 
         [TestCase(false)]
@@ -245,7 +336,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         private static RuntimeCommandRejectCode Accept(in RuntimeInputConsumptionTestCommand component, in RuntimeCommandAuthority authority) => RuntimeCommandRejectCode.None;
-        private static RuntimeTickInputBindingIdentity Binding() => new(1, 2, 3, 4, new NetObjectRef(new NetStoreRef("journal-actor", 1), 7), 1);
+        private static RuntimeTickInputServerRegistration Registration(RuntimeTickInputServerCoordinator server, RuntimeTickInputBindingIdentity binding) => server.Register<RuntimeInputConsumptionTestCommand>(binding, 37, (component, context, completion) => component.Executor = () => { }, Accept, unit => new RuntimeTickInputServerAssignment(unit.Unit, 7, 8, 9, 106), new RuntimeTickInputServerPolicy(64, 64, 1024 * 1024, 256, 10), new RuntimeCommandRatePolicy(10000, 10000), () => true);
+        private static RuntimeTickInputBindingIdentity Binding(ulong registrationEpoch = 4) => new(1, 2, 3, registrationEpoch, new NetObjectRef(new NetStoreRef("journal-actor", 1), 7), 1);
         private static void Success(RuntimeTemporalHistoryResult result) => Assert.That(result, Is.EqualTo(RuntimeTemporalHistoryResult.Success));
     }
 }
