@@ -337,16 +337,34 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 return RuntimeTemporalHistoryResult.Busy;
             if (!ValidProof(proof))
                 return RuntimeTemporalHistoryResult.BaselineMismatch;
-            var count = 0;
-            foreach (var value in _units.Values)
+            // Submission appends exact sequences; trimming removes only the completed prefix.
+            var prefixCount = proof.CoveredThrough > _retiredThrough ? checked((int)(proof.CoveredThrough - _retiredThrough)) : 0;
+            var count = prefixCount;
+            foreach (var status in proof.SparseStatuses)
             {
-                if (proof.Covers(value.Wire.Descriptor.Unit))
+                if (status.Unit.Sequence > _retiredThrough)
                     count++;
             }
             var bytes = 256L + count * 16L;
             if (bytes > _limits.MaxRetainedBytes - _retainedBytes)
                 return RuntimeTemporalHistoryResult.BudgetExceeded;
-            _preparedUnits = _units.Values.Where(value => proof.Covers(value.Wire.Descriptor.Unit)).ToArray();
+            var units = count == 0 ? Array.Empty<RuntimeTickInputOutboxUnit>() : new RuntimeTickInputOutboxUnit[count];
+            var index = 0;
+            if (prefixCount > 0)
+            {
+                foreach (var pair in _units)
+                {
+                    if (pair.Key > proof.CoveredThrough)
+                        break;
+                    units[index++] = pair.Value;
+                }
+            }
+            foreach (var status in proof.SparseStatuses)
+            {
+                if (status.Unit.Sequence > _retiredThrough)
+                    units[index++] = _units[status.Unit.Sequence];
+            }
+            _preparedUnits = units;
             _preparedRelease = new RuntimeTickInputAppliedRelease(this, proof);
             _preparedBytes = bytes;
             _retainedBytes += bytes;
@@ -369,25 +387,17 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 unit.Applied = true;
                 unit.Owned = true;
                 StopRepair(unit);
-                if (prepared.Proof.TryGetSparseStatus(unit.Wire.Descriptor.Unit, out var status))
+                if (unit.Wire.Descriptor.Unit.Sequence > prepared.Proof.CoveredThrough && prepared.Proof.TryGetSparseStatus(unit.Wire.Descriptor.Unit, out var status))
                     unit.AppliedStatus = status;
             }
-            foreach (var origin in _origins.Values)
+            ulong previousOrigin = 0;
+            foreach (var unit in _preparedUnits)
             {
-                var allApplied = true;
-                foreach (var wire in origin.Units)
-                {
-                    if (_units.TryGetValue(wire.Descriptor.Unit.Sequence, out var unit) && !unit.Applied)
-                    {
-                        allApplied = false;
-                        break;
-                    }
-                }
-                if (origin.Payload != null && allApplied)
-                {
-                    _retainedBytes -= origin.Payload.Length;
-                    origin.Payload = null;
-                }
+                var sequence = unit.Wire.Descriptor.Origin.Sequence;
+                if (sequence == previousOrigin)
+                    continue;
+                previousOrigin = sequence;
+                ReleaseAppliedPayload(_origins[sequence]);
             }
             TrimCompleted();
             ReleasePrepared(prepared);
@@ -416,9 +426,27 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             // The held proof was validated by TryPrepareApplied and its lifetime freezes every input mutation.
             if (!IsActive || historicalContext == null || typeof(T) != _componentType || !identity.Binding.Equals(Binding) || !_origins.TryGetValue(identity.Sequence, out var origin) || origin.Payload == null || anchorProof != null && _preparedRelease == null && !ValidProof(anchorProof) || _busy && _preparedRelease == null)
                 return false;
-            var units = origin.Units.Select(value => _units.TryGetValue(value.Descriptor.Unit.Sequence, out var unit) ? unit : null).Where(value => value != null && !value.Applied && (value.Receipt == null || value.Receipt.Accepted) && (anchorProof == null || !anchorProof.Covers(value.Wire.Descriptor.Unit))).ToArray();
-            if (units.Length == 0)
+            if (anchorProof != null && origin.Units[origin.Units.Length - 1].Descriptor.Unit.Sequence <= anchorProof.CoveredThrough)
                 return false;
+            var count = 0;
+            var capturedAtSeconds = 0d;
+            foreach (var wire in origin.Units)
+            {
+                if (!TryGetReplayUnit(wire, anchorProof, out var unit))
+                    continue;
+                if (count == 0)
+                    capturedAtSeconds = unit.CapturedAtSeconds;
+                count++;
+            }
+            if (count == 0)
+                return false;
+            var units = new RuntimeTickInputUnitDescriptor[count];
+            var index = 0;
+            foreach (var wire in origin.Units)
+            {
+                if (TryGetReplayUnit(wire, anchorProof, out _))
+                    units[index++] = wire.Descriptor;
+            }
             var held = _preparedRelease;
             _busy = true;
             try
@@ -426,7 +454,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 var component = Schema.Decode(CommandTypeId, origin.Payload, historicalContext).Get<T>();
                 if (!IsActive || !ReferenceEquals(held, _preparedRelease))
                     return false;
-                replay = new RuntimeTickInputReplayOrigin<T>(identity, origin.ClientTick, units[0].CapturedAtSeconds, component, units.Select(value => value.Wire.Descriptor).ToArray());
+                replay = new RuntimeTickInputReplayOrigin<T>(identity, origin.ClientTick, capturedAtSeconds, component, units);
                 return true;
             }
             finally
@@ -570,12 +598,44 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             unit.RepairNode = null;
         }
 
+        private bool TryGetReplayUnit(RuntimeTickInputWireUnit wire, RuntimeTickInputConsumptionProof proof, out RuntimeTickInputOutboxUnit unit)
+        {
+            unit = null;
+            if (proof != null && (wire.Descriptor.Unit.Sequence <= proof.CoveredThrough || proof.TryGetSparseStatus(wire.Descriptor.Unit, out _)))
+                return false;
+            return _units.TryGetValue(wire.Descriptor.Unit.Sequence, out unit) && !unit.Applied && (unit.Receipt == null || unit.Receipt.Accepted);
+        }
+
+        private void ReleaseAppliedPayload(RuntimeTickInputOutboxOrigin origin)
+        {
+            if (origin.Payload == null)
+                return;
+            foreach (var wire in origin.Units)
+            {
+                if (_units.TryGetValue(wire.Descriptor.Unit.Sequence, out var unit) && !unit.Applied)
+                    return;
+            }
+            _retainedBytes -= origin.Payload.Length;
+            origin.Payload = null;
+        }
+
         private static bool ValidTime(double value) => !double.IsNaN(value) && !double.IsInfinity(value) && value >= 0;
         private bool ValidProof(RuntimeTickInputConsumptionProof proof)
         {
             if (proof == null || !proof.Binding.Equals(Binding) || proof.CoveredThrough > _lastUnit || proof.SparseStatuses.Count > _limits.MaxRetainedUnits || proof.SparseStatuses.Any(value => value.Unit.Sequence > _lastUnit))
                 return false;
-            return !_units.Values.Any(value => proof.Covers(value.Wire.Descriptor.Unit) && (!value.Sent || proof.TryGetSparseStatus(value.Wire.Descriptor.Unit, out var status) && (value.Receipt != null && !ReceiptMatchesStatus(value.Receipt, status) || value.AppliedStatus.HasValue && !SameStatus(value.AppliedStatus.Value, status))));
+            // An owned unit is already sent. Only repair entries can invalidate the covered prefix.
+            if (_repairOrder.Any(value => value.Wire.Descriptor.Unit.Sequence <= proof.CoveredThrough && !value.Sent))
+                return false;
+            foreach (var status in proof.SparseStatuses)
+            {
+                if (status.Unit.Sequence <= _retiredThrough)
+                    continue;
+                var unit = _units[status.Unit.Sequence];
+                if (!unit.Sent || unit.Receipt != null && !ReceiptMatchesStatus(unit.Receipt, status) || unit.AppliedStatus.HasValue && !SameStatus(unit.AppliedStatus.Value, status))
+                    return false;
+            }
+            return true;
         }
         private static bool ReceiptMatchesStatus(RuntimeTickInputReceiptEnvelope receipt, RuntimeTickInputUnitConsumption status) => receipt.Accepted ? status.Disposition == RuntimeTickInputUnitDisposition.Consumed : status.Disposition == RuntimeTickInputUnitDisposition.Rejected && receipt.RejectCode == status.RejectCode;
         private static bool SameStatus(RuntimeTickInputUnitConsumption first, RuntimeTickInputUnitConsumption second) => first.Disposition == second.Disposition && first.RejectCode == second.RejectCode && first.Assignment.Unit.Equals(second.Assignment.Unit) && first.Assignment.ClockId == second.Assignment.ClockId && first.Assignment.ClockIncarnation == second.Assignment.ClockIncarnation && first.Assignment.ConfigurationVersion == second.Assignment.ConfigurationVersion && first.Assignment.ServerTick == second.Assignment.ServerTick;

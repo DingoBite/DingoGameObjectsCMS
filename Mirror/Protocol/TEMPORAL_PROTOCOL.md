@@ -267,8 +267,10 @@ binding checks. All validation finishes before any node is removed. Repeated
 coverage of owned or retired units does not change their state or release their
 prediction history. A receipt's cumulative-prefix check uses the same repair
 index, but receipt handling still finalizes only the envelope's unit. Applied
-proof validation continues to inspect retained receipt/status facts, including
-owned units outside the repair list.
+proof validation checks unsent prefix coverage in that list and sparse facts by
+exact retained-unit lookup, including owned units outside the repair list.
+Sparse receipt and applied-assignment conflicts remain errors. Facts below the
+already retired prefix keep their existing forgotten-history behavior.
 
 `Processed(stores)` schedules shared Store quiescence before success. Unit receipts
 may complete out of order and have a cumulative prefix below their own sequence.
@@ -450,9 +452,30 @@ Ready by a successful decode.
 mutation lock. Replay under that exact release transaction reuses the held proof
 instead of validating all retained units for each origin. An explicitly supplied
 proof must match the held proof hash and is replaced by the held immutable proof.
-Unprepared replay still performs full validation. The decode boundary rechecks
+Unprepared replay still performs complete proof validation. The decode boundary rechecks
 the outbox and release identity: cancellation, commit or retirement during a
 codec callback prevents that replay result from escaping its former lifetime.
+
+An origin's immutable unit array is ordered by assigned sequence. After these
+guards, an anchor prefix covering its last unit excludes the whole origin before
+selection or decoding. Remaining origins use imperative eligibility passes: an
+empty selection allocates no selection arrays; surviving descriptors are frozen
+in an exact-sized array before decoding. Original unit order, first surviving
+capture time, independent decoded values and lifetime fences remain unchanged.
+
+Retained outbox units form the contiguous interval
+`(_retiredThrough, ProducedThrough]`. Preparation therefore counts the retained
+covered prefix plus retained sparse statuses directly. Sparse statuses are unique
+and strictly above the proof prefix. The same `256 + 16 * selectedCount` reservation
+must fit before materialization; already applied retained units still count.
+The prepared array remains ordered, with prefix units followed by sparse units.
+
+Commit marks every selected unit first, then checks only distinct origins in that
+ordered array for payload release. Untouched origins cannot newly become fully
+applied. Partial origins keep their original payload; complete origins retain
+receipt correlation until ordinary prefix trimming can remove their metadata.
+Prefix coverage neither invents an explicit disposition nor overwrites an existing
+sparse assignment. These operations add no retained fields, indexes or charges.
 
 `ReconciliationRequested`/`NeedsReconciliation` report a new confirmed anchor or
 an exact rejected unit. Replaying the same anchor again is permitted: a late
@@ -588,6 +611,11 @@ patch is serialized before another codec callback can reuse its mutable payload.
 The sample wire format, SHA-256 commitment, Unicode ordinal Store ordering and
 float/reference canonicalization are unchanged. Sorted input takes a linear
 ordering check; arbitrary declaration order still takes the sorting fallback.
+
+SHA-256 text formatting validates the same 32-byte digest and writes its nibbles
+into a fixed 64-character stack span. The result is the same lowercase hexadecimal
+string, without per-byte formatting strings or a growable builder. Hashing still
+uses the existing provider; canonical bytes, digest and wire identity are unchanged.
 
 Profiler markers cover `DingoCMS.CoherentSample.CanonicalHash`, `CacheAdmission`,
 `CaptureCompleted`, `Encode`, and `Decode`. These are nested inclusive scopes.

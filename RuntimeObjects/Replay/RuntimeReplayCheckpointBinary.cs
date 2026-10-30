@@ -1091,12 +1091,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         public static string ToHex(byte[] hash)
         {
             RequireSha256(hash, nameof(hash));
-            var builder = new StringBuilder(SHA256_HEX_CHARS);
+            const string HEX = "0123456789abcdef";
+            Span<char> text = stackalloc char[SHA256_HEX_CHARS];
             for (var i = 0; i < hash.Length; i++)
             {
-                builder.Append(hash[i].ToString("x2"));
+                text[i * 2] = HEX[hash[i] >> 4];
+                text[i * 2 + 1] = HEX[hash[i] & 0x0f];
             }
-            return builder.ToString();
+            return new string(text);
         }
 
         public static bool IsSha256Hex(string value)

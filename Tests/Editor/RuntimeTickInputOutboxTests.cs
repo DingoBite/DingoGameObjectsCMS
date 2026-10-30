@@ -887,6 +887,238 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void WholeOriginPrefixCoverageSkipsDecodeAndLeavesIndependentTailReplay(bool preparedRead)
+        {
+            var reads = 0;
+            var probe = new RuntimeTickInputOutboxReadProbe { OnRead = () => reads++ };
+            var schema = ReplayProbeSchema(probe);
+            using var box = Box(schema);
+            var first = box.Submit(Input(11), 100, 1.25, Groups(schema));
+            var tail = box.Submit(Input(22), 101, 2.5, Groups(schema));
+            box.BuildPacket(3);
+            var before = box.RetainedBytes;
+            var proof = Proof(box.Binding, 2);
+            RuntimeTickInputAppliedRelease prepared = null;
+            if (preparedRead)
+                Assert.That(box.TryPrepareApplied(proof, out prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            try
+            {
+                Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(first.Origin, new RuntimeCommandSchemaTestContext(), out _, proof), Is.False);
+                Assert.That(reads, Is.Zero);
+                Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(tail.Origin, new RuntimeCommandSchemaTestContext(), out var replay, proof), Is.True);
+                Assert.That(replay.Units.Select(value => value.Unit), Is.EqualTo(tail.Units.Select(value => value.Unit)));
+                Assert.That(replay.CapturedAtSeconds, Is.EqualTo(2.5));
+                replay.Component.Transitions.Clear();
+                Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(tail.Origin, new RuntimeCommandSchemaTestContext(), out replay, proof), Is.True);
+                Assert.That(replay.Component.Transitions.Single().Aim, Is.EqualTo(22));
+                Assert.That(reads, Is.EqualTo(2));
+            }
+            finally { prepared?.Dispose(); }
+            Assert.That(box.RetainedBytes, Is.EqualTo(before));
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(first.Origin, new RuntimeCommandSchemaTestContext(), out _), Is.True);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void EmptyReplaySelectionFromSparseCoverageOrRejectionNeverDecodes(bool sparseCoverage)
+        {
+            var reads = 0;
+            var probe = new RuntimeTickInputOutboxReadProbe { OnRead = () => reads++ };
+            var schema = ReplayProbeSchema(probe);
+            using var box = Box(schema);
+            var input = box.Submit(Input(31), 100, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            RuntimeTickInputConsumptionProof proof = null;
+            if (sparseCoverage)
+                proof = Proof(box.Binding, 0, input.Units.Select(value => Consumed(value.Unit)).ToArray());
+            else
+            {
+                foreach (var unit in input.Units)
+                {
+                    Assert.That(box.ReceiveReceipt(Receipt(unit.Unit, RuntimeCommandRejectCode.ValidationFailed)), Is.True);
+                }
+            }
+            var before = box.RetainedBytes;
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out _, proof), Is.False);
+            Assert.That(reads, Is.Zero);
+            Assert.That(box.RetainedBytes, Is.EqualTo(before));
+        }
+
+        [Test]
+        public void ReplaySelectionKeepsSubmittedGroupOrderAcrossPartialPrefixAndSparseCoverage()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var groups = Groups(schema).Reverse().ToArray();
+            var input = box.Submit(Input(31), 100, 1.25, groups);
+            box.BuildPacket(1.5);
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.True);
+            Assert.That(replay.Units.Select(value => value.GroupId), Is.EqualTo(groups.Select(value => value.UnitId)));
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out replay, Proof(box.Binding, 1)), Is.True);
+            Assert.That(replay.Units.Single().Unit, Is.EqualTo(input.Units[1].Unit));
+            var sparse = Proof(box.Binding, 0, new[] { Consumed(input.Units[1].Unit) });
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(input.Origin, new RuntimeCommandSchemaTestContext(), out replay, sparse), Is.True);
+            Assert.That(replay.Units.Single().Unit, Is.EqualTo(input.Units[0].Unit));
+            Assert.That(replay.CapturedAtSeconds, Is.EqualTo(1.25));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void AppliedProofCannotCoverAnUnsentPrefixOrSparseMember(bool sparse)
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            box.Submit(Input(11), 100, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 2)), Is.True);
+            var unsent = box.Submit(Input(22), 101, 0, Groups(schema));
+            var proof = sparse ? Proof(box.Binding, 1, new[] { Consumed(unsent.Units[1].Unit) }) : Proof(box.Binding, 3);
+            var before = box.RetainedBytes;
+            Assert.That(box.TryPrepareApplied(proof, out var rejected), Is.EqualTo(RuntimeTemporalHistoryResult.BaselineMismatch));
+            Assert.That(rejected, Is.Null);
+            Assert.That(box.RetainedBytes, Is.EqualTo(before));
+            Assert.That(box.BuildPacket(0.2).Ready, Is.True);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 4)), Is.True);
+            Assert.That(box.TryPrepareApplied(proof, out var accepted), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            Assert.That(box.RetainedBytes, Is.EqualTo(before + 256 + (sparse ? 2 : 3) * 16));
+            accepted.Dispose();
+            Assert.That(box.RetainedBytes, Is.EqualTo(before));
+        }
+
+        [Test]
+        public void InvalidSparseProofElsewhereStillRejectsBeforeDecodingAnUncoveredOrigin()
+        {
+            var reads = 0;
+            var probe = new RuntimeTickInputOutboxReadProbe { OnRead = () => reads++ };
+            var schema = ReplayProbeSchema(probe);
+            using var box = Box(schema);
+            var first = box.Submit(Input(11), 100, 0, Groups(schema));
+            var tail = box.Submit(Input(22), 101, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            var unsent = box.Submit(Input(33), 102, 0, Groups(schema));
+            var proof = Proof(box.Binding, 2, new[] { Consumed(unsent.Units[0].Unit) });
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(first.Origin, new RuntimeCommandSchemaTestContext(), out _, proof), Is.False);
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(tail.Origin, new RuntimeCommandSchemaTestContext(), out _, proof), Is.False);
+            Assert.That(reads, Is.Zero);
+        }
+
+        [TestCase(0UL, 2)]
+        [TestCase(4UL, 3)]
+        public void PreparedSelectionCountsRetiredPrefixAndSparseFactsWithoutChargingForgottenUnits(ulong through, int retainedCount)
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema, Limits(maxPacketBytes: RuntimeTickInputPacketCodec.MAX_BYTES));
+            var inputs = Enumerable.Range(0, 4).Select(value => box.Submit(Input(value), (ulong)value, 0, Groups(schema))).ToArray();
+            Assert.That(box.BuildPacket(0.1).Packet.Origins.SelectMany(origin => origin.Units).Count(), Is.EqualTo(8));
+            foreach (var unit in inputs[0].Units)
+            {
+                Assert.That(box.ReceiveReceipt(Receipt(unit.Unit)), Is.True);
+            }
+            Assert.That(box.ReleaseApplied(Proof(box.Binding, 2)), Is.True);
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(6));
+            var sparse = through == 0 ? new[] { Consumed(inputs[0].Units[0].Unit), Consumed(inputs[1].Units[0].Unit), Consumed(inputs[3].Units[1].Unit) } : new[] { Consumed(inputs[2].Units[1].Unit) };
+            var proof = Proof(box.Binding, through, sparse);
+            var before = box.RetainedBytes;
+            Assert.That(box.TryPrepareApplied(proof, out var prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            Assert.That(box.RetainedBytes, Is.EqualTo(before + 256 + retainedCount * 16));
+            prepared.Dispose();
+            Assert.That(box.RetainedBytes, Is.EqualTo(before));
+            Assert.That(box.TryReadOrigin(inputs[1].Origin, out _), Is.True);
+            Assert.That(box.TryPrepareApplied(proof, out prepared), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
+            prepared.Commit();
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(inputs[3].Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.True);
+            Assert.That(replay.Units.Count, Is.EqualTo(through == 0 ? 1 : 2));
+        }
+
+        [TestCase(-1)]
+        [TestCase(0)]
+        public void PreparedSelectionKeepsTheExactByteBudgetBoundary(int adjustment)
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var reference = Box(schema);
+            reference.Submit(Input(11), 100, 0, Groups(schema));
+            reference.Submit(Input(22), 101, 0, Groups(schema));
+            var expectedBytes = reference.RetainedBytes + 256 + 3 * 16;
+            using var box = Box(schema, Limits(maxBytes: expectedBytes + adjustment));
+            box.Submit(Input(11), 100, 0, Groups(schema));
+            var second = box.Submit(Input(22), 101, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            var proof = Proof(box.Binding, 1, second.Units.Select(value => Consumed(value.Unit)).ToArray());
+            var before = box.RetainedBytes;
+            Assert.That(box.TryPrepareApplied(proof, out var prepared), Is.EqualTo(adjustment == 0 ? RuntimeTemporalHistoryResult.Success : RuntimeTemporalHistoryResult.BudgetExceeded));
+            Assert.That(box.RetainedBytes, Is.EqualTo(adjustment == 0 ? expectedBytes : before));
+            prepared?.Dispose();
+            Assert.That(box.RetainedBytes, Is.EqualTo(before));
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(second.Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.True);
+            Assert.That(replay.Units.Count, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void OwnedSparseAssignmentConflictIsRejectedAndPrefixDoesNotEraseItsDisposition()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema);
+            var input = box.Submit(Input(31), 100, 0, Groups(schema));
+            box.BuildPacket(0.1);
+            Assert.That(box.ReceiveOwnershipAck(new RuntimeTickInputOwnershipAck(box.Binding, 2)), Is.True);
+            var consumed = RuntimeTickInputUnitConsumption.Consumed(new RuntimeTickInputServerAssignment(input.Units[1].Unit, 7, 8, 9, 105));
+            Assert.That(box.ReleaseApplied(Proof(box.Binding, 0, new[] { consumed })), Is.True);
+            var before = box.RetainedBytes;
+            Assert.That(box.TryPrepareApplied(Proof(box.Binding, 0, new[] { Consumed(input.Units[1].Unit) }), out var conflict), Is.EqualTo(RuntimeTemporalHistoryResult.BaselineMismatch));
+            Assert.That(conflict, Is.Null);
+            Assert.That(box.RetainedBytes, Is.EqualTo(before));
+            Assert.That(box.ReleaseApplied(Proof(box.Binding, 2)), Is.True);
+            Assert.That(box.ReceiveReceipt(Receipt(input.Units[1].Unit, RuntimeCommandRejectCode.ValidationFailed)), Is.False);
+            Assert.That(box.ReceiveReceipt(Receipt(input.Units[0].Unit, RuntimeCommandRejectCode.ValidationFailed)), Is.True, "A covered prefix does not invent an explicit disposition for a unit without a sparse fact.");
+            Assert.That(box.ReceiveReceipt(Receipt(input.Units[1].Unit)), Is.True);
+            Assert.That(box.RetainedBytes, Is.Zero);
+        }
+
+        [Test]
+        public void AppliedReleaseDropsOnlyCompleteTouchedOriginsAndPreservesLateReceiptCorrelation()
+        {
+            var schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
+            using var box = Box(schema, Limits(maxPacketBytes: RuntimeTickInputPacketCodec.MAX_BYTES));
+            var inputs = Enumerable.Range(0, 3).Select(value => box.Submit(Input(value), (ulong)value, 0, Groups(schema))).ToArray();
+            Assert.That(box.BuildPacket(0.1).Packet.Origins.SelectMany(origin => origin.Units).Count(), Is.EqualTo(6));
+            Assert.That(box.TryReadOrigin(inputs[0].Origin, out var first), Is.True);
+            Assert.That(box.TryReadOrigin(inputs[1].Origin, out var second), Is.True);
+            var before = box.RetainedBytes;
+            var firstProof = Proof(box.Binding, 1, new[] { Consumed(inputs[0].Units[1].Unit), Consumed(inputs[1].Units[0].Unit) });
+            Assert.That(box.ReleaseApplied(firstProof), Is.True);
+            Assert.That(box.RetainedBytes, Is.EqualTo(before - first.PayloadLength));
+            Assert.That(box.TryReadOrigin(inputs[0].Origin, out _), Is.False);
+            Assert.That(box.TryReadOrigin(inputs[1].Origin, out _), Is.True);
+            Assert.That(box.TryReadOrigin(inputs[2].Origin, out _), Is.True);
+            Assert.That(box.ReleaseApplied(firstProof), Is.True);
+            Assert.That(box.RetainedBytes, Is.EqualTo(before - first.PayloadLength));
+            Assert.That(box.ReleaseApplied(Proof(box.Binding, 0, new[] { Consumed(inputs[1].Units[1].Unit) })), Is.True);
+            Assert.That(box.RetainedBytes, Is.EqualTo(before - first.PayloadLength - second.PayloadLength));
+            Assert.That(box.TryReadOrigin(inputs[1].Origin, out _), Is.False);
+            Assert.That(box.TryReadReplay<RuntimeInputConsumptionTestCommand>(inputs[2].Origin, new RuntimeCommandSchemaTestContext(), out var replay), Is.True);
+            Assert.That(replay.Units.Count, Is.EqualTo(2));
+            foreach (var unit in inputs.Take(2).SelectMany(input => input.Units))
+            {
+                Assert.That(box.ReceiveReceipt(Receipt(unit.Unit)), Is.True);
+            }
+            Assert.That(box.RetainedUnitCount, Is.EqualTo(2));
+            Assert.That(box.RetainedOriginCount, Is.EqualTo(1));
+            Assert.That(box.TryReadOrigin(inputs[2].Origin, out _), Is.True);
+        }
+
+        private RuntimeCommandSchemaRegistry ReplayProbeSchema(RuntimeTickInputOutboxReadProbe codec)
+        {
+            var source = RuntimeInputConsumptionFixtureGenerated.CreateRegistry().GetConsumption(typeof(RuntimeInputConsumptionTestCommand));
+            var schema = new RuntimeCommandSchemaRegistry();
+            schema.Register(codec, source.CommandVersion, source.CommandLayoutHash);
+            schema.RegisterConsumption(source);
+            schema.Seal();
+            return schema;
+        }
+
+        private RuntimeTickInputUnitConsumption Consumed(RuntimeTickInputUnitIdentity unit) => RuntimeTickInputUnitConsumption.Consumed(new RuntimeTickInputServerAssignment(unit, 7, 8, 9, 106));
         private RuntimeInputUnitSchema[] Groups(RuntimeCommandSchemaRegistry schema) => schema.GetConsumption(typeof(RuntimeInputConsumptionTestCommand)).Units.ToArray();
         private RuntimeInputUnitSchema[] SignalGroups(RuntimeCommandSchemaRegistry schema) => schema.GetConsumption(typeof(RuntimeInputConsumptionSignalTestCommand)).Units.ToArray();
         private RuntimeInputConsumptionTestCommand Input(int aim, RuntimeInputConsumptionTestTransitionKind kind = RuntimeInputConsumptionTestTransitionKind.Press) => new() { Actor = 7, Motion = new RuntimeInputConsumptionTestMotion { Axes = 3, Look = 9 }, Transitions = new List<RuntimeInputConsumptionTestTransition> { new(kind, aim, 100) } };

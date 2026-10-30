@@ -9,6 +9,51 @@ namespace DingoGameObjectsCMS.Tests.Editor
 {
     public class RuntimeReplaySha256Tests
     {
+        [Test]
+        public void HexFormattingPreservesEveryByteAtEveryPositionAndInputOwnership()
+        {
+            for (var start = 0; start <= byte.MaxValue; start++)
+            {
+                var bytes = new byte[RuntimeReplayHash.SHA256_BYTES];
+                for (var index = 0; index < bytes.Length; index++)
+                {
+                    bytes[index] = unchecked((byte)(start + index));
+                }
+                var original = (byte[])bytes.Clone();
+                var expected = BitConverter.ToString(bytes).Replace("-", string.Empty).ToLowerInvariant();
+                var actual = RuntimeReplayHash.ToHex(bytes);
+                Assert.That(actual, Is.EqualTo(expected));
+                Assert.That(actual.Length, Is.EqualTo(RuntimeReplayHash.SHA256_HEX_CHARS));
+                CollectionAssert.AreEqual(original, bytes);
+                Array.Clear(bytes, 0, bytes.Length);
+                Assert.That(actual, Is.EqualTo(expected));
+            }
+        }
+
+        [TestCase(0, '0')]
+        [TestCase(255, 'f')]
+        public void HexFormattingPreservesUniformBoundaryValues(int value, char expectedDigit)
+        {
+            var bytes = new byte[RuntimeReplayHash.SHA256_BYTES];
+            for (var index = 0; index < bytes.Length; index++)
+            {
+                bytes[index] = (byte)value;
+            }
+            Assert.That(RuntimeReplayHash.ToHex(bytes), Is.EqualTo(new string(expectedDigit, RuntimeReplayHash.SHA256_HEX_CHARS)));
+        }
+
+        [TestCase(-1)]
+        [TestCase(0)]
+        [TestCase(31)]
+        [TestCase(33)]
+        [TestCase(64)]
+        public void HexFormattingPreservesInvalidHashArgumentContract(int length)
+        {
+            var bytes = length < 0 ? null : new byte[length];
+            var error = Assert.Throws<ArgumentException>(() => RuntimeReplayHash.ToHex(bytes));
+            Assert.That(error.ParamName, Is.EqualTo("hash"));
+        }
+
         [TestCase(0)]
         [TestCase(1)]
         [TestCase(55)]
