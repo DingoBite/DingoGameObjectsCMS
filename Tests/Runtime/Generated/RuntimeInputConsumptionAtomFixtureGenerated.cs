@@ -40,6 +40,31 @@ namespace DingoGameObjectsCMS.Tests.Editor.Generated
         {
         }
 
+        public override bool HasField(uint fieldId)
+        {
+            switch (fieldId)
+            {
+                case FIELD_0_ID:
+                case FIELD_1_ID:
+                case FIELD_2_ID:
+                case FIELD_3_ID:
+                case FIELD_4_ID:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        public override RuntimeComponentFieldSchema FieldSchema => NumericFieldSchemaHolder.Value;
+
+        public static class NumericFieldSchemaHolder
+        {
+            public static readonly RuntimeComponentFieldSchema Value = new RuntimeComponentFieldSchema(typeof(global::DingoGameObjectsCMS.Tests.Editor.RuntimeInputConsumptionAtomTestCommand), new uint[] { 0u }, new uint[] { 1u }, new uint[] { 2u }, new uint[] { 3u }, new uint[] { 4u });
+            static NumericFieldSchemaHolder()
+            {
+            }
+        }
+
         public override uint FieldCount => 5u;
 
         public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)

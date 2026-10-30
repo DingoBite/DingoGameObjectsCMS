@@ -20,6 +20,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public class RuntimeRootNetworkOwnerCodec : RuntimeCheckpointNetworkOwnerCodec
     {
         public RuntimeRootNetworkOwnerCodec(uint componentTypeId) : base(componentTypeId) { }
+        public override bool HasField(uint fieldId) => fieldId == 1;
 
         public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
         {

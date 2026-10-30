@@ -8,6 +8,10 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 {
     public sealed class RuntimeNetworkPatchCodecContext : RuntimePatchCodecContext
     {
+        private static readonly Func<RuntimeInstance, NetObjectRef> SERVER_ENCODE = value => EncodeActiveRealm(value, StoreRealm.Server);
+        private static readonly Func<RuntimeInstance, NetObjectRef> CLIENT_ENCODE = value => EncodeActiveRealm(value, StoreRealm.Client);
+        private static readonly Func<NetObjectRef, RuntimeInstance> SERVER_DECODE = value => DecodeActiveRealm(value, StoreRealm.Server);
+        private static readonly Func<NetObjectRef, RuntimeInstance> CLIENT_DECODE = value => DecodeActiveRealm(value, StoreRealm.Client);
         private readonly Func<RuntimeInstance, NetObjectRef> _encode;
         private readonly Func<NetObjectRef, RuntimeInstance> _decode;
         private readonly bool _supportsIndependentCanonicalRemap;
@@ -24,29 +28,35 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public static RuntimeNetworkPatchCodecContext ForActiveRealm(StoreRealm realm)
         {
-            return new RuntimeNetworkPatchCodecContext(
-                value =>
-                {
-                    if (!RuntimeStores.TryGetRuntimeStore(value.StoreId, realm, out var store)
-                        || !store.IsRuntimeInstanceActive(value)
-                        || !(realm == StoreRealm.Server ? store.IsAuthoritativeObjectPresent(value.Id) : store.TryTakeRO(value.Id, out _)))
-                    {
-                        throw new InvalidOperationException(
-                            $"Runtime reference '{value.StoreId}/{value.Id}' epoch {value.Epoch} is not active in realm {realm}.");
-                    }
+            return realm switch
+            {
+                StoreRealm.Server => new RuntimeNetworkPatchCodecContext(SERVER_ENCODE, SERVER_DECODE),
+                StoreRealm.Client => new RuntimeNetworkPatchCodecContext(CLIENT_ENCODE, CLIENT_DECODE),
+                _ => CreateRealmContext(realm),
+            };
+        }
 
-                    return NetObjectRef.FromRuntimeInstance(value, store.StoreGeneration);
-                },
-                value =>
-                {
-                    if (!RuntimeStores.TryGetRuntimeStore(value.Store.StoreId, value.Store.StoreGeneration, realm, out var store)
-                        || !(realm == StoreRealm.Server ? store.IsAuthoritativeObjectPresent(value.ObjectId) : store.TryTakeRO(value.ObjectId, out _)))
-                    {
-                        throw new InvalidOperationException($"Network object reference '{value}' is not active in realm {realm}.");
-                    }
+        private static RuntimeNetworkPatchCodecContext CreateRealmContext(StoreRealm realm) => new(value => EncodeActiveRealm(value, realm), value => DecodeActiveRealm(value, realm));
 
-                    return value.ToRuntimeInstance(store.Epoch);
-                });
+        private static NetObjectRef EncodeActiveRealm(RuntimeInstance value, StoreRealm realm)
+        {
+            if (!RuntimeStores.TryGetRuntimeStore(value.StoreId, realm, out var store)
+                || !store.IsRuntimeInstanceActive(value)
+                || !(realm == StoreRealm.Server ? store.IsAuthoritativeObjectPresent(value.Id) : store.TryTakeRO(value.Id, out _)))
+            {
+                throw new InvalidOperationException($"Runtime reference '{value.StoreId}/{value.Id}' epoch {value.Epoch} is not active in realm {realm}.");
+            }
+            return NetObjectRef.FromRuntimeInstance(value, store.StoreGeneration);
+        }
+
+        private static RuntimeInstance DecodeActiveRealm(NetObjectRef value, StoreRealm realm)
+        {
+            if (!RuntimeStores.TryGetRuntimeStore(value.Store.StoreId, value.Store.StoreGeneration, realm, out var store)
+                || !(realm == StoreRealm.Server ? store.IsAuthoritativeObjectPresent(value.ObjectId) : store.TryTakeRO(value.ObjectId, out _)))
+            {
+                throw new InvalidOperationException($"Network object reference '{value}' is not active in realm {realm}.");
+            }
+            return value.ToRuntimeInstance(store.Epoch);
         }
 
         public override void WriteRuntimeInstance(CanonicalPatchBinaryWriter writer, in RuntimeInstance value)

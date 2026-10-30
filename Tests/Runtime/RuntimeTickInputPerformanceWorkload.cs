@@ -47,7 +47,7 @@ namespace DingoGameObjectsCMS.Tests.Runtime
     /// <summary>The same synchronous technical workload is called by Editor and standalone Player adapters.</summary>
     public static class RuntimeTickInputPerformanceWorkload
     {
-        public const string FIXTURE_VERSION = "tick-input-window-replay-257/2";
+        public const string FIXTURE_VERSION = "tick-input-window-replay-257/3";
         public const int WARMUP_ITERATIONS = 3;
         public const int MEASURED_ITERATIONS = 15;
 

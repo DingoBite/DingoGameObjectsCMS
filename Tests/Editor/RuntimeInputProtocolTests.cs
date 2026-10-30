@@ -36,6 +36,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     {
         public override uint FieldCount => 1;
         public RuntimeInputProtocolTestCodec() : base(1) { }
+        public override bool HasField(uint fieldId) => fieldId == 1;
         public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
         {
             field = fieldId == 1 ? typeof(RuntimeInputProtocolTestCommand).GetField(nameof(RuntimeInputProtocolTestCommand.Value)) : null;
@@ -72,6 +73,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
     public class RuntimeTickInputProtocolTestCodec : RuntimeInputProtocolTestCodec
     {
+        public override bool HasField(uint fieldId) => fieldId == 0;
+        public override RuntimeComponentFieldSchema FieldSchema { get; } = new(typeof(RuntimeInputProtocolTestCommand), new uint[] { 0 });
         public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
         {
             field = fieldId == 0 ? typeof(RuntimeInputProtocolTestCommand).GetField(nameof(RuntimeInputProtocolTestCommand.Value)) : null;

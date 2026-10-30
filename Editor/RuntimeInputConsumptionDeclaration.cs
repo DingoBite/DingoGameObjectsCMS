@@ -90,28 +90,9 @@ namespace DingoGameObjectsCMS.Editor
 
         private static IEnumerable<RuntimeInputFieldPath> Leaves(RuntimePatchGeneratedComponentDescriptor component)
         {
-            foreach (var field in component.Fields)
-            {
-                foreach (var leaf in Leaves(field.ValueType, new[] { (uint)field.Schema.FieldId }))
-                {
-                    yield return leaf;
-                }
-            }
-        }
-
-        private static IEnumerable<RuntimeInputFieldPath> Leaves(RuntimePatchGeneratedTypeDescriptor value, uint[] path)
-        {
-            if (value.Kind != RuntimePatchGeneratedValueKind.Struct)
+            foreach (var path in RuntimePatchNumericFieldPaths.Collect(component))
             {
                 yield return new RuntimeInputFieldPath(path);
-                yield break;
-            }
-            for (var i = 0; i < value.Members.Count; i++)
-            {
-                foreach (var leaf in Leaves(value.Members[i].ValueType, path.Concat(new[] { (uint)i }).ToArray()))
-                {
-                    yield return leaf;
-                }
             }
         }
 

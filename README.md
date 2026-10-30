@@ -436,6 +436,35 @@ removed-entry records. `SchemaHash`, direct codecs, and static `CreateManifest`
 live in one compiled C# authority. Patch generation does not read or publish a
 mutable `runtime_patch_schema.json` file.
 
+Binary field patches validate each numeric ID through `RuntimeComponentPatchCodec.HasField`.
+Generated implementations use the exact schema-ID switch, including sparse IDs;
+`FieldCount` is not an ID range. This path does not request `FieldInfo`.
+
+`FieldSchema` exposes a `RuntimeComponentFieldSchema` with a direct
+`ComponentRuntimeType` handle, immutable numeric `LeafPaths` and derived sorted
+`RootFieldIds`. The schema owns copies of every supplied path. Generated codecs
+share one schema instance through a nested static holder with an explicit static
+constructor: constructing the codec or calling `HasField` does not initialize
+the leaf-path arrays. The first `FieldSchema` access initializes that holder.
+Editor generation and Input declarations share the same descriptor traversal:
+only ordinary serialized structs expand into member ordinals; canonical atoms
+and collections remain atomic leaves.
+
+Custom codecs supporting network field patches must implement `HasField`.
+Custom Input codecs must also provide their complete `FieldSchema`; wrappers
+forward both contracts to the codec owning the canonical layout. The defaults
+are `false` and `null`, respectively, and do not fall back to reflection.
+Runtime Input registration preserves dense root IDs `0..FieldCount-1`, exact
+component-type matching and complete, non-overlapping selected-field coverage.
+Coverage is checked against this declared numeric schema, without rediscovering
+CLR members. Standard generation/build freshness checks keep generated metadata
+current; custom codec providers own the accuracy of their declared schema.
+Unknown fields, missing metadata or incompatible coverage are rejected. Numeric
+metadata changes neither canonical bytes nor schema or catalog hashes.
+`TryGetFieldInfo` and reflected field discovery remain available for authoring
+JSON and Editor tools; binary network validation and runtime Input admission do
+not call them.
+
 Generation refuses partial assembly discovery and reports the assembly and loader
 failure rather than reconciling an incomplete type set. Generated namespaces and
 symbols must be valid C# identifiers. Types uses `IsOutputCurrent`; Patch and DOTS
@@ -587,11 +616,45 @@ metadata when needed; typed Command and Input registration infer their admission
 budget from it. The packed reliable-transport limit is additionally checked at
 send time. Executable command data remains one typed component throughout the
 Model and transport path; an identical parallel intent DTO is unnecessary.
-Command schemas also accept immutable nested value structs. Generated readers
-and clones reconstruct their exact declared fields through cached field metadata
-on a boxed value, including nested structs and collection elements; they do not
-invoke domain constructors or introduce mutable wire copies. Store patch
-discovery keeps its existing mutable-field policy.
+Command schemas accept immutable nested value structs only when
+`RuntimePatchReadonlyStructConstruction` proves a complete public constructor
+equivalent to their declared field assignments during Editor generation. Its IL
+must contain only
+argument loads, one direct store of each argument into its matching field,
+optional no-ops and return. Every instance field must belong to the schema;
+parameter types and the argument-to-field mapping must match exactly. Calls,
+branches, conversions, locals, exception handlers, missing or repeated
+assignments and by-reference parameters do not qualify. Generic or explicit-layout
+types, static constructors, hidden fields, field custom modifiers and obsolete
+constructors do not qualify. The rule applies recursively to nested members and
+collection elements, including structs otherwise eligible for identity copying.
+An unavailable or unsupported constructor body fails generation with the value
+type's name. There is no boxed-value or `FieldInfo.SetValue` fallback.
+
+Generated read, clone and remap operations first prepare typed locals in the
+existing canonical field order, including reference-context calls where required,
+then invoke the proved constructor with those locals in parameter order.
+Constructor declaration order cannot change wire order. Clone preserves raw
+floating-point bits and owns copied mutable collections; canonical remap keeps
+its float normalization, strict string validation, collection limits and
+reference transformation. Readonly value reconstruction does not invoke
+calculating convenience constructors. The proof
+runs only in the Editor; generated Player construction uses direct calls, with
+no runtime IL inspection or dynamic code generation.
+
+Clone and canonical remap can copy a complete struct directly only when every
+instance field is represented and every nested leaf is a supported integer,
+Boolean or enum with identity-copy semantics, and every readonly value in that
+graph passes the constructor contract. The same layout, initialization and
+field-modifier guards apply. Floating-point values, strings, references,
+collections and patches retain their operation-specific handling before direct
+construction; a proved constructor alone does not authorize identity copying.
+The construction mechanism does not change schema/catalog hashes, canonical
+bytes or ownership; constructor admission is now required for supported readonly
+values. Store patch discovery keeps its mutable-field policy, and readonly
+prepared-installation capabilities are unchanged. Field metadata APIs such as
+`TryGetFieldInfo` remain separate authoring JSON operations; network field checks
+and runtime Input admission use the numeric schema contract above.
 
 `RuntimeInputCoordinator.Register<T>` owns feature admission and binding. A
 validated input executes immediately through the same `ICommandLogic` executor

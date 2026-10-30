@@ -35,6 +35,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public override uint FieldCount => 2;
 
         public RuntimeInterestReferenceTestCodec(uint componentTypeId) : base(componentTypeId) { }
+        public override bool HasField(uint fieldId) => fieldId is 1 or 2;
 
         public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
         {

@@ -69,22 +69,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private const uint COMPONENT_TYPE_ID = 9911;
         private const uint READONLY_COMPONENT_TYPE_ID = 9912;
         private Type _registryType;
-        private string _tempRoot;
         private string _emitted;
-        private string _compileFailure;
-        private Func<bool> _buildFinished;
+        private readonly RuntimeGeneratedCodecCompilation _compilation = new();
 
-        // Use Unity's installed compiler without adding a Roslyn/Pipeline package dependency.
-#pragma warning disable CS0618
         [UnitySetUp]
         public IEnumerator CompileGeneratedCodecs()
         {
             if (_registryType != null)
                 yield break;
-            if (_compileFailure != null)
-                Assert.Fail(_compileFailure);
-            _tempRoot = Path.Combine(Path.GetFullPath(Path.Combine(Application.dataPath, "..")), "Temp", nameof(RuntimeComponentValueSnapshotTests), Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_tempRoot);
             var descriptors = new[]
             {
                 RuntimePatchSchemaDiscovery.DescribeComponent(typeof(RuntimeSnapshotFixture_GRC), checked((int)COMPONENT_TYPE_ID)),
@@ -94,64 +86,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var manifest = RuntimePatchSchemaReconciler.Reconcile(descriptors.Select(value => value.Schema).ToArray(), "owned-component-value-tests", 1, allowReadonlyValueFields: true);
             RuntimePatchSchemaGenerationCore.BindReconciledSchema(descriptors, manifest);
             _emitted = RuntimePatchCodeEmitter.Generate(manifest, descriptors, new RuntimePatchCodeEmissionProfile("DingoGameObjectsCMS.Tests.Editor.GeneratedValues", "SnapshotTestCodecs"));
-            var sourcePath = Path.Combine(_tempRoot, "SnapshotTestCodecs.Generated.cs");
-            var assemblyPath = Path.Combine(_tempRoot, "SnapshotTestCodecs.dll");
-            File.WriteAllText(sourcePath, _emitted, new UTF8Encoding(false));
-            var fixtureAssembly = CompilationPipeline.GetAssemblies(AssembliesType.Editor).Single(value => value.name == typeof(RuntimeSnapshotFixture_GRC).Assembly.GetName().Name);
-            var builder = new AssemblyBuilder(assemblyPath, sourcePath)
-            {
-                flags = AssemblyBuilderFlags.EditorAssembly,
-                referencesOptions = ReferencesOptions.UseEngineModules,
-            };
-            // The Editor assembly may use NetStandard facade paths for the same framework identities.
-            // Unity's compiler defaults own those identities; add each remaining assembly name once.
-            var defaultReferences = new HashSet<string>(builder.defaultReferences.Select(value => Path.GetFileName(value)), StringComparer.OrdinalIgnoreCase);
-            builder.additionalReferences = fixtureAssembly.allReferences.Concat(new[] { fixtureAssembly.outputPath }).Select(Path.GetFullPath).Where(value => !defaultReferences.Contains(Path.GetFileName(value))).GroupBy(value => Path.GetFileName(value), StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToArray();
-            CompilerMessage[] messages = null;
-            builder.buildFinished += (_, result) => messages = result;
-            if (!builder.Build())
-            {
-                _compileFailure = "Unity did not admit the generated codec compilation.";
-                Assert.Fail(_compileFailure);
-            }
-            _buildFinished = () => builder.status == AssemblyBuilderStatus.Finished;
-            var deadline = EditorApplication.timeSinceStartup + 120;
-            while (!_buildFinished())
-            {
-                if (EditorApplication.timeSinceStartup >= deadline)
-                {
-                    _compileFailure = "Generated codec compilation exceeded 120 seconds. The pending compiler owns its files in " + _tempRoot;
-                    Assert.Fail(_compileFailure);
-                }
-                yield return null;
-            }
-            if (messages == null)
-            {
-                _compileFailure = "The installed compiler completed without diagnostics.";
-                Assert.Fail(_compileFailure);
-            }
-            var errors = messages.Where(value => value.type == CompilerMessageType.Error).ToArray();
-            if (errors.Length != 0)
-            {
-                _compileFailure = string.Join(Environment.NewLine, errors.Select(value => value.message));
-                Assert.Fail(_compileFailure);
-            }
-            Assert.That(File.Exists(assemblyPath), Is.True);
-            _registryType = ReflectionAssembly.Load(File.ReadAllBytes(assemblyPath)).GetType("DingoGameObjectsCMS.Tests.Editor.GeneratedValues.SnapshotTestCodecs", throwOnError: true);
+            yield return _compilation.Compile(_emitted, typeof(RuntimeSnapshotFixture_GRC), "DingoGameObjectsCMS.Tests.Editor.GeneratedValues.SnapshotTestCodecs", nameof(RuntimeComponentValueSnapshotTests));
+            _registryType = _compilation.RegistryType;
         }
-#pragma warning restore CS0618
 
         [OneTimeTearDown]
-        public void ReleaseCompilerFiles()
-        {
-            if (_buildFinished != null && !_buildFinished())
-            {
-                TestContext.Progress.WriteLine("Retaining generated codec files while Unity compilation remains active: " + _tempRoot);
-                return;
-            }
-            if (_tempRoot != null && Directory.Exists(_tempRoot))
-                Directory.Delete(_tempRoot, recursive: true);
-        }
+        public void ReleaseCompilerFiles() => _compilation.ReleaseCompilerFiles();
 
         [Test]
         public void GeneratedInstallUsesDirectAssignmentsAndDoesNotOverwriteExcludedNestedFields()
@@ -531,4 +471,81 @@ namespace DingoGameObjectsCMS.Tests.Editor
             throw new InvalidOperationException("Injected install failure.");
         }
     }
+    // Shared technical fixture compiler; owns its temporary files until the installed compiler finishes.
+    public class RuntimeGeneratedCodecCompilation
+    {
+        private string _tempRoot;
+        private string _compileFailure;
+        private Func<bool> _buildFinished;
+        public Type RegistryType { get; private set; }
+
+        // Use Unity's installed compiler without adding a Roslyn/Pipeline package dependency.
+#pragma warning disable CS0618
+        public IEnumerator Compile(string source, Type fixtureType, string registryTypeName, string owner)
+        {
+            if (RegistryType != null)
+                yield break;
+            if (_compileFailure != null)
+                Assert.Fail(_compileFailure);
+            _tempRoot = Path.Combine(Path.GetFullPath(Path.Combine(Application.dataPath, "..")), "Temp", owner, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_tempRoot);
+            var name = registryTypeName.Substring(registryTypeName.LastIndexOf('.') + 1);
+            var sourcePath = Path.Combine(_tempRoot, name + ".Generated.cs");
+            var assemblyPath = Path.Combine(_tempRoot, name + ".dll");
+            File.WriteAllText(sourcePath, source, new UTF8Encoding(false));
+            var fixtureAssembly = CompilationPipeline.GetAssemblies(AssembliesType.Editor).Single(value => value.name == fixtureType.Assembly.GetName().Name);
+            var builder = new AssemblyBuilder(assemblyPath, sourcePath)
+            {
+                flags = AssemblyBuilderFlags.EditorAssembly,
+                referencesOptions = ReferencesOptions.UseEngineModules,
+            };
+            // Unity owns framework identities; add each remaining reference name once.
+            var defaultReferences = new HashSet<string>(builder.defaultReferences.Select(value => Path.GetFileName(value)), StringComparer.OrdinalIgnoreCase);
+            builder.additionalReferences = fixtureAssembly.allReferences.Concat(new[] { fixtureAssembly.outputPath }).Select(Path.GetFullPath).Where(value => !defaultReferences.Contains(Path.GetFileName(value))).GroupBy(value => Path.GetFileName(value), StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToArray();
+            CompilerMessage[] messages = null;
+            builder.buildFinished += (_, result) => messages = result;
+            if (!builder.Build())
+            {
+                _compileFailure = "Unity did not admit the generated codec compilation.";
+                Assert.Fail(_compileFailure);
+            }
+            _buildFinished = () => builder.status == AssemblyBuilderStatus.Finished;
+            var deadline = EditorApplication.timeSinceStartup + 120;
+            while (!_buildFinished())
+            {
+                if (EditorApplication.timeSinceStartup >= deadline)
+                {
+                    _compileFailure = "Generated codec compilation exceeded 120 seconds. The pending compiler owns its files in " + _tempRoot;
+                    Assert.Fail(_compileFailure);
+                }
+                yield return null;
+            }
+            if (messages == null)
+            {
+                _compileFailure = "The installed compiler completed without diagnostics.";
+                Assert.Fail(_compileFailure);
+            }
+            var errors = messages.Where(value => value.type == CompilerMessageType.Error).ToArray();
+            if (errors.Length != 0)
+            {
+                _compileFailure = string.Join(Environment.NewLine, errors.Select(value => value.message));
+                Assert.Fail(_compileFailure);
+            }
+            Assert.That(File.Exists(assemblyPath), Is.True);
+            RegistryType = ReflectionAssembly.Load(File.ReadAllBytes(assemblyPath)).GetType(registryTypeName, throwOnError: true);
+        }
+#pragma warning restore CS0618
+
+        public void ReleaseCompilerFiles()
+        {
+            if (_buildFinished != null && !_buildFinished())
+            {
+                TestContext.Progress.WriteLine("Retaining generated codec files while Unity compilation remains active: " + _tempRoot);
+                return;
+            }
+            if (_tempRoot != null && Directory.Exists(_tempRoot))
+                Directory.Delete(_tempRoot, recursive: true);
+        }
+    }
+
 }

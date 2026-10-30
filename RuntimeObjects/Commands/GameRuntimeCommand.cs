@@ -90,10 +90,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
         private void RebuildCache()
         {
             _components ??= new List<GameRuntimeComponent>();
-            RuntimeComponentCollectionValidator.Validate(
-                _components,
-                $"GameRuntimeCommand '{Key}'",
-                requireRegisteredTypeIds: false);
+            if (_components.Count > 0)
+                RuntimeComponentCollectionValidator.Validate(_components, $"GameRuntimeCommand '{Key}'", requireRegisteredTypeIds: false);
             _componentsByType = new Dictionary<Type, GameRuntimeComponent>(_components.Count);
             _componentsById = new Dictionary<uint, GameRuntimeComponent>(_components.Count);
 

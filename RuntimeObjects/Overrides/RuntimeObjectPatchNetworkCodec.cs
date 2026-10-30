@@ -176,7 +176,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
                 throw new InvalidOperationException("Component patch cannot contain null fields.");
             if (field.CanonicalJson != null)
                 throw new InvalidOperationException($"Runtime-binary field {field.FieldId} cannot contain authoring JSON.");
-            if (!codec.TryGetFieldInfo(field.FieldId, out _))
+            if (!codec.HasField(field.FieldId))
                 throw new InvalidOperationException($"Component {codec.ComponentTypeId} has no field id {field.FieldId}.");
             writer.WriteUInt32(field.FieldId);
             writer.WriteByte((byte)field.Kind);
@@ -202,7 +202,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             uint componentTypeId)
         {
             var fieldId = reader.ReadUInt32();
-            if (!codec.TryGetFieldInfo(fieldId, out _))
+            if (!codec.HasField(fieldId))
                 throw new FormatException($"Component {componentTypeId} has no field id {fieldId} in the active runtime schema.");
             var kind = (FieldPatchKind)reader.ReadByte();
             return kind switch

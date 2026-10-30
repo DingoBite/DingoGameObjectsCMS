@@ -481,6 +481,132 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_server.BindingCount, Is.Zero);
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void OwnerCurrentCallbackRetirementAndReplacementCannotReactivateOldCompletion(bool reuseExactBinding)
+        {
+            var armed = false;
+            var oldChecks = 0;
+            RuntimeTickInputServerRegistration registration = null;
+            RuntimeTickInputServerRegistration replacement = null;
+            var replacementBinding = reuseExactBinding ? Binding() : Binding(2);
+            registration = Register(current: () =>
+            {
+                oldChecks++;
+                if (armed)
+                {
+                    armed = false;
+                    if (reuseExactBinding)
+                        _server.RemoveConnection(37);
+                    else
+                        registration.Dispose();
+                    replacement = Register(binding: replacementBinding);
+                }
+                return true;
+            });
+            try
+            {
+                Assert.That(Receive(Packet(1, 1, 1, 1, 1, 0, 11)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                var old = _pending.Single();
+                var checksBeforeRetirement = oldChecks;
+                armed = true;
+                Assert.That(old.IsCurrent, Is.False);
+                Assert.That(old.State, Is.EqualTo(RuntimeInputCompletionState.Retired));
+                Assert.That(registration.IsActive, Is.False);
+                Assert.That(replacement.IsActive, Is.True);
+                Assert.That(oldChecks, Is.EqualTo(checksBeforeRetirement + 1));
+                old.Processed(_first);
+                old.Reject(RuntimeCommandRejectCode.ValidationFailed);
+                Assert.That(_facts, Is.Empty);
+                Assert.That(_receipts, Is.Empty);
+                Assert.That(Receive(Packet(1, 1, 1, 1, 1, 0, 22, binding: replacementBinding)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                _pending.Last().Processed();
+                _server.FlushCompletions();
+                Assert.That(_executed, Is.EqualTo(new[] { (1u, 11), (1u, 22) }));
+                Assert.That(_facts.Single().Unit.Binding, Is.EqualTo(replacementBinding));
+                Assert.That(_receipts.Single().Unit.Binding, Is.EqualTo(replacementBinding));
+                Assert.That(oldChecks, Is.EqualTo(checksBeforeRetirement + 1), "An inactive lifetime must not call its former owner predicate again.");
+            }
+            finally
+            {
+                registration?.Dispose();
+                replacement?.Dispose();
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void OwnerCurrentCallbackRetirementCannotContinueGapDrain(bool disposeCoordinator)
+        {
+            RuntimeTickInputServerRegistration registration = null;
+            var arm = false;
+            var reached = false;
+            registration = Register(execute: (_, context, _) =>
+            {
+                if (context.Unit.Unit.Sequence == 1)
+                    arm = true;
+            }, current: () =>
+            {
+                if (arm)
+                {
+                    arm = false;
+                    reached = true;
+                    if (disposeCoordinator)
+                        _server.Dispose();
+                    else
+                        registration.Dispose();
+                }
+                return true;
+            });
+            using (registration)
+            {
+                Assert.That(Receive(Packet(2, 2, 2, 2, 2, 1, 22)), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+                Receive(Packet(1, 1, 1, 1, 2, 0, 11));
+                Assert.That(reached, Is.True);
+                Assert.That(_executed, Is.EqualTo(new[] { (2u, 11) }));
+                Assert.That(_pending.Single().State, Is.EqualTo(RuntimeInputCompletionState.Retired));
+                Assert.That(registration.IsActive, Is.False);
+                Assert.That(_server.BindingCount, Is.Zero);
+                Assert.That(_facts, Is.Empty);
+                Assert.That(_receipts, Is.Empty);
+            }
+        }
+
+        [TestCase(10, true)]
+        [TestCase(30, true)]
+        [TestCase(5, false)]
+        [TestCase(20, false)]
+        [TestCase(40, false)]
+        [TestCase(-1, false)]
+        public void SchemaGroupLookupPreservesSortedBoundariesAndUnknownGaps(int suppliedGroup, bool accepted)
+        {
+            var original = _schema.GetConsumption(typeof(RuntimeInputConsumptionTestCommand));
+            var continuous = original.Units.Single(value => value.Kind == RuntimeInputConsumptionKind.Continuous);
+            var ordered = original.Units.Single(value => value.Kind == RuntimeInputConsumptionKind.OrderedTransition);
+            _server.Dispose();
+            _schema = new RuntimeCommandSchemaRegistry();
+            _schema.Register(new RuntimeInputConsumptionFixtureGenerated_CommandCodec_1(), original.CommandVersion, original.CommandLayoutHash);
+            _schema.RegisterConsumption(new RuntimeInputConsumptionSchema(original.TypeId, original.CommandVersion, original.CommandLayoutHash, original.SharedFields.ToArray(), new RuntimeInputUnitSchema(30, ordered.Kind, ordered.Fields.ToArray()), new RuntimeInputUnitSchema(10, continuous.Kind, continuous.Fields.ToArray())));
+            _schema.Seal();
+            _server = new RuntimeTickInputServerCoordinator(_schema);
+            using var registration = Register();
+            var group = unchecked((uint)suppliedGroup);
+            var result = Receive(Packet(1, 1, 1, 1, group, 0, 17, requiredFrontier: group == 30 ? 1UL : 0UL));
+            Assert.That(result, Is.EqualTo(accepted ? RuntimeTickInputReceiveResult.Accepted : RuntimeTickInputReceiveResult.Conflict));
+            Assert.That(registration.IsActive, Is.EqualTo(accepted));
+            if (accepted)
+            {
+                Assert.That(_executed, Is.EqualTo(new[] { (group, 17) }));
+                Assert.That(_acks.Count, Is.EqualTo(1));
+            }
+            else
+            {
+                Assert.That(_executed, Is.Empty);
+                Assert.That(_acks, Is.Empty);
+                Assert.That(_server.BindingCount, Is.Zero);
+            }
+        }
+
         [Test]
         public void DecoderRetirementStopsBeforeValidatorClockAndBinderCallbacks()
         {

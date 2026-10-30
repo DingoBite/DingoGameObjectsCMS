@@ -95,6 +95,82 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(rejected.Sequence, Is.EqualTo(1));
         }
 
+        [TestCase(0, 1, 106, 0, 2)]
+        [TestCase(1, 2, 105, 0, 2)]
+        [TestCase(2, 1, 105, 1, 0)]
+        [TestCase(1, 0, 106, 1, 0)]
+        [TestCase(1, 1, 106, 2, 0)]
+        [TestCase(2, 2, 105, 2, 0)]
+        public void ProofSelectionPreservesMissingFutureAndRejectedSuccessorBoundaries(int first, int second, int tick, int expectedThrough, int expectedSparse)
+        {
+            Submit();
+            var states = new[] { first, second };
+            for (var i = 0; i < states.Length; i++)
+            {
+                if (states[i] == 1)
+                    _pending[i].Processed();
+                else if (states[i] == 2)
+                    _pending[i].Reject(RuntimeCommandRejectCode.ValidationFailed);
+            }
+            _server.FlushCompletions();
+            using var capture = Prepare(1, (ulong)tick);
+            var proof = capture.Proofs.Proofs.Single();
+            Assert.That(proof.CoveredThrough, Is.EqualTo((ulong)expectedThrough));
+            Assert.That(proof.SparseStatuses.Select(value => value.Unit.Sequence), Is.EqualTo(expectedSparse == 0 ? Array.Empty<ulong>() : new[] { (ulong)expectedSparse }));
+            var statuses = expectedSparse == 0 ? Array.Empty<RuntimeTickInputUnitConsumption>() : new[] { states[expectedSparse - 1] == 2 ? RuntimeTickInputUnitConsumption.Rejected(_pending[expectedSparse - 1].Unit.Unit, RuntimeCommandRejectCode.ValidationFailed) : RuntimeTickInputUnitConsumption.Consumed(_pending[expectedSparse - 1].Assignment) };
+            var expected = new RuntimeTickInputConsumptionProof(Binding(), proof.Sample, proof.Boundary, (ulong)expectedThrough, statuses);
+            Assert.That(proof.ProofHash, Is.EqualTo(expected.ProofHash), "Prefix and sparse selection must retain the exact canonical proof identity.");
+            using var sample = Sample(capture.Proofs);
+            Success(capture.MarkCaptured(sample));
+            for (var i = 0; i < states.Length; i++)
+            {
+                var sequence = (ulong)i + 1;
+                Assert.That(_journal.TryGetFirstIncluded(new RuntimeTickInputUnitIdentity(Binding(), sequence), out _), Is.EqualTo(sequence <= (ulong)expectedThrough || sequence == (ulong)expectedSparse));
+            }
+        }
+
+        [Test]
+        public void LongSparseTailBecomesPrefixWithoutChangingEarlierFirstIncludedSamples()
+        {
+            for (var origin = 0; origin < 8; origin++)
+            {
+                var value = new RuntimeInputConsumptionTestCommand { Actor = 7, Motion = new RuntimeInputConsumptionTestMotion { Axes = origin, Look = 9 }, Transitions = new List<RuntimeInputConsumptionTestTransition> { new(RuntimeInputConsumptionTestTransitionKind.Press, origin, 100) } };
+                Assert.That(_box.Submit(value, 100, 0, _schema.GetConsumption(typeof(RuntimeInputConsumptionTestCommand)).Units).Accepted, Is.True);
+                var authority = new RuntimeCommandAuthority(37, true, generation => generation == 1, 1, target => target.Equals(Binding().Actor));
+                Assert.That(_server.Receive(_box.BuildPacket(0.1).Packet, authority, 0, ack => Assert.That(_box.ReceiveOwnershipAck(ack), Is.True), _ => { }, () => true), Is.EqualTo(RuntimeTickInputReceiveResult.Accepted));
+            }
+            Assert.That(_pending.Count, Is.EqualTo(16));
+            foreach (var pending in _pending)
+            {
+                if (pending.Unit.Unit.Sequence != 6)
+                    pending.Processed();
+            }
+            _server.FlushCompletions();
+            using (var first = Prepare(1, 106))
+            {
+                var proof = first.Proofs.Proofs.Single();
+                Assert.That(proof.CoveredThrough, Is.EqualTo(5UL));
+                Assert.That(proof.SparseStatuses.Select(value => value.Unit.Sequence), Is.EqualTo(Enumerable.Range(7, 10).Select(value => (ulong)value)));
+                using var sample = Sample(first.Proofs);
+                Success(first.MarkCaptured(sample));
+            }
+            _pending.Single(value => value.Unit.Unit.Sequence == 6).Processed();
+            _server.FlushCompletions();
+            using (var second = Prepare(2, 106))
+            {
+                var proof = second.Proofs.Proofs.Single();
+                Assert.That(proof.CoveredThrough, Is.EqualTo(16UL));
+                Assert.That(proof.SparseStatuses, Is.Empty);
+                using var sample = Sample(second.Proofs);
+                Success(second.MarkCaptured(sample));
+            }
+            for (ulong sequence = 1; sequence <= 16; sequence++)
+            {
+                Assert.That(_journal.TryGetFirstIncluded(new RuntimeTickInputUnitIdentity(Binding(), sequence), out var first), Is.True);
+                Assert.That(first.Sequence, Is.EqualTo(sequence == 6 ? 2UL : 1UL));
+            }
+        }
+
         [Test]
         public void FinalReceiptBeforeAssignedTickCompletionCannotProducePhysicalCoverage()
         {

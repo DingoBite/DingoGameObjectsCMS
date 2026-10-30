@@ -19,6 +19,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         public readonly uint ComponentTypeId;
         public abstract Type ComponentRuntimeType { get; }
         public abstract uint FieldCount { get; }
+        /// <summary>Exact numeric field membership; custom codecs declare it explicitly, without reflected fallback.</summary>
+        public virtual bool HasField(uint fieldId) => false;
+        /// <summary>Complete canonical numeric leaves for registration. Generated codecs initialize this metadata lazily.</summary>
+        public virtual RuntimeComponentFieldSchema FieldSchema => null;
         public virtual bool SupportsPreparedSchemaRestore => false;
         public virtual bool SupportsSchemaValueEstimate => false;
 

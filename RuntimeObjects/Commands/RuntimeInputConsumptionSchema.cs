@@ -3,8 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Replay;
-using Unity.Mathematics;
-using UnityEngine;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Commands
 {
@@ -161,50 +159,76 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
         }
     }
 
-    /// <summary>Cold registration validation using the same field discovery and codec metadata as canonical schemas.</summary>
+    /// <summary>Cold registration validation over the codec's frozen numeric schema; no CLR member discovery.</summary>
     public static class RuntimeInputConsumptionValidation
     {
         public static void Validate(RuntimeComponentPatchCodec codec, RuntimeInputConsumptionSchema consumption)
         {
-            var roots = RuntimePatchSerializableFieldDiscovery.Collect(codec.ComponentRuntimeType);
-            if (roots.Count != codec.FieldCount)
-                throw new ArgumentException("Input consumption requires complete canonical field metadata from its command codec.", nameof(codec));
-            var leaves = new List<RuntimeInputFieldPath>();
-            for (var i = 0; i < roots.Count; i++)
+            if (codec == null)
+                throw new ArgumentNullException(nameof(codec));
+            if (consumption == null)
+                throw new ArgumentNullException(nameof(consumption));
+            var schema = codec.FieldSchema;
+            if (schema == null || schema.ComponentRuntimeType != codec.ComponentRuntimeType || (uint)schema.RootFieldIds.Count != codec.FieldCount)
+                throw new ArgumentException("Input consumption requires a complete exact numeric field schema from its command codec.", nameof(codec));
+            for (var i = 0; i < schema.RootFieldIds.Count; i++)
             {
-                if (!codec.TryGetFieldInfo((uint)i, out var field) || field == null || !field.Equals(roots[i]))
-                    throw new ArgumentException("Input consumption requires canonical field metadata from its command codec.", nameof(codec));
-                CollectLeaves(field.FieldType, new[] { (uint)i }, leaves);
+                // Command field paths retain the existing dense canonical root ordinals.
+                if (schema.RootFieldIds[i] != (uint)i || !codec.HasField(schema.RootFieldIds[i]))
+                    throw new ArgumentException("Input consumption requires the command's complete canonical root field identities.", nameof(codec));
             }
-            var selected = consumption.SharedFields.Concat(consumption.Units.SelectMany(value => value.Fields)).ToArray();
-            foreach (var path in selected)
+            ValidateSelections(consumption.SharedFields, schema.LeafPaths, nameof(consumption));
+            for (var i = 0; i < consumption.Units.Count; i++)
             {
-                if (!leaves.Any(leaf => Covers(path, leaf)))
-                    throw new ArgumentException("Input consumption selects a path outside its command's exact serialized schema.", nameof(consumption));
+                ValidateSelections(consumption.Units[i].Fields, schema.LeafPaths, nameof(consumption));
             }
-            foreach (var leaf in leaves)
+            for (var i = 0; i < schema.LeafPaths.Count; i++)
             {
-                if (!selected.Any(path => Covers(path, leaf)))
+                var leaf = schema.LeafPaths[i];
+                var covered = HasCoveringField(consumption.SharedFields, leaf);
+                for (var unit = 0; !covered && unit < consumption.Units.Count; unit++)
+                {
+                    covered = HasCoveringField(consumption.Units[unit].Fields, leaf);
+                }
+                if (!covered)
                     throw new ArgumentException("Input consumption must cover every serialized command field with shared or executable semantics.", nameof(consumption));
             }
         }
 
-        private static bool Covers(RuntimeInputFieldPath path, RuntimeInputFieldPath leaf) => path.Segments.Count <= leaf.Segments.Count && RuntimeInputFieldPath.Overlaps(path, leaf);
-
-        private static void CollectLeaves(Type type, uint[] path, List<RuntimeInputFieldPath> leaves)
+        private static void ValidateSelections(IReadOnlyList<RuntimeInputFieldPath> fields, IReadOnlyList<IReadOnlyList<uint>> leaves, string parameterName)
         {
-            if (!type.IsValueType || type.IsPrimitive || type.IsEnum || type == typeof(int2) || type == typeof(float2) || type == typeof(Vector2Int) || type == typeof(RuntimeInstance) || type == typeof(Hash128))
+            for (var field = 0; field < fields.Count; field++)
             {
-                leaves.Add(new RuntimeInputFieldPath(path));
-                return;
+                var known = false;
+                for (var leaf = 0; !known && leaf < leaves.Count; leaf++)
+                {
+                    known = Covers(fields[field].Segments, leaves[leaf]);
+                }
+                if (!known)
+                    throw new ArgumentException("Input consumption selects a path outside its command's exact serialized schema.", parameterName);
             }
-            var fields = RuntimePatchSerializableFieldDiscovery.Collect(type);
-            if (fields.Count == 0)
-                throw new ArgumentException("An input value struct requires its complete serialized field schema.", nameof(type));
-            for (var i = 0; i < fields.Count; i++)
+        }
+
+        private static bool HasCoveringField(IReadOnlyList<RuntimeInputFieldPath> fields, IReadOnlyList<uint> leaf)
+        {
+            for (var field = 0; field < fields.Count; field++)
             {
-                CollectLeaves(fields[i].FieldType, path.Concat(new[] { (uint)i }).ToArray(), leaves);
+                if (Covers(fields[field].Segments, leaf))
+                    return true;
             }
+            return false;
+        }
+
+        private static bool Covers(IReadOnlyList<uint> path, IReadOnlyList<uint> leaf)
+        {
+            if (path.Count > leaf.Count)
+                return false;
+            for (var i = 0; i < path.Count; i++)
+            {
+                if (path[i] != leaf[i])
+                    return false;
+            }
+            return true;
         }
     }
 }

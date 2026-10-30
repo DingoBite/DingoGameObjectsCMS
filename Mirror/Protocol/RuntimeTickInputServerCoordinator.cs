@@ -353,7 +353,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                     }
                     if (descriptor.Unit.Sequence <= state.TerminalThrough)
                         continue;
-                    var group = registration.Consumption.Units.FirstOrDefault(value => value.UnitId == descriptor.GroupId);
+                    var group = FindUnitSchema(registration.Consumption, descriptor.GroupId);
                     if (group == null || group.Kind == RuntimeInputConsumptionKind.Continuous && wire.PreviousRequiredUnitSequence != 0 || group.Kind == RuntimeInputConsumptionKind.OrderedTransition && (wire.PreviousRequiredUnitSequence < state.RequiredDeliveredThrough || descriptor.Unit.Sequence < state.RequiredDeliveredThrough || descriptor.Unit.Sequence > packet.RequiredFrontier))
                         return Conflict(state);
                     if (group.Kind == RuntimeInputConsumptionKind.OrderedTransition && (state.RequiredSuccessors.TryGetValue(wire.PreviousRequiredUnitSequence, out var successor) && successor != descriptor.Unit.Sequence || additions.Any(value => value.Schema.Kind == RuntimeInputConsumptionKind.OrderedTransition && value.Wire.PreviousRequiredUnitSequence == wire.PreviousRequiredUnitSequence)))
@@ -877,6 +877,24 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             return conflict || staged.Values.Any(other => other.Identity.Sequence < origin.Identity.Sequence ? other.LastUnitSequence >= origin.FirstUnitSequence : origin.LastUnitSequence >= other.FirstUnitSequence);
         }
 
+        private static RuntimeInputUnitSchema FindUnitSchema(RuntimeInputConsumptionSchema consumption, uint groupId)
+        {
+            var low = 0;
+            var high = consumption.Units.Count - 1;
+            while (low <= high)
+            {
+                var middle = low + ((high - low) >> 1);
+                var candidate = consumption.Units[middle];
+                if (candidate.UnitId == groupId)
+                    return candidate;
+                if (candidate.UnitId < groupId)
+                    low = middle + 1;
+                else
+                    high = middle - 1;
+            }
+            return null;
+        }
+
         private static bool FitsRetention(RuntimeTickInputServerBinding state, int additionalUnits, int additionalOrigins, int additionalBytes) => state.Units.Count + additionalUnits <= state.Registration.Policy.MaximumRetainedUnits && state.Origins.Count + additionalOrigins <= state.Registration.Policy.MaximumRetainedOrigins && (long)state.RetainedBytes + additionalBytes <= state.Registration.Policy.MaximumRetainedBytes;
 
         private static void PruneOrigin(RuntimeTickInputServerBinding state, RuntimeTickInputServerOrigin origin)
@@ -966,7 +984,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             }
         }
 
-        private bool Current(RuntimeTickInputServerBinding state) => !_disposed && _bindings.TryGetValue(state.Registration.Binding, out var current) && ReferenceEquals(current, state) && state.Registration.IsActive && CallbackCurrent(state.Registration.Current) && _bindings.TryGetValue(state.Registration.Binding, out current) && ReferenceEquals(current, state) && state.Registration.IsActive;
+        // Only Register adds a state; Detach closes its registration before any external callback can observe removal.
+        // A registration never reactivates, so its existing active lifetime fences both sides of the owner callback.
+        private bool Current(RuntimeTickInputServerBinding state) => !_disposed && state.Registration.IsActive && CallbackCurrent(state.Registration.Current) && !_disposed && state.Registration.IsActive;
 
         private bool OwnsEntry(RuntimeTickInputServerBinding state, RuntimeTickInputServerUnit entry)
         {

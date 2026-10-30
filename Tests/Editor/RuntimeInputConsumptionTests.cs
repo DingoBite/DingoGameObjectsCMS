@@ -40,6 +40,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public class RuntimeInputConsumptionRegistryTestCodec : RuntimeCommandSchemaTestCodec
     {
         public RuntimeInputConsumptionRegistryTestCodec(uint id) : base(id) { }
+        public override bool HasField(uint fieldId) => fieldId < 2;
+        public override RuntimeComponentFieldSchema FieldSchema { get; } = RuntimeFieldSchemaTestMetadata.Create(typeof(RuntimeCommandSchemaTestCommand));
         public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
         {
             field = fieldId == 0 ? typeof(RuntimeCommandSchemaTestCommand).GetField(nameof(RuntimeCommandSchemaTestCommand.Target)) : fieldId == 1 ? typeof(RuntimeCommandSchemaTestCommand).GetField(nameof(RuntimeCommandSchemaTestCommand.Value)) : null;
@@ -47,12 +49,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
+    // Editor-only fixture setup owns discovery; runtime registration consumes only generated/value metadata.
     public class RuntimeInputConsumptionMetadataTestCodec<T> : RuntimeComponentPatchCodec<T> where T : GameRuntimeComponent, new()
     {
-        private readonly IReadOnlyList<FieldInfo> _fields = RuntimePatchSerializableFieldDiscovery.Collect(typeof(T));
-        public override uint FieldCount => (uint)_fields.Count;
+        public override RuntimeComponentFieldSchema FieldSchema { get; } = RuntimeFieldSchemaTestMetadata.Create(typeof(T));
+        public override uint FieldCount => (uint)FieldSchema.RootFieldIds.Count;
+        public override bool HasField(uint fieldId) => FieldSchema.RootFieldIds.Contains(fieldId);
         public RuntimeInputConsumptionMetadataTestCodec(uint id) : base(id) { }
-        public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field) { field = fieldId < _fields.Count ? _fields[(int)fieldId] : null; return field != null; }
+        public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field) => throw new AssertionException("Runtime input metadata validation must not request FieldInfo.");
         protected override T CloneTyped(T value) => throw new NotSupportedException("This fixture validates registration metadata only.");
         protected override void WriteCanonicalTyped(CanonicalPatchBinaryWriter writer, T value, RuntimePatchCodecContext context) => throw new NotSupportedException("This fixture validates registration metadata only.");
         protected override T ReadCanonicalTyped(CanonicalPatchBinaryReader reader, RuntimePatchCodecContext context) => throw new NotSupportedException("This fixture validates registration metadata only.");

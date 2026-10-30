@@ -247,6 +247,72 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         }
     }
 
+    /// <summary>Operation-local selection over private immutable frame rows. Outputs remain independent copied readonly lists.</summary>
+    public readonly struct RuntimeTemporalFrameResourceSelection
+    {
+        private readonly RuntimeTemporalCapturedComponent[] _values;
+        private readonly bool _ordered;
+
+        public RuntimeTemporalFrameResourceSelection(RuntimeTemporalCapturedComponent[] values, int objectCount)
+        {
+            _values = values;
+            _ordered = objectCount > 1;
+            for (var i = 1; _ordered && i < values.Length; i++)
+            {
+                if (CompareOwners(values[i - 1].Handle, values[i].Handle) <= 0)
+                    continue;
+                _ordered = false;
+                break;
+            }
+        }
+
+        public IReadOnlyList<RuntimeTemporalCapturedComponent> Select(RuntimeTemporalCapturedObject definition)
+        {
+            if (!_ordered)
+                return RuntimeTemporalFrameResourceComponents.Select(_values, definition);
+            var first = 0;
+            var end = _values.Length;
+            while (first < end)
+            {
+                var middle = first + (end - first) / 2;
+                if (CompareOwner(_values[middle].Handle, definition.Handle) < 0)
+                    first = middle + 1;
+                else
+                    end = middle;
+            }
+            var selected = new List<RuntimeTemporalCapturedComponent>();
+            for (var i = first; i < _values.Length && CompareOwner(_values[i].Handle, definition.Handle) == 0; i++)
+            {
+                selected.Add(_values[i]);
+            }
+            return selected.AsReadOnly();
+        }
+
+        private static int CompareOwners(RuntimeTemporalComponentHandle first, RuntimeTemporalComponentHandle second)
+        {
+            var result = first.Realm.CompareTo(second.Realm);
+            if (result == 0)
+                result = first.StoreId.CompareTo(second.StoreId);
+            if (result == 0)
+                result = first.Epoch.CompareTo(second.Epoch);
+            if (result == 0)
+                result = first.StoreGeneration.CompareTo(second.StoreGeneration);
+            return result == 0 ? first.ObjectId.CompareTo(second.ObjectId) : result;
+        }
+
+        private static int CompareOwner(RuntimeTemporalComponentHandle first, RuntimeTemporalObjectHandle second)
+        {
+            var result = first.Realm.CompareTo(second.Realm);
+            if (result == 0)
+                result = first.StoreId.CompareTo(second.StoreId);
+            if (result == 0)
+                result = first.Epoch.CompareTo(second.Epoch);
+            if (result == 0)
+                result = first.StoreGeneration.CompareTo(second.StoreGeneration);
+            return result == 0 ? first.ObjectId.CompareTo(second.ObjectId) : result;
+        }
+    }
+
     public static class RuntimeTemporalFrameResourceComponents
     {
         public static IReadOnlyList<RuntimeTemporalCapturedComponent> Select(RuntimeTemporalCapturedComponent[] values, RuntimeTemporalCapturedObject definition)

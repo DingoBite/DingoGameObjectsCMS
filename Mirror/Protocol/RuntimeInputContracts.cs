@@ -27,7 +27,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
             InputSequence = inputSequence;
             CommittedThrough = committedThrough;
             RejectCode = rejectCode;
-            Stores = stores == null ? Array.Empty<RuntimeInputStoreRevision>() : (RuntimeInputStoreRevision[])stores.Clone();
+            Stores = stores == null || stores.Length == 0 ? Array.Empty<RuntimeInputStoreRevision>() : (RuntimeInputStoreRevision[])stores.Clone();
         }
     }
 
@@ -71,7 +71,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (!IsPending)
                 return;
-            Stores = stores == null ? Array.Empty<RuntimeStore>() : (RuntimeStore[])stores.Clone();
+            Stores = stores == null || stores.Length == 0 ? Array.Empty<RuntimeStore>() : (RuntimeStore[])stores.Clone();
             State = RuntimeInputCompletionState.Processed;
             _owner.ScheduleCompletion();
         }

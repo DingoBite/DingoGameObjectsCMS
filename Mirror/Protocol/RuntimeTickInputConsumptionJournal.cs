@@ -176,11 +176,20 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 foreach (var binding in _bindings.Values)
                 {
                     var through = binding.CoveredThrough;
-                    while (through != ulong.MaxValue && binding.Facts.TryGetValue(through + 1, out var next) && Eligible(next.Consumption, boundary))
+                    List<RuntimeTickInputUnitConsumption> sparse = null;
+                    // Facts are ordered: after an absent or ineligible successor, later facts remain sparse.
+                    foreach (var pair in binding.Facts)
                     {
-                        through++;
+                        if (pair.Key <= through || !Eligible(pair.Value.Consumption, boundary))
+                            continue;
+                        if (through != ulong.MaxValue && pair.Key == through + 1)
+                            through++;
+                        else
+                        {
+                            sparse ??= new List<RuntimeTickInputUnitConsumption>();
+                            sparse.Add(pair.Value.Consumption);
+                        }
                     }
-                    var sparse = binding.Facts.Where(pair => pair.Key > through && Eligible(pair.Value.Consumption, boundary)).Select(pair => pair.Value.Consumption).ToArray();
                     proofs.Add(new RuntimeTickInputConsumptionProof(binding.Registration.Binding, sample, boundary, through, sparse));
                 }
                 _capture = new RuntimeTickInputProofCapture(this, new RuntimeCoherentSampleInputProofSet(sample, boundary, proofs), _revision, bytes);

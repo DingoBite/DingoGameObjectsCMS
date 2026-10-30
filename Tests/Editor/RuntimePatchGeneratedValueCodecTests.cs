@@ -113,6 +113,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public override uint FieldCount => 3;
 
         public RuntimePatchArrayObservationCodec() : base(9905) { }
+        public override bool HasField(uint fieldId) => fieldId < 3;
         public override bool TryGetFieldInfo(uint fieldId, out FieldInfo field)
         {
             var names = new[] { "Floats", "Integers", "Nested" };

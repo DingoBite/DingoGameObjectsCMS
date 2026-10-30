@@ -392,11 +392,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             var reserved = false;
             try
             {
+                var resourceSelection = new RuntimeTemporalFrameResourceSelection(values, objects.Length);
                 for (var i = 0; i < objects.Length; i++)
                 {
                     if (!objects[i].IsPresent)
                         continue;
-                    var resource = _objects[i].LifecycleOwner.Retain(objects[i], RuntimeTemporalFrameResourceComponents.Select(values, objects[i]));
+                    var resource = _objects[i].LifecycleOwner.Retain(objects[i], resourceSelection.Select(objects[i]));
                     if (resource != null)
                         resources.Add(resource);
                     result = ValidateCurrent();
@@ -451,10 +452,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 }
                 if (row.IsPresent)
                 {
-                    for (var parent = 0; parent < objects.Length; parent++)
+                    if (row.ParentId >= 0)
                     {
-                        if (ReferenceEquals(_objects[parent].Selection, binding.Selection) && objects[parent].Handle.ObjectId == row.ParentId && !objects[parent].IsPresent)
-                            return RuntimeTemporalHistoryResult.IncompleteState;
+                        for (var parent = 0; parent < objects.Length; parent++)
+                        {
+                            if (ReferenceEquals(_objects[parent].Selection, binding.Selection) && objects[parent].Handle.ObjectId == row.ParentId && !objects[parent].IsPresent)
+                                return RuntimeTemporalHistoryResult.IncompleteState;
+                        }
                     }
                     continue;
                 }

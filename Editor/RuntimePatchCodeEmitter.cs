@@ -79,6 +79,283 @@ namespace DingoGameObjectsCMS.Editor
         }
     }
 
+    // Editor-only admission for readonly value construction. No IL inspection is emitted at runtime.
+    public static class RuntimePatchReadonlyStructConstruction
+    {
+        public static bool CanCopyIdentity(RuntimePatchGeneratedTypeDescriptor descriptor)
+        {
+            if (descriptor.Kind != RuntimePatchGeneratedValueKind.Struct)
+            {
+                return descriptor.Kind == RuntimePatchGeneratedValueKind.Boolean
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.Byte
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.SByte
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.Int16
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.UInt16
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.Int32
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.UInt32
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.Int64
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.UInt64
+                    || descriptor.Kind == RuntimePatchGeneratedValueKind.Enum;
+            }
+            if (!HasFullSchemaCoverage(descriptor))
+                return false;
+            if (descriptor.Members.Any(member => member.Field.IsInitOnly) && !TryGetConstructor(descriptor, out _))
+                return false;
+            foreach (var member in descriptor.Members)
+            {
+                if (!CanCopyIdentity(member.ValueType))
+                    return false;
+            }
+            return true;
+        }
+
+        public static bool TryGetConstructor(RuntimePatchGeneratedTypeDescriptor descriptor, out int[] constructorMembers)
+        {
+            constructorMembers = null;
+            if (!HasFullSchemaCoverage(descriptor))
+                return false;
+            try
+            {
+                foreach (var constructor in descriptor.RuntimeType.GetConstructors(BindingFlags.Public | BindingFlags.Instance).OrderBy(value => value.MetadataToken))
+                {
+                    if (TryAnalyzeConstructor(descriptor, constructor, out constructorMembers))
+                        return true;
+                }
+            }
+            catch (NotSupportedException)
+            {
+                // Some reflection providers expose no inspectable constructor metadata.
+            }
+            catch (InvalidOperationException)
+            {
+                // The caller reports unsupported readonly construction when no body can be proven.
+            }
+            return false;
+        }
+
+        public static int[] RequireConstructor(RuntimePatchGeneratedTypeDescriptor descriptor)
+        {
+            if (TryGetConstructor(descriptor, out var constructorMembers))
+                return constructorMembers;
+            throw new InvalidOperationException($"Readonly runtime patch value type '{descriptor.RuntimeType.FullName}' requires a public constructor that directly assigns every declared instance field from a matching parameter without additional state or computation.");
+        }
+
+        public static bool TryAnalyzeConstructor(RuntimePatchGeneratedTypeDescriptor descriptor, ConstructorInfo constructor, out int[] constructorMembers)
+        {
+            constructorMembers = null;
+            if (!HasFullSchemaCoverage(descriptor) || constructor == null || !constructor.IsPublic
+                || constructor.IsStatic || constructor.DeclaringType != descriptor.RuntimeType
+                || constructor.ContainsGenericParameters || constructor.IsDefined(typeof(ObsoleteAttribute), false)
+                || (constructor.CallingConvention & CallingConventions.VarArgs) != 0)
+                return false;
+            try
+            {
+                var flags = constructor.GetMethodImplementationFlags();
+                if ((flags & MethodImplAttributes.CodeTypeMask) != MethodImplAttributes.IL
+                    || (flags & MethodImplAttributes.ManagedMask) != MethodImplAttributes.Managed
+                    || (flags & (MethodImplAttributes.InternalCall | MethodImplAttributes.Synchronized | MethodImplAttributes.ForwardRef)) != 0)
+                    return false;
+                var parameters = constructor.GetParameters();
+                if (parameters.Length != descriptor.Members.Count)
+                    return false;
+                foreach (var parameter in parameters)
+                {
+                    if (parameter.ParameterType.IsByRef || parameter.ParameterType.IsPointer || parameter.IsOut)
+                        return false;
+                }
+                var body = constructor.GetMethodBody();
+                if (body == null || body.LocalVariables.Count != 0 || body.ExceptionHandlingClauses.Count != 0)
+                    return false;
+                var il = body.GetILAsByteArray();
+                if (il == null || il.Length == 0)
+                    return false;
+                var mapping = new int[parameters.Length];
+                for (var index = 0; index < mapping.Length; index++)
+                {
+                    mapping[index] = -1;
+                }
+                var assigned = new bool[descriptor.Members.Count];
+                var position = 0;
+                var assignments = 0;
+                while (true)
+                {
+                    SkipNops(il, ref position);
+                    if (position >= il.Length)
+                        return false;
+                    if (il[position] == 0x2a) // ret
+                    {
+                        position++;
+                        SkipNops(il, ref position);
+                        if (position != il.Length || assignments != descriptor.Members.Count)
+                            return false;
+                        constructorMembers = mapping;
+                        return true;
+                    }
+                    if (!TryReadArgument(il, ref position, out var receiver) || receiver != 0
+                        || !TryReadArgument(il, ref position, out var argument)
+                        || argument <= 0 || argument > parameters.Length)
+                        return false;
+                    SkipNops(il, ref position);
+                    if (position >= il.Length || il[position++] != 0x7d || il.Length - position < sizeof(int)) // stfld
+                        return false;
+                    var token = il[position] | il[position + 1] << 8 | il[position + 2] << 16 | il[position + 3] << 24;
+                    position += sizeof(int);
+                    var field = TryResolveField(constructor.Module, token);
+                    var memberIndex = FindMember(descriptor, field);
+                    if (memberIndex < 0 || assigned[memberIndex] || mapping[argument - 1] != -1
+                        || field.FieldType != parameters[argument - 1].ParameterType)
+                        return false;
+                    assigned[memberIndex] = true;
+                    mapping[argument - 1] = memberIndex;
+                    assignments++;
+                }
+            }
+            catch (NotSupportedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        private static bool HasFullSchemaCoverage(RuntimePatchGeneratedTypeDescriptor descriptor)
+        {
+            if (descriptor == null || descriptor.Kind != RuntimePatchGeneratedValueKind.Struct)
+                return false;
+            var type = descriptor.RuntimeType;
+            if (type == null || !type.IsValueType || !type.IsVisible || type.IsGenericType || type.ContainsGenericParameters || type.IsExplicitLayout)
+                return false;
+            try
+            {
+                // Even a beforefieldinit constructor can introduce observable initialization through new T(...).
+                if (type.TypeInitializer != null || descriptor.Members.Count == 0)
+                    return false;
+                var fields = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                if (fields.Length != descriptor.Members.Count)
+                    return false;
+                foreach (var field in fields)
+                {
+                    if (!field.IsPublic || field.GetRequiredCustomModifiers().Length != 0
+                        || field.GetOptionalCustomModifiers().Length != 0 || FindMember(descriptor, field) < 0)
+                        return false;
+                }
+                return true;
+            }
+            catch (NotSupportedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        private static int FindMember(RuntimePatchGeneratedTypeDescriptor descriptor, FieldInfo field)
+        {
+            if (field == null || field.IsStatic || field.DeclaringType != descriptor.RuntimeType)
+                return -1;
+            for (var index = 0; index < descriptor.Members.Count; index++)
+            {
+                var candidate = descriptor.Members[index].Field;
+                if (candidate != null && candidate.Module == field.Module && candidate.MetadataToken == field.MetadataToken
+                    && candidate.DeclaringType == field.DeclaringType)
+                    return index;
+            }
+            return -1;
+        }
+
+        private static FieldInfo TryResolveField(Module module, int token)
+        {
+            try
+            {
+                // Generic structs are intentionally unsupported by this construction contract.
+                return module.ResolveField(token);
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
+            catch (BadImageFormatException)
+            {
+                return null;
+            }
+            catch (MissingFieldException)
+            {
+                return null;
+            }
+        }
+
+        private static void SkipNops(byte[] il, ref int position)
+        {
+            while (position < il.Length && il[position] == 0x00)
+            {
+                position++;
+            }
+        }
+
+        private static bool TryReadArgument(byte[] il, ref int position, out int argument)
+        {
+            argument = -1;
+            SkipNops(il, ref position);
+            if (position >= il.Length)
+                return false;
+            var code = il[position++];
+            if (code >= 0x02 && code <= 0x05) // ldarg.0 .. ldarg.3
+            {
+                argument = code - 0x02;
+                return true;
+            }
+            if (code == 0x0e && position < il.Length) // ldarg.s
+            {
+                argument = il[position++];
+                return true;
+            }
+            if (code == 0xfe && il.Length - position >= 3 && il[position++] == 0x09) // ldarg
+            {
+                argument = il[position] | il[position + 1] << 8;
+                position += 2;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>Canonical numeric leaves shared by generated field metadata and Editor Input declarations.</summary>
+    public static class RuntimePatchNumericFieldPaths
+    {
+        public static IEnumerable<uint[]> Collect(RuntimePatchGeneratedComponentDescriptor component)
+        {
+            if (component == null)
+                throw new ArgumentNullException(nameof(component));
+            foreach (var field in component.Fields)
+            {
+                foreach (var path in Collect(field.ValueType, new[] { (uint)field.Schema.FieldId }))
+                {
+                    yield return path;
+                }
+            }
+        }
+
+        private static IEnumerable<uint[]> Collect(RuntimePatchGeneratedTypeDescriptor value, uint[] path)
+        {
+            if (value.Kind != RuntimePatchGeneratedValueKind.Struct)
+            {
+                yield return path;
+                yield break;
+            }
+            for (var index = 0; index < value.Members.Count; index++)
+            {
+                foreach (var leaf in Collect(value.Members[index].ValueType, path.Concat(new[] { (uint)index }).ToArray()))
+                {
+                    yield return leaf;
+                }
+            }
+        }
+    }
+
     public static class RuntimePatchCodeEmitter
     {
         public static string Generate(
@@ -214,18 +491,12 @@ namespace DingoGameObjectsCMS.Editor
             if (component?.Schema == null || component.RuntimeType == null)
                 throw new InvalidOperationException("Generated runtime patch component descriptor is incomplete.");
             codecClassName = RuntimeGeneratedCodeNames.RequireIdentifier(codecClassName, nameof(codecClassName));
-            var componentType = TypeName(component.RuntimeType);
-            builder.Open($"public class {codecClassName} : RuntimeComponentPatchCodec<{componentType}>");
-            var boxedFields = new HashSet<FieldInfo>();
             foreach (var field in component.Fields)
             {
-                CollectBoxedStructFields(field.ValueType, boxedFields);
+                ValidateReadonlyConstructors(field.ValueType);
             }
-            foreach (var field in boxedFields.OrderBy(value => value.DeclaringType.FullName, StringComparer.Ordinal).ThenBy(value => value.Name, StringComparer.Ordinal))
-            {
-                var declaringType = TypeName(field.DeclaringType);
-                builder.Line($"private static readonly FieldInfo {BoxedMemberFieldName(field)} = typeof({declaringType}).GetField(nameof({declaringType}.{FieldAccess(field.Name)}));");
-            }
+            var componentType = TypeName(component.RuntimeType);
+            builder.Open($"public class {codecClassName} : RuntimeComponentPatchCodec<{componentType}>");
             for (var i = 0; i < component.Fields.Count; i++)
             {
                 var field = component.Fields[i];
@@ -235,6 +506,8 @@ namespace DingoGameObjectsCMS.Editor
                 builder.Line();
             builder.Open($"public {codecClassName}() : base({componentTypeId}u)");
             builder.Close();
+            builder.Line();
+            EmitNumericFieldSchema(builder, component, componentType);
             builder.Line();
             EmitFieldInfoLookup(builder, component, componentType);
             builder.Line();
@@ -271,6 +544,36 @@ namespace DingoGameObjectsCMS.Editor
                 builder.Line();
                 profile.Extensions[i].EmitComponentMembers(builder, component);
             }
+            builder.Close();
+        }
+
+        private static void EmitNumericFieldSchema(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedComponentDescriptor component, string componentType)
+        {
+            builder.Open("public override bool HasField(uint fieldId)");
+            if (component.Fields.Count == 0)
+                builder.Line("return false;");
+            else
+            {
+                builder.Open("switch (fieldId)");
+                foreach (var field in component.Fields)
+                {
+                    builder.Line($"case {FieldIdConstant(field)}:");
+                }
+                builder.Line("    return true;");
+                builder.Line("default:");
+                builder.Line("    return false;");
+                builder.Close();
+            }
+            builder.Close();
+            builder.Line();
+            builder.Line("public override RuntimeComponentFieldSchema FieldSchema => NumericFieldSchemaHolder.Value;");
+            builder.Line();
+            builder.Open("public static class NumericFieldSchemaHolder");
+            var leaves = RuntimePatchNumericFieldPaths.Collect(component).Select(path => $", new uint[] {{ {string.Join(", ", path.Select(segment => segment + "u"))} }}");
+            builder.Line($"public static readonly RuntimeComponentFieldSchema Value = new RuntimeComponentFieldSchema(typeof({componentType}){string.Concat(leaves)});");
+            // An explicit constructor prevents beforefieldinit from allocating paths during unrelated codec use.
+            builder.Open("static NumericFieldSchemaHolder()");
+            builder.Close();
             builder.Close();
         }
 
@@ -683,19 +986,25 @@ namespace DingoGameObjectsCMS.Editor
         {
             if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
             {
+                if (RuntimePatchReadonlyStructConstruction.CanCopyIdentity(descriptor))
+                {
+                    builder.Line($"{target} = {source};");
+                    return;
+                }
                 if (descriptor.Members.Any(member => member.Field.IsInitOnly))
                 {
-                    var boxIndex = temporaryIndex++;
-                    builder.Line($"object boxed{boxIndex} = default({TypeName(descriptor.RuntimeType)});");
-                    foreach (var member in descriptor.Members)
+                    var constructorMembers = RuntimePatchReadonlyStructConstruction.RequireConstructor(descriptor);
+                    var memberValues = new string[descriptor.Members.Count];
+                    for (var memberIndex = 0; memberIndex < descriptor.Members.Count; memberIndex++)
                     {
-                        var memberIndex = temporaryIndex++;
-                        var value = $"member{memberIndex}";
+                        var member = descriptor.Members[memberIndex];
+                        var value = $"member{temporaryIndex++}";
+                        memberValues[memberIndex] = value;
                         builder.Line($"var {value} = default({TypeName(member.ValueType.RuntimeType)});");
                         EmitRemapAssignments(builder, member.ValueType, value, $"{source}.{FieldAccess(member.Field.Name)}", ref temporaryIndex);
-                        builder.Line($"{BoxedMemberFieldName(member.Field)}.SetValue(boxed{boxIndex}, {value});");
                     }
-                    builder.Line($"{target} = ({TypeName(descriptor.RuntimeType)})boxed{boxIndex};");
+                    var arguments = constructorMembers.Select(memberIndex => memberValues[memberIndex]);
+                    builder.Line($"{target} = new {TypeName(descriptor.RuntimeType)}({string.Join(", ", arguments)});");
                     return;
                 }
                 foreach (var member in descriptor.Members)
@@ -782,17 +1091,18 @@ namespace DingoGameObjectsCMS.Editor
             {
                 if (descriptor.Members.Any(member => member.Field.IsInitOnly))
                 {
-                    var boxIndex = temporaryIndex++;
-                    builder.Line($"object boxed{boxIndex} = default({TypeName(descriptor.RuntimeType)});");
-                    foreach (var member in descriptor.Members)
+                    var constructorMembers = RuntimePatchReadonlyStructConstruction.RequireConstructor(descriptor);
+                    var memberValues = new string[descriptor.Members.Count];
+                    for (var memberIndex = 0; memberIndex < descriptor.Members.Count; memberIndex++)
                     {
-                        var memberIndex = temporaryIndex++;
-                        var value = $"member{memberIndex}";
+                        var member = descriptor.Members[memberIndex];
+                        var value = $"member{temporaryIndex++}";
+                        memberValues[memberIndex] = value;
                         builder.Line($"var {value} = default({TypeName(member.ValueType.RuntimeType)});");
                         EmitReadAssignments(builder, member.ValueType, value, ref temporaryIndex);
-                        builder.Line($"{BoxedMemberFieldName(member.Field)}.SetValue(boxed{boxIndex}, {value});");
                     }
-                    builder.Line($"{target} = ({TypeName(descriptor.RuntimeType)})boxed{boxIndex};");
+                    var arguments = constructorMembers.Select(memberIndex => memberValues[memberIndex]);
+                    builder.Line($"{target} = new {TypeName(descriptor.RuntimeType)}({string.Join(", ", arguments)});");
                     return;
                 }
                 for (var i = 0; i < descriptor.Members.Count; i++)
@@ -833,19 +1143,25 @@ namespace DingoGameObjectsCMS.Editor
         {
             if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
             {
+                if (RuntimePatchReadonlyStructConstruction.CanCopyIdentity(descriptor))
+                {
+                    builder.Line($"{target} = {source};");
+                    return;
+                }
                 if (descriptor.Members.Any(member => member.Field.IsInitOnly))
                 {
-                    var boxIndex = temporaryIndex++;
-                    builder.Line($"object boxed{boxIndex} = default({TypeName(descriptor.RuntimeType)});");
-                    foreach (var member in descriptor.Members)
+                    var constructorMembers = RuntimePatchReadonlyStructConstruction.RequireConstructor(descriptor);
+                    var memberValues = new string[descriptor.Members.Count];
+                    for (var memberIndex = 0; memberIndex < descriptor.Members.Count; memberIndex++)
                     {
-                        var memberIndex = temporaryIndex++;
-                        var value = $"member{memberIndex}";
+                        var member = descriptor.Members[memberIndex];
+                        var value = $"member{temporaryIndex++}";
+                        memberValues[memberIndex] = value;
                         builder.Line($"var {value} = default({TypeName(member.ValueType.RuntimeType)});");
                         EmitCloneAssignments(builder, member.ValueType, value, $"{source}.{FieldAccess(member.Field.Name)}", ref temporaryIndex);
-                        builder.Line($"{BoxedMemberFieldName(member.Field)}.SetValue(boxed{boxIndex}, {value});");
                     }
-                    builder.Line($"{target} = ({TypeName(descriptor.RuntimeType)})boxed{boxIndex};");
+                    var arguments = constructorMembers.Select(memberIndex => memberValues[memberIndex]);
+                    builder.Line($"{target} = new {TypeName(descriptor.RuntimeType)}({string.Join(", ", arguments)});");
                     return;
                 }
                 for (var i = 0; i < descriptor.Members.Count; i++)
@@ -1209,23 +1525,20 @@ namespace DingoGameObjectsCMS.Editor
             return "global::" + name.Replace('+', '.');
         }
 
-        private static void CollectBoxedStructFields(RuntimePatchGeneratedTypeDescriptor descriptor, HashSet<FieldInfo> fields)
+        private static void ValidateReadonlyConstructors(RuntimePatchGeneratedTypeDescriptor descriptor)
         {
             if (descriptor.Kind == RuntimePatchGeneratedValueKind.Struct)
             {
-                var requiresBox = descriptor.Members.Any(member => member.Field.IsInitOnly);
+                if (descriptor.Members.Any(member => member.Field.IsInitOnly))
+                    RuntimePatchReadonlyStructConstruction.RequireConstructor(descriptor);
                 foreach (var member in descriptor.Members)
                 {
-                    if (requiresBox)
-                        fields.Add(member.Field);
-                    CollectBoxedStructFields(member.ValueType, fields);
+                    ValidateReadonlyConstructors(member.ValueType);
                 }
             }
             if (descriptor.ElementType != null)
-                CollectBoxedStructFields(descriptor.ElementType, fields);
+                ValidateReadonlyConstructors(descriptor.ElementType);
         }
-
-        private static string BoxedMemberFieldName(FieldInfo field) => "BOXED_FIELD_" + Hash128.Compute(field.DeclaringType.AssemblyQualifiedName + ":" + field.Name);
 
         private static string CodecClassName(RuntimePatchGeneratedComponentDescriptor component)
         {

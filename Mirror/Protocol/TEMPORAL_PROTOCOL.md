@@ -84,15 +84,31 @@ the exact generated command layout. Properties, calls, overlapping selections
 and missing serialized coverage are rejected during generation. Collections
 remain atomic path leaves. Existing codec support determines serializable types.
 Runtime registration also validates complete numeric paths and coverage against
-the codec's existing canonical field metadata. This is cold schema admission;
-it does not discover or bind gameplay owners through reflection.
+the codec's `RuntimeComponentFieldSchema`. Its direct `ComponentRuntimeType`
+must match the codec, its root count must equal `FieldCount`, and its root IDs
+must retain Input's dense `0..FieldCount-1` layout with every root accepted by
+`HasField`. Selected paths must cover every canonical leaf without overlapping
+or descending inside an atomic value. A fieldless command uses an empty schema.
+This cold admission does not call `RuntimePatchSerializableFieldDiscovery` or
+`TryGetFieldInfo`.
+
+The common Overrides-level schema owns immutable numeric leaf paths and derives
+sorted root IDs; it has no dependency on Commands. Generated `FieldSchema` uses
+one shared instance per codec type in a nested holder with an explicit static
+constructor, initialized on first metadata access. Codec construction and
+`HasField` do not initialize its path arrays. Generated network `HasField` is an
+exact ID switch and supports sparse IDs independently of Input's dense-root rule.
+Custom network codecs implement that membership contract; custom Input codecs
+also provide complete metadata, or a wrapper forwards both to its canonical
+codec. Missing support rejects the operation instead of discovering fields with
+reflection. Authoring JSON retains its separate `TryGetFieldInfo` path.
 
 The existing ledger assigns command IDs. Generated metadata assigns canonical
 unit IDs within the exact consumption catalog; neither is a handwritten gameplay
 constant. Consumption changes have a separate catalog hash. Adding consumption
 metadata does not change command payload, codec layout hash, ordinary command
 catalog or computed payload budget. Model references, executors and completion
-tokens remain outside serialized data. Plain profiles keep their prior output.
+tokens remain outside serialized data. Plain profiles keep their wire contract.
 
 ## Identities and immutable samples
 
@@ -203,6 +219,25 @@ unit; the trusted execution context identifies the only executable unit, kind,
 sender and server assignment. Repairing an edge cannot execute its continuous
 sibling again. The assignment function belongs to the live domain clock; client
 ticks do not authorize backdating or extra simulation steps.
+
+`RuntimeNetworkPatchCodecContext.ForActiveRealm` creates a fresh context for each
+call. Its server/client resolver delegates are shared, but each reference still
+looks up the current Store mapping, generation, epoch and required authoritative
+presence or client visibility. No Store, object or resolved reference is cached;
+custom context delegates retain their original behavior. These live contexts
+keep `SupportsIndependentCanonicalRemap` false. Sharing a resolver delegate does
+not turn a live mapping into a frozen one.
+
+The coordinator's private `Current(state)` uses the existing registration's
+active lifetime before and after the same owner callback, together with the
+coordinator disposal fences. Only `Register` inserts these private states, and
+detachment closes their registrations before an external callback can observe
+removal. A registration never becomes active again. A replacement with the same
+binding identity therefore cannot revive the old state. Public admission and
+registration lookups, completion ownership, exact unit identity and connection
+checks remain in place, including their checks after callbacks. This is an
+internal lifecycle invariant under serialized coordinator access, not a new
+thread-safety or cached-authorization guarantee.
 
 A newer continuous origin becomes the supersession anchor only after valid
 typed transfer and execution; rate/decode/validation or synchronous binder
@@ -718,6 +753,21 @@ round trip. They preserve exact canonical NaN and zero bits, strict UTF-8 string
 validation, collection bounds, null/order, readonly struct reconstruction and
 the canonical nested `RuntimeObjectPatch` path. Snapshot values are copied before
 this call and remain inaccessible to mutable custom callbacks.
+
+Readonly nested structs require an Editor-time proof of a complete public
+field-assignment constructor. Unsupported readonly values fail generation with
+their type name; boxed reconstruction is not available. Read, clone and remap
+prepare typed locals in canonical field/context order, then directly construct
+the value in constructor-parameter order. Clone preserves raw floating-point
+bits and deep collection ownership; remap preserves canonical normalization,
+validation and reference transformation on its owned copy. Whole-struct identity
+copy remains restricted to a fully represented integer/Boolean/enum graph whose
+readonly values also satisfy the constructor contract. Hidden state, field
+custom modifiers, static initialization, unsupported layouts and unavailable or
+calculating constructors cannot satisfy that contract. No IL analysis runs in
+Player. Authoring JSON field metadata reflection such as `TryGetFieldInfo` is
+separate; network validation and runtime Input admission use numeric metadata.
+The full generation guards are documented in the [Input schema contract](../../README.md#input).
 
 Custom codecs and subclasses use the original encode/decode fallback. Custom
 reference contexts also default to that fallback: independent mapping must be

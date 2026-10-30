@@ -423,11 +423,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                         return RuntimeTemporalHistoryResult.StaleOwner;
                     ownedBytes = checked(ownedBytes + estimate);
                 }
+                var resourceSelection = new RuntimeTemporalFrameResourceSelection(values, objects.Length);
                 for (var i = 0; i < objects.Length; i++)
                 {
                     if (!objects[i].IsPresent)
                         continue;
-                    var resource = _objects[i].LifecycleOwner.Retain(objects[i], RuntimeTemporalFrameResourceComponents.Select(values, objects[i]));
+                    var resource = _objects[i].LifecycleOwner.Retain(objects[i], resourceSelection.Select(objects[i]));
                     if (resource != null)
                         resources.Add(resource);
                     if (!IsCurrent())

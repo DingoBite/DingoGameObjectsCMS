@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
@@ -8,11 +9,13 @@ using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
 using NUnit.Framework;
+using Newtonsoft.Json;
 using Unity.Entities;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
 using Hash128 = UnityEngine.Hash128;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -514,6 +517,237 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_budget.RetainedBytes, Is.Zero);
             Assert.That(_budget.ActiveReadLeases, Is.Zero);
             Assert.That(_lifecycle.ActiveLeases, Is.Zero);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void ResourceSelectionPreservesExactRowsSnapshotsAndIndependentLists(bool ordered)
+        {
+            var owner = new object();
+            var first = new RuntimeTemporalComponentHandle(owner, 1, _store, 7, _typeId);
+            var absent = new RuntimeTemporalComponentHandle(owner, 2, _store, 7, _unselectedType);
+            var other = new RuntimeTemporalComponentHandle(owner, 3, _store, 9, _typeId);
+            var snapshot = new RuntimeComponentValueSnapshot(_registry, Value(11));
+            var rows = new[] { new RuntimeTemporalCapturedComponent(first, snapshot, 1), RuntimeTemporalCapturedComponent.Absent(absent), new RuntimeTemporalCapturedComponent(other, new RuntimeComponentValueSnapshot(_registry, Value(22)), 1) };
+            if (!ordered)
+            {
+                var middle = rows[1];
+                rows[1] = rows[2];
+                rows[2] = middle;
+            }
+            var definition = RuntimeTemporalCapturedObject.Absent(new RuntimeTemporalObjectHandle(owner, 1, _store, 7));
+            var selection = new RuntimeTemporalFrameResourceSelection(rows, 2);
+            var expected = RuntimeTemporalFrameResourceComponents.Select(rows, definition);
+            var actual = selection.Select(definition);
+            Assert.That(actual.Count, Is.EqualTo(expected.Count));
+            for (var i = 0; i < expected.Count; i++)
+            {
+                Assert.That(actual[i].Handle, Is.EqualTo(expected[i].Handle));
+                Assert.That(actual[i].Values, Is.SameAs(expected[i].Values));
+            }
+            Assert.That(selection.Select(definition), Is.Not.SameAs(actual));
+            Assert.That(selection.Select(RuntimeTemporalCapturedObject.Absent(new RuntimeTemporalObjectHandle(owner, 2, _store, 9))).Count, Is.EqualTo(1));
+            Assert.That(selection.Select(RuntimeTemporalCapturedObject.Absent(new RuntimeTemporalObjectHandle(owner, 3, _store, 999))).Count, Is.Zero);
+            actual[0].Values.Copy<RuntimeSnapshotFixture_GRC>().Count = 999;
+            Assert.That(actual[0].Values.Copy<RuntimeSnapshotFixture_GRC>().Count, Is.EqualTo(11));
+            Assert.That(actual[1].IsPresent, Is.False);
+        }
+
+        [Test]
+        public void CaptureResourceCallbacksKeepEnrolmentOrderAndStablePrivateSnapshotLists()
+        {
+            CreateHistory(false, 3);
+            var second = _store.Create();
+            second.AddOrReplaceById(_typeId, Value(20));
+            _store.FlushToQuiescence();
+            Success(_history.TryEnrol<RuntimeSnapshotFixture_GRC>(_store, second.InstanceId, out _));
+            Success(_history.TryOwnObject(_store, second.InstanceId, _lifecycle, out _));
+            Success(_history.TryOwnObject(_store, _live.InstanceId, _lifecycle, out _));
+            var callbackObjects = new List<long>();
+            var callbackValues = new List<IReadOnlyList<RuntimeTemporalCapturedComponent>>();
+            _lifecycle.OnRetain = (definition, values) =>
+            {
+                callbackObjects.Add(definition.Handle.ObjectId);
+                callbackValues.Add(values);
+                Assert.That(_history.CaptureCompleted(99, out _), Is.EqualTo(RuntimeTemporalHistoryResult.Busy));
+            };
+            Success(_history.CaptureCompleted(7, out var capture));
+            Assert.That(callbackObjects, Is.EqualTo(new[] { second.InstanceId, _live.InstanceId }));
+            Success(_history.TryRead(capture, out var source));
+            Own(source);
+            Assert.That(callbackValues[0].Count, Is.EqualTo(1));
+            Assert.That(callbackValues[1].Count, Is.EqualTo(1));
+            Assert.That(callbackValues[0], Is.Not.SameAs(callbackValues[1]));
+            for (var i = 0; i < source.ComponentCount; i++)
+            {
+                var row = source.ComponentAt(i);
+                var callback = row.Handle.ObjectId == second.InstanceId ? callbackValues[0] : callbackValues[1];
+                Assert.That(callback[0].Values, Is.SameAs(row.Values));
+            }
+            _lifecycle.OnRetain = null;
+            second.TakeRW<RuntimeSnapshotFixture_GRC>().Count = 200;
+            _store.FlushToQuiescence();
+            Success(_history.CaptureCompleted(8, out _));
+            Assert.That(callbackValues[0][0].Values.Copy<RuntimeSnapshotFixture_GRC>().Count, Is.EqualTo(20));
+            Assert.That(callbackValues[1][0].Values.Copy<RuntimeSnapshotFixture_GRC>().Count, Is.EqualTo(10));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void ResourceCallbackSelectedMutationStillReleasesRejectedFrameLeases(bool historyCapture)
+        {
+            var state = CreateState(true);
+            var active = _lifecycle.ActiveLeases;
+            _lifecycle.OnRetain = (_, _) =>
+            {
+                _lifecycle.OnRetain = null;
+                _live.TakeRW<RuntimeSnapshotFixture_GRC>().Count = 99;
+            };
+            if (historyCapture)
+                Assert.That(_history.CaptureCompleted(9, out _), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+            else
+            {
+                Success(state.BeginPrediction(state.Confirmed, 13, out var workspace));
+                using (workspace)
+                {
+                    Success(workspace.Set(_component, Value(70)));
+                    Assert.That(workspace.Seal(out _), Is.EqualTo(RuntimeTemporalHistoryResult.StaleBinding));
+                }
+            }
+            Assert.That(_lifecycle.ActiveLeases, Is.EqualTo(active));
+        }
+
+        [Test, Explicit("Supplementary Editor reference/range resource selection measurements; no wall-time or allocation gate."), Timeout(120000)]
+        public void ResourceSelectionReferenceComparison()
+        {
+            const int warmupIterations = 3;
+            const int measuredIterations = 15;
+            var scenarios = new List<object>();
+            var sizes = new[] { 1, 32, 256, 1024 };
+            foreach (var objectCount in sizes)
+            {
+                foreach (var sorted in new[] { true, false })
+                {
+                    var owner = new object();
+                    var definitions = new RuntimeTemporalCapturedObject[objectCount];
+                    var rows = new RuntimeTemporalCapturedComponent[objectCount * 2];
+                    for (var i = 0; i < objectCount; i++)
+                    {
+                        var objectId = i + 7;
+                        definitions[i] = RuntimeTemporalCapturedObject.Absent(new RuntimeTemporalObjectHandle(owner, (ulong)(i + 1), _store, objectId));
+                        var present = new RuntimeTemporalComponentHandle(owner, (ulong)(i * 2 + 1), _store, objectId, _typeId);
+                        var absent = new RuntimeTemporalComponentHandle(owner, (ulong)(i * 2 + 2), _store, objectId, _unselectedType);
+                        rows[i * 2] = new RuntimeTemporalCapturedComponent(present, new RuntimeComponentValueSnapshot(_registry, Value(i + 11)), 1);
+                        rows[i * 2 + 1] = RuntimeTemporalCapturedComponent.Absent(absent);
+                    }
+                    if (!sorted)
+                        Array.Reverse(rows);
+                    var referenceLists = new IReadOnlyList<RuntimeTemporalCapturedComponent>[objectCount];
+                    var rangeLists = new IReadOnlyList<RuntimeTemporalCapturedComponent>[objectCount];
+                    var referenceTicks = new long[measuredIterations];
+                    var rangeTicks = new long[measuredIterations];
+                    var referenceFirst = new bool[measuredIterations];
+                    for (var iteration = -warmupIterations; iteration < measuredIterations; iteration++)
+                    {
+                        var previousReference = referenceLists[0];
+                        var previousRange = rangeLists[0];
+                        var first = (iteration + warmupIterations) % 2 == 0;
+                        long reference;
+                        long range;
+                        if (first)
+                        {
+                            reference = MeasureResourceSelection(rows, definitions, referenceLists, false);
+                            range = MeasureResourceSelection(rows, definitions, rangeLists, true);
+                        }
+                        else
+                        {
+                            range = MeasureResourceSelection(rows, definitions, rangeLists, true);
+                            reference = MeasureResourceSelection(rows, definitions, referenceLists, false);
+                        }
+                        ValidateResourceSelection(definitions, referenceLists, rangeLists, previousReference, previousRange, sorted);
+                        if (iteration < 0)
+                            continue;
+                        referenceTicks[iteration] = reference;
+                        rangeTicks[iteration] = range;
+                        referenceFirst[iteration] = first;
+                    }
+                    scenarios.Add(new
+                    {
+                        Objects = objectCount,
+                        Components = rows.Length,
+                        RowOrder = sorted ? "owner-sorted; present then absent" : "reversed rows; absent then present per owner",
+                        SelectionPath = sorted && objectCount > 1 ? "range" : "full-scan fallback",
+                        ValidatedRowsPerSample = rows.Length,
+                        ReferenceFirst = referenceFirst,
+                        ReferenceElapsedTicks = referenceTicks,
+                        CandidateElapsedTicks = rangeTicks
+                    });
+                }
+            }
+            var report = new
+            {
+                SchemaVersion = 1,
+                Fixture = GetType().FullName + "." + nameof(ResourceSelectionReferenceComparison),
+                Status = "Passed",
+                RecordedUtc = DateTime.UtcNow.ToString("O"),
+                UnityVersion = Application.unityVersion,
+                RuntimeVersion = Environment.Version.ToString(),
+                OperatingSystem = Environment.OSVersion.ToString(),
+                ProcessorCount = Environment.ProcessorCount,
+                Is64BitProcess = Environment.Is64BitProcess,
+                StopwatchFrequency = Stopwatch.Frequency,
+                StopwatchIsHighResolution = Stopwatch.IsHighResolution,
+                TimeUnit = "Stopwatch ticks; milliseconds = ticks * 1000 / StopwatchFrequency",
+                WarmupIterations = warmupIterations,
+                MeasuredIterations = measuredIterations,
+                AllocationBytes = (long?)null,
+                Methodology = "Supplementary Editor microbenchmark on identical privately constructed rows. Reference calls the unchanged full-scan selector for every owner. Candidate includes selector construction/order inspection and every owner selection. Both materialize complete independent readonly lists. Source/snapshot/result-array construction, assertions, evidence and JSON are outside stamps. Order alternates per iteration. One-object rows use the original selector in both paths. No full capture, Player, network, native-memory, allocation-byte or FPS claim; no timing gate.",
+                Scenarios = scenarios
+            };
+            const string reportPath = "Temp/K2Performance257Phase4/phase6/resource-selection.json";
+            Directory.CreateDirectory(Path.GetDirectoryName(reportPath));
+            File.WriteAllText(reportPath, JsonConvert.SerializeObject(report, Formatting.Indented));
+            TestContext.WriteLine(Path.GetFullPath(reportPath));
+        }
+
+        private static long MeasureResourceSelection(RuntimeTemporalCapturedComponent[] rows, RuntimeTemporalCapturedObject[] definitions, IReadOnlyList<RuntimeTemporalCapturedComponent>[] output, bool range)
+        {
+            var start = Stopwatch.GetTimestamp();
+            if (range)
+            {
+                var selection = new RuntimeTemporalFrameResourceSelection(rows, definitions.Length);
+                for (var i = 0; i < definitions.Length; i++)
+                {
+                    output[i] = selection.Select(definitions[i]);
+                }
+            }
+            else
+            {
+                for (var i = 0; i < definitions.Length; i++)
+                {
+                    output[i] = RuntimeTemporalFrameResourceComponents.Select(rows, definitions[i]);
+                }
+            }
+            return Stopwatch.GetTimestamp() - start;
+        }
+
+        private static void ValidateResourceSelection(RuntimeTemporalCapturedObject[] definitions, IReadOnlyList<RuntimeTemporalCapturedComponent>[] reference, IReadOnlyList<RuntimeTemporalCapturedComponent>[] candidate, IReadOnlyList<RuntimeTemporalCapturedComponent> previousReference, IReadOnlyList<RuntimeTemporalCapturedComponent> previousCandidate, bool sorted)
+        {
+            var uniqueLists = new HashSet<object>();
+            for (var i = 0; i < definitions.Length; i++)
+            {
+                if (reference[i].Count != 2 || candidate[i].Count != 2 || !uniqueLists.Add(reference[i]) || !uniqueLists.Add(candidate[i]))
+                    Assert.Fail("Every selection must return its own complete list of two rows.");
+                for (var row = 0; row < 2; row++)
+                {
+                    var expected = reference[i][row];
+                    var actual = candidate[i][row];
+                    if (!expected.Handle.Equals(actual.Handle) || !ReferenceEquals(expected.Values, actual.Values) || expected.Incarnation != actual.Incarnation || expected.Handle.ObjectId != definitions[i].Handle.ObjectId || expected.IsPresent != (sorted ? row == 0 : row == 1))
+                        Assert.Fail("Range/fallback selection changed a handle, snapshot reference, incarnation, owner or absent-row order.");
+                }
+            }
+            if (ReferenceEquals(previousReference, reference[0]) || ReferenceEquals(previousCandidate, candidate[0]))
+                Assert.Fail("Repeated selections must return independent lists.");
         }
 
         private RuntimeTemporalState CreateState(bool whole, bool mixed = false)

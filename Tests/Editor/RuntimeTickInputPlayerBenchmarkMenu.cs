@@ -206,8 +206,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 SDK_ROOT + "/Tests/Runtime/RuntimeTickInputPerformanceWorkload.cs",
                 SDK_ROOT + "/Tests/Runtime/RuntimeTickInputPerformanceAllocations.cs",
                 SDK_ROOT + "/Tests/Runtime/RuntimeTickInputPerformanceFixtureTypes.cs",
-                SDK_ROOT + "/Tests/Runtime/Generated/RuntimeInputConsumptionFixtureGenerated.cs",
-                SDK_ROOT + "/Tests/Runtime/Generated/RuntimeInputConsumptionAtomFixtureGenerated.cs",
                 SDK_ROOT + "/Tests/Runtime/RuntimeTickInputPlayerBenchmarkRunner.cs",
                 SDK_ROOT + "/Tests/Editor/RuntimeInputConsumptionFixtureGenerator.cs",
                 SDK_ROOT + "/Tests/Editor/RuntimeTickInputPlayerBenchmarkMenu.cs",
