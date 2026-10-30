@@ -31,7 +31,11 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         public readonly RuntimeCoherentStreamIdentity Stream;
         public readonly ulong RequestId;
         public readonly RuntimeCoherentSampleRecoveryReason Reason;
-        public bool IsValid => Stream.IsValid && RequestId != 0 && Enum.IsDefined(typeof(RuntimeCoherentSampleRecoveryReason), Reason);
+        public bool IsValid => Stream.IsValid && RequestId != 0 && (Reason is RuntimeCoherentSampleRecoveryReason.MissingBase
+            or RuntimeCoherentSampleRecoveryReason.AssemblyExpired
+            or RuntimeCoherentSampleRecoveryReason.DependenciesExpired
+            or RuntimeCoherentSampleRecoveryReason.WindowExceeded
+            or RuntimeCoherentSampleRecoveryReason.NoProgress);
 
         public RuntimeCoherentSampleRecoveryRequest(RuntimeCoherentStreamIdentity stream, ulong requestId, RuntimeCoherentSampleRecoveryReason reason)
         {

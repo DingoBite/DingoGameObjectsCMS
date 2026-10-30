@@ -528,7 +528,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (_disposed)
                 return;
-            if (!Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason))
+            if (!RuntimeProtocolEnumValidation.IsDefined(reason))
                 throw new ArgumentOutOfRangeException(nameof(reason));
             _disposed = true;
             foreach (var entry in _emitted.Values)

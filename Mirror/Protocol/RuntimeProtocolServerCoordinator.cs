@@ -832,7 +832,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public bool ReceiveCoherentSampleRetired(int connectionId, RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason)
         {
-            return Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason) && TryGetCoherentSampleSender(connectionId, stream, out var sender) && RetireCoherentSampleStream(connectionId, stream, reason);
+            return RuntimeProtocolEnumValidation.IsDefined(reason) && TryGetCoherentSampleSender(connectionId, stream, out var sender) && RetireCoherentSampleStream(connectionId, stream, reason);
         }
 
         public bool ReceiveTickInputRetired(int connectionId, RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason)

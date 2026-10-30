@@ -265,7 +265,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         /// <summary>Retires only the authenticated sender's current exact binding; a client cannot establish its replacement.</summary>
         public bool RetireBinding(RuntimeTickInputBindingIdentity binding, int senderConnectionId, RuntimeTickInputBindingRetirementReason reason)
         {
-            if (_disposed || !Enum.IsDefined(typeof(RuntimeTickInputBindingRetirementReason), reason) || !_bindings.TryGetValue(binding, out var state) || !state.Registration.IsActive || state.Registration.SenderConnectionId != senderConnectionId)
+            if (_disposed || !RuntimeProtocolEnumValidation.IsDefined(reason) || !_bindings.TryGetValue(binding, out var state) || !state.Registration.IsActive || state.Registration.SenderConnectionId != senderConnectionId)
                 return false;
             Retire(state, reason);
             return true;
@@ -274,7 +274,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         /// <summary>Closes all matching cohort registrations and pending completions before the first retirement observer runs.</summary>
         public int RetireBindings(IReadOnlyList<RuntimeTickInputBindingIdentity> bindings, int senderConnectionId, RuntimeTickInputBindingRetirementReason reason)
         {
-            if (_disposed || bindings == null || !Enum.IsDefined(typeof(RuntimeTickInputBindingRetirementReason), reason))
+            if (_disposed || bindings == null || !RuntimeProtocolEnumValidation.IsDefined(reason))
                 return 0;
             var retired = new List<RuntimeTickInputServerBinding>();
             foreach (var binding in bindings)

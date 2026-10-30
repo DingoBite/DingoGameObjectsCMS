@@ -478,7 +478,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public bool ReceiveCommandResult(ulong sessionId, in RuntimeCommandResult result)
         {
-            if (_disposed || sessionId == 0 || sessionId != SessionId || !_initialPublicationComplete || !_pendingCommands.Contains(result.ClientSequence) || !Enum.IsDefined(typeof(RuntimeCommandRejectCode), result.RejectCode))
+            if (_disposed || sessionId == 0 || sessionId != SessionId || !_initialPublicationComplete || !_pendingCommands.Contains(result.ClientSequence) || !RuntimeProtocolEnumValidation.IsDefined(result.RejectCode))
                 return false;
             _pendingCommands.Remove(result.ClientSequence);
             CommandResultReceived?.Invoke(result);
@@ -663,7 +663,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public bool RetireTickInput(RuntimeTickInputBindingIdentity binding, RuntimeTickInputBindingRetirementReason reason, bool notifyPeer = true)
         {
-            if (_disposed || !Enum.IsDefined(typeof(RuntimeTickInputBindingRetirementReason), reason) || !_tickInputOutboxes.TryGetValue(binding, out var outbox) || outbox.IsRetired)
+            if (_disposed || !RuntimeProtocolEnumValidation.IsDefined(reason) || !_tickInputOutboxes.TryGetValue(binding, out var outbox) || outbox.IsRetired)
                 return false;
             _tickInputOutboxes.Remove(binding);
             outbox.PrepareRetirement();
@@ -764,7 +764,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public bool RetireCoherentSampleStream(RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason = RuntimeCoherentSampleRetirementReason.OwnerRetired, bool notifyPeer = true)
         {
-            if (!Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason) || !_coherentReceivers.TryGetValue(stream, out var registration))
+            if (!RuntimeProtocolEnumValidation.IsDefined(reason) || !_coherentReceivers.TryGetValue(stream, out var registration))
                 return false;
             var receiver = registration.Receiver;
             var sendNotice = notifyPeer && CanUseCoherentSamples() && stream.SessionId == SessionId;
@@ -874,7 +874,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
 
         public bool ReceiveCoherentSampleRetired(RuntimeCoherentStreamIdentity stream, RuntimeCoherentSampleRetirementReason reason)
         {
-            return !_disposed && stream.SessionId == SessionId && Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason) && RetireCoherentSampleStream(stream, reason, false);
+            return !_disposed && stream.SessionId == SessionId && RuntimeProtocolEnumValidation.IsDefined(reason) && RetireCoherentSampleStream(stream, reason, false);
         }
 
         private void OnCoherentDecoded(RuntimeCoherentSampleReceiver receiver, RuntimeCoherentDecodedProof proof)
@@ -956,7 +956,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             if (_disposed || _handshake.Manifest == null || sessionId != _handshake.Manifest.SessionId || _handshake.State != RuntimeSessionHandshakeState.Ready || !_pendingInputs.Contains(receipt.InputSequence))
                 return false;
-            if (receipt.InputSequence == 0 || receipt.CommittedThrough > _nextInputSequence || !Enum.IsDefined(typeof(RuntimeCommandRejectCode), receipt.RejectCode) || receipt.Stores == null || receipt.Stores.Length > RuntimeProtocol.MAX_INPUT_RECEIPT_STORES)
+            if (receipt.InputSequence == 0 || receipt.CommittedThrough > _nextInputSequence || !RuntimeProtocolEnumValidation.IsDefined(receipt.RejectCode) || receipt.Stores == null || receipt.Stores.Length > RuntimeProtocol.MAX_INPUT_RECEIPT_STORES)
                 return false;
             if (!receipt.Accepted && (receipt.CommittedThrough != 0 || receipt.Stores.Length != 0))
                 return false;

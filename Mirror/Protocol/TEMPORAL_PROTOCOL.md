@@ -7,6 +7,14 @@ and guarded head publication are available as SDK owners. Physics drivers and
 native restore belong to K3. Existing Diggers composition keeps its
 reliable input profile.
 
+Closed protocol enum values are checked through typed named-value predicates,
+without runtime enum metadata lookup or boxing. Successful command results include
+`None`; rejection-only predicates are not interchangeable with result validation.
+These guards retain their existing positions before pending-request removal and
+binding retirement. Adding a declared enum value also requires updating its typed
+predicate; Editor tests compare the entire byte domain against the declaration.
+Input consumption validates its own closed kind set in the core layer.
+
 ## Independent technical harness
 
 Run **DingoCMS → Technical Tests → Run Temporal Protocol Harness** in a stopped,

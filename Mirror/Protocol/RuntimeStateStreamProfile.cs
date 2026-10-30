@@ -47,9 +47,9 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
                 throw new ArgumentOutOfRangeException(nameof(codecSchemaVersion));
             if (!IsSha256(codecSchemaHash))
                 throw new ArgumentException("State stream codec schema hash must be lowercase SHA-256 hex.", nameof(codecSchemaHash));
-            if (!Enum.IsDefined(typeof(RuntimeStateStreamMembership), membership))
+            if (membership != RuntimeStateStreamMembership.Independent && membership != RuntimeStateStreamMembership.AcknowledgedRuntimeObject)
                 throw new ArgumentOutOfRangeException(nameof(membership));
-            if (!Enum.IsDefined(typeof(RuntimeStateStreamLifetime), lifetime))
+            if (lifetime != RuntimeStateStreamLifetime.StructuralRuntimeObject && lifetime != RuntimeStateStreamLifetime.EphemeralStreamEntity)
                 throw new ArgumentOutOfRangeException(nameof(lifetime));
             if (lifetime == RuntimeStateStreamLifetime.EphemeralStreamEntity
                 && membership != RuntimeStateStreamMembership.Independent)

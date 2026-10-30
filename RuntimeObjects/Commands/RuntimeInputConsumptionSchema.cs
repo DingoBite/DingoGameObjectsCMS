@@ -56,7 +56,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Commands
         {
             if (unitId == 0)
                 throw new ArgumentOutOfRangeException(nameof(unitId));
-            if (!Enum.IsDefined(typeof(RuntimeInputConsumptionKind), kind))
+            if (kind != RuntimeInputConsumptionKind.Continuous && kind != RuntimeInputConsumptionKind.OrderedTransition)
                 throw new ArgumentOutOfRangeException(nameof(kind));
             UnitId = unitId;
             Kind = kind;

@@ -69,7 +69,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         }
         public static void WriteRtCoherentSampleRetired(this NetworkWriter writer, RtCoherentSampleRetired message)
         {
-            if (!message.Stream.IsValid || !Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), message.Reason))
+            if (!message.Stream.IsValid || !RuntimeProtocolEnumValidation.IsDefined(message.Reason))
                 throw new ArgumentException("A coherent retirement requires an exact stream and known reason.");
             WriteStream(writer, message.Stream);
             writer.WriteByte((byte)message.Reason);
@@ -78,7 +78,7 @@ namespace DingoGameObjectsCMS.Mirror.Protocol
         {
             var stream = ReadStream(reader);
             var reason = (RuntimeCoherentSampleRetirementReason)reader.ReadByte();
-            if (!Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason))
+            if (!RuntimeProtocolEnumValidation.IsDefined(reason))
                 throw new FormatException("A coherent retirement has an unknown reason.");
             RequireEnd(reader);
             return new RtCoherentSampleRetired { Stream = stream, Reason = reason };
