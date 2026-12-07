@@ -1,0 +1,438 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace DingoGameObjectsCMS.Analyzers
+{
+    [DiagnosticAnalyzer(LanguageNames.CSharp)]
+    public sealed class SdkReadOnlyMutation : DiagnosticAnalyzer
+    {
+        private const string RuntimeObject = "DingoGameObjectsCMS.RuntimeObjects.Objects.GameRuntimeObject";
+        private const string RuntimeStore = "DingoGameObjectsCMS.RuntimeObjects.Stores.RuntimeStore";
+        private const string RuntimeInstance = "DingoGameObjectsCMS.RuntimeObjects.RuntimeInstance";
+        private const string AuthoritativeReadView = "DingoGameObjectsCMS.RuntimeObjects.Stores.RuntimeStoreAuthoritativeReadView";
+        private const string RuntimeComponent = "DingoGameObjectsCMS.RuntimeObjects.Objects.GameRuntimeComponent";
+        private const string Category = "DingoCMS";
+
+        private static readonly DiagnosticDescriptor Mutation = new DiagnosticDescriptor(
+            "DCMS1204", "Publish a mutation made through the read path",
+            "Writing '{0}' through TakeRO requires TakeRW or a matching SetDirty after the change",
+            Category, DiagnosticSeverity.Error, isEnabledByDefault: true,
+            description: "Use TakeRW when mutation is guaranteed. For an actual change detected through TakeRO, publish it with SetDirty for that Store, address, and component type.");
+
+        private static readonly DiagnosticDescriptor Ambiguous = new DiagnosticDescriptor(
+            "DCMS1206", "Review a runtime component read that may be written",
+            "Cannot verify how '{0}' obtained through TakeRO is written and published here",
+            Category, DiagnosticSeverity.Warning, isEnabledByDefault: true,
+            description: "Inspect the receiving code or the conditional publication. Keep the component read local and use its scoped write path for any mutation.");
+
+        public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(Mutation, Ambiguous);
+
+        public override void Initialize(AnalysisContext context)
+        {
+            context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.None);
+            context.EnableConcurrentExecution();
+            context.RegisterCompilationStartAction(start =>
+            {
+                if (ExcludedScope(start.Compilation.AssemblyName) || start.Compilation.GetTypeByMetadataName(RuntimeObject) == null)
+                    return;
+
+                start.RegisterSyntaxNodeAction(CheckAssignment,
+                    SyntaxKind.SimpleAssignmentExpression, SyntaxKind.AddAssignmentExpression,
+                    SyntaxKind.SubtractAssignmentExpression, SyntaxKind.MultiplyAssignmentExpression,
+                    SyntaxKind.DivideAssignmentExpression, SyntaxKind.ModuloAssignmentExpression,
+                    SyntaxKind.AndAssignmentExpression, SyntaxKind.OrAssignmentExpression,
+                    SyntaxKind.ExclusiveOrAssignmentExpression, SyntaxKind.LeftShiftAssignmentExpression,
+                    SyntaxKind.RightShiftAssignmentExpression, SyntaxKind.CoalesceAssignmentExpression);
+                start.RegisterSyntaxNodeAction(CheckIncrement,
+                    SyntaxKind.PreIncrementExpression, SyntaxKind.PreDecrementExpression,
+                    SyntaxKind.PostIncrementExpression, SyntaxKind.PostDecrementExpression);
+                start.RegisterSyntaxNodeAction(CheckArgument, SyntaxKind.Argument);
+            });
+        }
+
+        private static bool ExcludedScope(string name) =>
+            name != null && name.Split('.', '-').Any(segment => segment.Equals("Editor", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("Test", StringComparison.OrdinalIgnoreCase) || segment.Equals("Tests", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("Examples", StringComparison.OrdinalIgnoreCase) || segment.Equals("Samples", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase));
+
+        private static void CheckAssignment(SyntaxNodeAnalysisContext context)
+        {
+            var assignment = (AssignmentExpressionSyntax)context.Node;
+            CheckWrite(context, assignment.Left);
+        }
+
+        private static void CheckIncrement(SyntaxNodeAnalysisContext context)
+        {
+            var expression = context.Node;
+            CheckWrite(context, expression is PrefixUnaryExpressionSyntax prefix ? prefix.Operand : ((PostfixUnaryExpressionSyntax)expression).Operand);
+        }
+
+        private static void CheckWrite(SyntaxNodeAnalysisContext context, ExpressionSyntax target)
+        {
+            var receiver = target is MemberAccessExpressionSyntax member ? member.Expression : null;
+            if (target is ElementAccessExpressionSyntax indexer)
+                receiver = indexer.Expression;
+
+            var read = FindComponentRead(context, receiver);
+            while (read == null && receiver is MemberAccessExpressionSyntax field && Symbol(context, field) is IFieldSymbol)
+            {
+                receiver = field.Expression;
+                read = FindComponentRead(context, receiver);
+            }
+
+            if (read == null || Executable(context.Node) is not SyntaxNode executable)
+                return;
+
+            var access = (MemberAccessExpressionSyntax)read.Expression;
+            var component = ((IMethodSymbol)Symbol(context, read)).TypeArguments[0];
+            var owner = access.Expression;
+            var origin = FindStoreRead(context, owner);
+            // An authoritative projection may contain both detached snapshots and live components.
+            if (origin?.MayBeDetached == true)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(Ambiguous, target.GetLocation(), component.Name));
+                return;
+            }
+
+            var hasPossiblePublication = false;
+            foreach (var call in Within(executable).OfType<InvocationExpressionSyntax>())
+            {
+                if (call.SpanStart <= context.Node.SpanStart || !IsPublication(context, call, owner, origin, component))
+                    continue;
+                if (FollowsWrite(context.Node, call))
+                    return;
+                hasPossiblePublication = true;
+            }
+
+            context.ReportDiagnostic(Diagnostic.Create(hasPossiblePublication ? Ambiguous : Mutation, target.GetLocation(), component.Name));
+        }
+
+        private static void CheckArgument(SyntaxNodeAnalysisContext context)
+        {
+            var argument = (ArgumentSyntax)context.Node;
+            if (argument.Parent?.Parent is not InvocationExpressionSyntax call)
+                return;
+
+            var value = Unwrap(argument.Expression);
+            if (value is not IdentifierNameSyntax && value is not InvocationExpressionSyntax)
+                return;
+
+            var method = Symbol(context, call) as IMethodSymbol;
+            var escapes = argument.RefKindKeyword.IsKind(SyntaxKind.RefKeyword)
+                || method?.MethodKind == MethodKind.DelegateInvoke
+                || PassesToExternalComponentParameter(context, argument, method)
+                || (method == null && context.SemanticModel.GetTypeInfo(call.Expression, context.CancellationToken).Type?.TypeKind == TypeKind.Dynamic);
+            if (!escapes)
+                return;
+
+            var read = FindComponentRead(context, argument.Expression);
+            if (read != null)
+            {
+                var component = ((IMethodSymbol)Symbol(context, read)).TypeArguments[0];
+                context.ReportDiagnostic(Diagnostic.Create(Ambiguous, argument.Expression.GetLocation(), component.Name));
+            }
+        }
+
+        private static bool PassesToExternalComponentParameter(SyntaxNodeAnalysisContext context, ArgumentSyntax argument, IMethodSymbol method)
+        {
+            if (method == null || SymbolEqualityComparer.Default.Equals(method.ContainingAssembly, context.Compilation.Assembly)
+                || !method.OriginalDefinition.Parameters.Any(parameter => IsComponentType(parameter.Type))
+                || (method.Name == "SetDirty" && IsType(method.ContainingType, RuntimeObject)))
+            {
+                return false;
+            }
+
+            return context.SemanticModel.GetOperation(argument, context.CancellationToken) is IArgumentOperation operation
+                && operation.Parameter?.OriginalDefinition is IParameterSymbol parameter && IsComponentType(parameter.Type);
+        }
+
+        private static bool IsComponentType(ITypeSymbol type)
+        {
+            for (var candidate = type as INamedTypeSymbol; candidate != null; candidate = candidate.BaseType)
+            {
+                if (IsType(candidate, RuntimeComponent))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static InvocationExpressionSyntax FindComponentRead(SyntaxNodeAnalysisContext context, ExpressionSyntax expression)
+        {
+            var value = CapturedValue(context, expression);
+            if (value is InvocationExpressionSyntax call && call.Expression is MemberAccessExpressionSyntax
+                && Symbol(context, call) is IMethodSymbol method && method.Name == "TakeRO"
+                && method.IsGenericMethod && method.TypeArguments.Length == 1 && IsType(method.ContainingType, RuntimeObject))
+            {
+                return call;
+            }
+
+            return null;
+        }
+
+        private static StoreRead FindStoreRead(SyntaxNodeAnalysisContext context, ExpressionSyntax owner)
+        {
+            var value = CapturedValue(context, owner);
+            var declaration = Declaration(context, value);
+            var argument = declaration?.Parent?.Parent as ArgumentSyntax;
+            var call = value as InvocationExpressionSyntax ?? argument?.Parent?.Parent as InvocationExpressionSyntax;
+            if (call?.Expression is not MemberAccessExpressionSyntax access || Symbol(context, call) is not IMethodSymbol method)
+                return null;
+
+            if (argument != null && HasInterveningWrite(context, Symbol(context, value), argument.Expression, value))
+                return null;
+
+            if (IsType(method.ContainingType, RuntimeStore) && (method.Name is "TakeAuthoritativeReadObject" or "TryTakeAuthoritativeRO")
+                || IsType(method.ContainingType, AuthoritativeReadView) && method.Name == "TryTakeRO")
+            {
+                return new StoreRead(access.Expression, null, isRoot: false, mayBeDetached: true);
+            }
+
+            if (!IsType(method.ContainingType, RuntimeStore))
+                return null;
+
+            var takesObject = argument == null && method.Name == "TakeRO";
+            var triesObject = argument != null && argument.RefKindKeyword.IsKind(SyntaxKind.OutKeyword) && method.Name == "TryTakeRO";
+            if (takesObject || triesObject)
+            {
+                var address = GetArgument(context, call, parameterOrdinal: 0);
+                return address == null ? null : new StoreRead(access.Expression, address, isRoot: false);
+            }
+            return argument == null && method.Name == "TakeRootRO" ? new StoreRead(access.Expression, null, isRoot: true) : null;
+        }
+
+        private static bool IsPublication(SyntaxNodeAnalysisContext context, InvocationExpressionSyntax call, ExpressionSyntax owner, StoreRead origin, ITypeSymbol component)
+        {
+            if (call.Expression is not MemberAccessExpressionSyntax access || access.Name.Identifier.ValueText != "SetDirty"
+                || Symbol(context, call) is not IMethodSymbol method)
+            {
+                return false;
+            }
+
+            if (method.IsGenericMethod && (method.TypeArguments.Length != 1 || !SymbolEqualityComparer.Default.Equals(method.TypeArguments[0], component)))
+                return false;
+
+            var arguments = call.ArgumentList.Arguments;
+            if (IsType(method.ContainingType, RuntimeObject))
+            {
+                if (!SameAccess(context, owner, access.Expression))
+                    return false;
+                if (method.IsGenericMethod)
+                    return true;
+                return arguments.Count == 1 && FindComponentRead(context, arguments[0].Expression) is InvocationExpressionSyntax dirtyRead
+                    && Symbol(context, dirtyRead) is IMethodSymbol dirtyMethod && SymbolEqualityComparer.Default.Equals(dirtyMethod.TypeArguments[0], component)
+                    && SameAccess(context, owner, ((MemberAccessExpressionSyntax)dirtyRead.Expression).Expression);
+            }
+
+            if (!IsType(method.ContainingType, RuntimeStore) || arguments.Count == 0
+                || (origin != null && !SameAccess(context, origin.Store, access.Expression)))
+            {
+                return false;
+            }
+
+            var address = GetArgument(context, call, parameterOrdinal: 0);
+            if (address == null)
+                return false;
+
+            if (origin?.IsRoot == true && Symbol(context, address) is IFieldSymbol field
+                && field.Name == "STORE_ROOT_OBJECT_ID" && IsType(field.ContainingType, RuntimeStore))
+            {
+                return true;
+            }
+
+            address = StripHandleId(context, address);
+            if (origin?.Address != null && SameAccess(context, StripHandleId(context, origin.Address), address))
+                return true;
+
+            if (address is MemberAccessExpressionSyntax member && (member.Name.Identifier.ValueText is "InstanceId" or "RuntimeInstance")
+                && SameAccess(context, owner, member.Expression))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static ExpressionSyntax GetArgument(SyntaxNodeAnalysisContext context, InvocationExpressionSyntax call, int parameterOrdinal)
+        {
+            if (context.SemanticModel.GetOperation(call, context.CancellationToken) is not IInvocationOperation operation)
+                return null;
+
+            var matching = operation.Arguments.FirstOrDefault(argument => argument.Parameter?.Ordinal == parameterOrdinal);
+            return (matching?.Syntax as ArgumentSyntax)?.Expression;
+        }
+
+        private static bool FollowsWrite(SyntaxNode write, InvocationExpressionSyntax call)
+        {
+            if (call.Parent is not ExpressionStatementSyntax publication)
+                return false;
+
+            for (var node = write; node != null && node != publication; node = node.Parent)
+            {
+                if (node is not StatementSyntax statement || statement.Parent is not BlockSyntax block)
+                    continue;
+
+                // Publishing outside the current block is certain only if the enclosing statement
+                // cannot leave the method or bypass the later publish after the write.
+                if (statement is not ExpressionStatementSyntax && statement is not BlockSyntax && Within(statement).Any(CanExit))
+                    return false;
+                foreach (var next in block.Statements.Skip(block.Statements.IndexOf(statement) + 1))
+                {
+                    if (next == publication)
+                        return true;
+                    if (CanExit(next) || (!IsExecutable(next) && Within(next).Any(CanExit)))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool CanExit(SyntaxNode node) => node is ReturnStatementSyntax || node is ThrowStatementSyntax
+            || node is BreakStatementSyntax || node is ContinueStatementSyntax || node is GotoStatementSyntax;
+
+        private static ExpressionSyntax StripHandleId(SyntaxNodeAnalysisContext context, ExpressionSyntax expression)
+        {
+            expression = Unwrap(expression);
+            if (expression is MemberAccessExpressionSyntax member && member.Name.Identifier.ValueText == "Id"
+                && IsType(context.SemanticModel.GetTypeInfo(member.Expression, context.CancellationToken).Type, RuntimeInstance))
+            {
+                return member.Expression;
+            }
+
+            return expression;
+        }
+
+        private static bool SameAccess(SyntaxNodeAnalysisContext context, ExpressionSyntax first, ExpressionSyntax second)
+        {
+            first = CapturedValue(context, first);
+            second = CapturedValue(context, second);
+            if (first == null || second == null)
+                return false;
+            if (ReferenceEquals(first, second))
+                return true;
+            if (first is ThisExpressionSyntax)
+                return second is ThisExpressionSyntax;
+
+            var firstSymbol = Symbol(context, first);
+            var secondSymbol = Symbol(context, second);
+            if (firstSymbol == null || !SymbolEqualityComparer.Default.Equals(firstSymbol, secondSymbol))
+            {
+                return first is LiteralExpressionSyntax left && second is LiteralExpressionSyntax right
+                    && Equals(left.Token.Value, right.Token.Value);
+            }
+
+            if (first is IdentifierNameSyntax && second is IdentifierNameSyntax)
+                return !HasInterveningWrite(context, firstSymbol, first, second);
+            if (first is MemberAccessExpressionSyntax leftMember && second is MemberAccessExpressionSyntax rightMember)
+                return SameAccess(context, leftMember.Expression, rightMember.Expression);
+            if (first is IdentifierNameSyntax && second is MemberAccessExpressionSyntax rightAccess)
+                return rightAccess.Expression is ThisExpressionSyntax;
+            return first is MemberAccessExpressionSyntax leftAccess && leftAccess.Expression is ThisExpressionSyntax && second is IdentifierNameSyntax;
+        }
+
+        private static ExpressionSyntax CapturedValue(SyntaxNodeAnalysisContext context, ExpressionSyntax expression)
+        {
+            expression = Unwrap(expression);
+            for (var depth = 0; depth < 12 && expression is IdentifierNameSyntax; depth++)
+            {
+                var declaration = Declaration(context, expression);
+                ExpressionSyntax captured = null;
+                if (declaration is VariableDeclaratorSyntax variable)
+                    captured = variable.Initializer?.Value;
+                else if (declaration is SingleVariableDesignationSyntax designation && designation.Parent is PatternSyntax)
+                {
+                    var pattern = designation.FirstAncestorOrSelf<IsPatternExpressionSyntax>();
+                    if (pattern != null && !designation.Ancestors().TakeWhile(parent => parent != pattern).OfType<SubpatternSyntax>().Any())
+                        captured = pattern.Expression;
+                }
+
+                if (captured == null || HasInterveningWrite(context, Symbol(context, expression), captured, expression))
+                    break;
+                expression = Unwrap(captured);
+            }
+            return expression;
+        }
+
+        private static SyntaxNode Declaration(SyntaxNodeAnalysisContext context, ExpressionSyntax expression)
+        {
+            if (expression is IdentifierNameSyntax && Symbol(context, expression) is ILocalSymbol local
+                && local.DeclaringSyntaxReferences.Length == 1)
+            {
+                return local.DeclaringSyntaxReferences[0].GetSyntax(context.CancellationToken);
+            }
+
+            return null;
+        }
+
+        private static bool HasInterveningWrite(SyntaxNodeAnalysisContext context, ISymbol symbol, ExpressionSyntax start, ExpressionSyntax end)
+        {
+            if (symbol is not ILocalSymbol && symbol is not IParameterSymbol || Executable(end) is not SyntaxNode root)
+                return false;
+
+            var from = Math.Min(start.SpanStart, end.SpanStart);
+            var to = Math.Max(start.SpanStart, end.SpanStart);
+            foreach (var identifier in Within(root).OfType<IdentifierNameSyntax>())
+            {
+                if (identifier.SpanStart <= from || identifier.SpanStart >= to || identifier.Identifier.ValueText != symbol.Name)
+                    continue;
+                var parent = identifier.Parent;
+                var writes = (parent is AssignmentExpressionSyntax assignment && assignment.Left == identifier)
+                    || parent is RefExpressionSyntax
+                    || (parent is ArgumentSyntax arg && (arg.RefKindKeyword.IsKind(SyntaxKind.OutKeyword) || arg.RefKindKeyword.IsKind(SyntaxKind.RefKeyword)))
+                    || (parent is PrefixUnaryExpressionSyntax prefix && (prefix.IsKind(SyntaxKind.PreIncrementExpression) || prefix.IsKind(SyntaxKind.PreDecrementExpression)))
+                    || (parent is PostfixUnaryExpressionSyntax postfix && (postfix.IsKind(SyntaxKind.PostIncrementExpression) || postfix.IsKind(SyntaxKind.PostDecrementExpression)));
+                if (writes && SymbolEqualityComparer.Default.Equals(symbol, Symbol(context, identifier)))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static ExpressionSyntax Unwrap(ExpressionSyntax expression)
+        {
+            while (expression != null && (expression is ParenthesizedExpressionSyntax || expression.IsKind(SyntaxKind.SuppressNullableWarningExpression)))
+                expression = expression is ParenthesizedExpressionSyntax parens ? parens.Expression : ((PostfixUnaryExpressionSyntax)expression).Operand;
+            return expression;
+        }
+
+        private static ISymbol Symbol(SyntaxNodeAnalysisContext context, SyntaxNode node)
+            => node == null ? null : context.SemanticModel.GetSymbolInfo(node, context.CancellationToken).Symbol;
+
+        private static bool IsType(ITypeSymbol type, string name) => type?.ToDisplayString() == name;
+
+        private static SyntaxNode Executable(SyntaxNode node) => node.AncestorsAndSelf().FirstOrDefault(IsExecutable);
+
+        private static bool IsExecutable(SyntaxNode node) => node is BaseMethodDeclarationSyntax
+            || node is AccessorDeclarationSyntax || node is AnonymousFunctionExpressionSyntax || node is LocalFunctionStatementSyntax;
+
+        private static IEnumerable<SyntaxNode> Within(SyntaxNode root)
+            => root.DescendantNodes(node => node == root || !IsExecutable(node));
+
+        private sealed class StoreRead
+        {
+            public readonly ExpressionSyntax Store;
+            public readonly ExpressionSyntax Address;
+            public readonly bool IsRoot;
+            public readonly bool MayBeDetached;
+
+            public StoreRead(ExpressionSyntax store, ExpressionSyntax address, bool isRoot, bool mayBeDetached = false)
+            {
+                Store = store;
+                Address = address;
+                IsRoot = isRoot;
+                MayBeDetached = mayBeDetached;
+            }
+        }
+    }
+}

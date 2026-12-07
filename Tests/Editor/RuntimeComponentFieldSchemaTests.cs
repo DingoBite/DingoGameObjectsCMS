@@ -221,7 +221,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeComponentPatchCodec[] _codecs;
         private RuntimeComponentPatchCodec _sparseCodec;
 
-        [UnitySetUp]
+        [UnityOneTimeSetUp]
         public IEnumerator CompileGeneratedMetadata()
         {
             if (_codecs != null)

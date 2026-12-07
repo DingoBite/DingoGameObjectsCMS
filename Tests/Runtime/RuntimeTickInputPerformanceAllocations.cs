@@ -1,4 +1,3 @@
-#if MIRROR
 using System;
 using System.Threading;
 using Unity.Profiling;
@@ -158,4 +157,3 @@ namespace DingoGameObjectsCMS.Tests.Runtime
         }
     }
 }
-#endif

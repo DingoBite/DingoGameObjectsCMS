@@ -484,6 +484,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
     {
         private readonly Dictionary<uint, RuntimeComponentPatchCodec> _codecs = new();
         private readonly Dictionary<Type, RuntimeComponentPatchCodec> _codecsByType = new();
+        private readonly object _registrationGate = new();
+        private bool _sealed;
 
         public readonly string SchemaHash;
 
@@ -500,12 +502,23 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
         {
             if (codec == null)
                 throw new ArgumentNullException(nameof(codec));
-            if (_codecs.ContainsKey(codec.ComponentTypeId))
-                throw new InvalidOperationException($"Runtime component patch codec {codec.ComponentTypeId} is already registered.");
-            if (_codecsByType.ContainsKey(codec.ComponentRuntimeType))
-                throw new InvalidOperationException($"Runtime component patch codec '{codec.ComponentRuntimeType.FullName}' is already registered.");
-            _codecs.Add(codec.ComponentTypeId, codec);
-            _codecsByType.Add(codec.ComponentRuntimeType, codec);
+            lock (_registrationGate)
+            {
+                if (_sealed)
+                    throw new InvalidOperationException("A patch codec registry used by a runtime session cannot change.");
+                if (_codecs.ContainsKey(codec.ComponentTypeId))
+                    throw new InvalidOperationException($"Runtime component patch codec {codec.ComponentTypeId} is already registered.");
+                if (_codecsByType.ContainsKey(codec.ComponentRuntimeType))
+                    throw new InvalidOperationException($"Runtime component patch codec '{codec.ComponentRuntimeType.FullName}' is already registered.");
+                _codecs.Add(codec.ComponentTypeId, codec);
+                _codecsByType.Add(codec.ComponentRuntimeType, codec);
+            }
+        }
+
+        internal void Seal()
+        {
+            lock (_registrationGate)
+                _sealed = true;
         }
 
         public bool TryGet(uint componentTypeId, out RuntimeComponentPatchCodec codec)

@@ -337,10 +337,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects
             out string error)
         {
             error = null;
-            if (!RuntimeStores.TryGetRuntimeStore(
-                    runtimeObject.StoreId,
-                    runtimeObject.Realm,
-                    out var store)
+            var store = runtimeObject.GetStore();
+            if (store == null
                 || !store.TryGetEntity(
                     runtimeObject.InstanceId,
                     out var root)

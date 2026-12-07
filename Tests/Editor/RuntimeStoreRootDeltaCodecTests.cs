@@ -1,7 +1,7 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 
 using System;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using NUnit.Framework;

@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using NUnit.Framework;
 using Unity.Collections;
 

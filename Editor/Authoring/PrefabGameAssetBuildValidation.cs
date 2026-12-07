@@ -49,7 +49,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                     // Reading the persistent prefab avoids creating a live GameObject or running its lifecycle.
                     var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
                     if (prefab != null)
-                        ValidateHierarchy(prefab, path, preparation, hashCache, overrides, errors);
+                        ValidateHierarchies(new[] { prefab }, path, preparation, hashCache, overrides, errors);
                 }
                 catch (Exception error)
                 {
@@ -64,10 +64,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 {
                     // Preview scenes do not replace, modify or save the user's open scenes.
                     scene = EditorSceneManager.OpenPreviewScene(path);
-                    foreach (var root in scene.GetRootGameObjects())
-                    {
-                        ValidateHierarchy(root, path, preparation, hashCache, overrides, errors);
-                    }
+                    ValidateHierarchies(scene.GetRootGameObjects(), path, preparation, hashCache, overrides, errors);
                 }
                 catch (Exception error)
                 {
@@ -107,9 +104,11 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 throw new BuildFailedException("Prefab GameAsset infrastructure is invalid:\n" + string.Join("\n", infrastructureErrors));
         }
 
-        private static void ValidateHierarchy(GameObject root, string path, GameAssetAuthoringPreparation preparation, PrefabGameAssetContentHashCache hashCache, ICollection<PrefabGameAssetOverrideEntry> overrides, ICollection<string> errors)
+        private static void ValidateHierarchies(IEnumerable<GameObject> roots, string path, GameAssetAuthoringPreparation preparation, PrefabGameAssetContentHashCache hashCache, ICollection<PrefabGameAssetOverrideEntry> overrides, ICollection<string> errors)
         {
-            foreach (var authoring in root.GetComponentsInChildren<GameAssetAuthoring>(true))
+            var placementIds = new List<string>();
+            var scopeOverrides = new List<PrefabGameAssetOverrideEntry>();
+            foreach (var authoring in roots.SelectMany(root => root.GetComponentsInChildren<GameAssetAuthoring>(true)))
             {
                 var identity = path + " [" + HierarchyPath(authoring.transform) + "]";
                 if (!GameAssetAuthoringEditorUtility.TryGetDefinition(authoring, out var definition, out var guid, out var isDefinition, out var error))
@@ -122,6 +121,11 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                     errors.Add(ContentError(identity, guid, "The source definition is excluded from the production prefab GA index.", "an unresolved reference with a safe Try* out default"));
                     continue;
                 }
+                var placementId = PrefabGameAssetOverrideEditorUtility.GetPlacementId(authoring, path);
+                if (string.IsNullOrEmpty(placementId))
+                    errors.Add(ContentError(identity, guid, "The saved placement has no Unity object identity.", "an unavailable runtime placement address"));
+                else
+                    placementIds.Add(placementId);
                 if (isDefinition)
                 {
                     if (!GameAssetAuthoringEditorUtility.TryCollect(authoring, out _, out error, preparation))
@@ -132,8 +136,20 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                     if (!PrefabGameAssetOverrideEditorUtility.TryCreatePreparedOverride(authoring, path, out var entry, out _, out error, preparation, hashCache, overrides != null))
                         errors.Add(ContentError(identity, guid, error, "the source prefab definition with discarded instance overrides; a malformed source uses its empty inert definition"));
                     else if (entry != null)
-                        overrides?.Add(entry);
+                        scopeOverrides.Add(entry);
                 }
+            }
+            var duplicates = PrefabGameAssetOverrideEditorUtility.FindDuplicatePlacementIds(placementIds);
+            foreach (var id in duplicates)
+            {
+                errors.Add(PrefabGameAssetOverrideEditorUtility.DuplicatePlacementError(path, id));
+            }
+            if (overrides == null)
+                return;
+            foreach (var entry in scopeOverrides)
+            {
+                if (!duplicates.Contains(entry.Id))
+                    overrides.Add(entry);
             }
         }
 

@@ -22,11 +22,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public const string TEST_RESOURCE_ROOT = "Assets/AppSDK/DingoGameObjectsCMS/Tests/TestResources";
 
         public readonly string Folder;
+        private readonly IDisposable _catalogScope;
 
         public PrefabGameAssetTestAssets()
         {
             Folder = TEST_RESOURCE_ROOT + "/PrefabAuthoring_" + Guid.NewGuid().ToString("N");
             EnsureFolder(Folder);
+            _catalogScope = ContentTypeCatalogTestScope.Push(typeof(PrefabAuthoringEarly_GAC), typeof(PrefabAuthoringAlpha_GAC), typeof(PrefabAuthoringBeta_GAC), typeof(PrefabAuthoringDerivedAlpha_GAC));
         }
 
         public GameAssetAuthoring CreatePrefab(string name, IEnumerable<GameAssetComponent> components = null, bool withConverter = false)
@@ -48,11 +50,18 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         public void Dispose()
         {
-            var projectPath = Path.GetDirectoryName(Application.dataPath);
-            var absoluteRoot = Path.GetFullPath(Path.Combine(projectPath, TEST_RESOURCE_ROOT)).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            var absoluteFolder = Path.GetFullPath(Path.Combine(projectPath, Folder));
-            Assert.That(absoluteFolder.StartsWith(absoluteRoot, StringComparison.OrdinalIgnoreCase), Is.True, "Test cleanup must stay inside its resource root.");
-            AssetDatabase.DeleteAsset(Folder);
+            try
+            {
+                var projectPath = Path.GetDirectoryName(Application.dataPath);
+                var absoluteRoot = Path.GetFullPath(Path.Combine(projectPath, TEST_RESOURCE_ROOT)).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                var absoluteFolder = Path.GetFullPath(Path.Combine(projectPath, Folder));
+                Assert.That(absoluteFolder.StartsWith(absoluteRoot, StringComparison.OrdinalIgnoreCase), Is.True, "Test cleanup must stay inside its resource root.");
+                AssetDatabase.DeleteAsset(Folder);
+            }
+            finally
+            {
+                _catalogScope.Dispose();
+            }
         }
 
         private static void EnsureFolder(string folder)

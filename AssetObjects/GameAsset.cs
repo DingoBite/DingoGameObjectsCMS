@@ -6,9 +6,11 @@ using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using Newtonsoft.Json;
 using Unity.Collections;
 using UnityEngine;
+using DingoGameObjectsCMS.Serialization;
 
 namespace DingoGameObjectsCMS.AssetObjects
 {
+    [ContentTypeName("cms.game-asset", FormerNames = new[] { "GameAsset" })]
     public class GameAsset : GameAssetScriptableObject
     {
         [SerializeReference, SubclassSelector, JsonProperty("Components", ItemTypeNameHandling = TypeNameHandling.Auto)] private List<GameAssetComponent> _components;

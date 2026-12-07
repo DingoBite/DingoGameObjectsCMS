@@ -13,10 +13,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimePatchCodecRegistry _registry;
         private RuntimeComponentPatchCodec _codec;
 
-        [UnitySetUp]
-        public IEnumerator PrepareGeneratedCodec()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generated.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void PrepareGeneratedCodec()
         {
-            yield return _generated.CompileGeneratedCodecs();
             _registry = _generated.GetGeneratedRegistry();
             _codec = _registry.Get(typeof(RuntimeSnapshotFixture_GRC));
         }

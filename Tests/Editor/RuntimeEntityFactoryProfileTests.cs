@@ -4,6 +4,7 @@ using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Burst;
 using Unity.Burst.Intrinsics;
@@ -11,6 +12,7 @@ using Unity.Collections;
 using Unity.Entities;
 using Unity.Jobs;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 using UnityEngine.TestTools;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -58,17 +60,20 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeEntityFactoryManagedProjectionTestComponent :
         GameRuntimeComponent<RuntimeEntityFactoryManagedProjectionTestComponent>
     {
         public int Value;
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeEntityFactoryPassiveMutationTestComponent : GameRuntimeComponent
     {
         public int Value;
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeEntityFactoryTestComponent : GameRuntimeEntityFactoryComponent
     {
         public static EntityArchetype ProductArchetype;
@@ -131,6 +136,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private const uint PASSIVE_COMPONENT_ID = 3;
 
         private World _world;
+        private RuntimeSessionTestScope _session;
         private EntityManager _entityManager;
         private RuntimeStore _store;
         private GameObject _ownedCoroutineParent;
@@ -139,11 +145,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void SetUp()
         {
             EnsureCoroutineParent();
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeEntityFactoryProfileTests));
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeEntityFactoryProfileTests), preserveInstalledRuntimeTypes: true);
+            _world = _session.World;
             _entityManager = _world.EntityManager;
-            RuntimeStores.SetupWorld(_world);
-            _store = RuntimeStores.GetOrAddRuntimeStore("entity-factory-profile-tests");
+            _store = _session.Session.Stores.GetOrAddRuntimeStore("entity-factory-profile-tests");
             RuntimeEntityFactoryTestComponent.ProductArchetype = _entityManager.CreateArchetype(
                 typeof(RuntimeEntityFactoryOwner),
                 typeof(RuntimeEntityFactoryProductIdentity),
@@ -166,9 +171,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             RuntimeEntityFactoryTestComponent.ProductArchetype = default;
             RuntimeEntityFactoryTestComponent.ProductPrefab = Entity.Null;
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            RuntimeStores.ResetState();
+            _session?.Dispose();
             if (_ownedCoroutineParent != null)
                 Object.DestroyImmediate(_ownedCoroutineParent);
         }
@@ -499,7 +502,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 FACTORY_COMPONENT_ID,
                 new RuntimeEntityFactoryTestComponent());
 
-            var root = _entityManager.CreateEntity();
+            var root = _entityManager.CreateEntity(ComponentType.ReadWrite<RuntimeEntityDestroyState>());
             _entityManager.AddComponent<RuntimeEntityFactoryTag>(root);
             _entityManager.AddComponentData(
                 root,
@@ -533,7 +536,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 FACTORY_COMPONENT_ID,
                 new RuntimeEntityFactoryTestComponent());
 
-            var root = _entityManager.CreateEntity();
+            var root = _entityManager.CreateEntity(ComponentType.ReadWrite<RuntimeEntityDestroyState>());
             _store.LinkEntity(runtimeObject.InstanceId, root);
 
             var report =

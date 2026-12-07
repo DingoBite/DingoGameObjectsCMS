@@ -124,17 +124,6 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 return true;
             if (preparation != null && preparation.TryGetConverterPreparation(authoring, out error))
                 return error == null;
-            try
-            {
-                changed = SynchronizeConverters(authoring);
-            }
-            catch (Exception exception)
-            {
-                Debug.LogException(exception, authoring);
-                error = $"GameAsset authoring '{authoring.name}' automatic converter setup failed: {exception.Message}";
-                preparation?.StoreConverterPreparation(authoring, error);
-                return false;
-            }
             for (var index = 0; index < authoring.Converters.Count; index++)
             {
                 var binding = authoring.Converters[index];
@@ -170,38 +159,67 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             return stage != null && stage.prefabContentsRoot == authoring.gameObject || EditorUtility.IsPersistent(authoring) && AssetDatabase.LoadAssetAtPath<GameObject>(AssetDatabase.GetAssetPath(authoring)) == authoring.gameObject;
         }
 
-        public static bool SynchronizeConverters(GameAssetAuthoring authoring, Func<Component, IReadOnlyList<Type>> converterTypes = null)
+        public static bool FillSources(GameAssetAuthoring authoring, Func<Component, IReadOnlyList<Type>> converterTypes = null) =>
+            UpdateBindings(authoring, fillSources: true, fillConverters: false, converterTypes ?? GetConverterTypes);
+
+        public static bool FillConverters(GameAssetAuthoring authoring, Func<Component, IReadOnlyList<Type>> converterTypes = null) =>
+            UpdateBindings(authoring, fillSources: false, fillConverters: true, converterTypes ?? GetConverterTypes);
+
+        public static bool ResetConverterBindings(GameAssetAuthoring authoring, Func<Component, IReadOnlyList<Type>> converterTypes = null) =>
+            UpdateBindings(authoring, fillSources: true, fillConverters: true, converterTypes ?? GetConverterTypes);
+
+        private static bool UpdateBindings(GameAssetAuthoring authoring, bool fillSources, bool fillConverters, Func<Component, IReadOnlyList<Type>> converterTypes)
         {
-            if (!IsDefinitionAuthoring(authoring) || authoring.Converters == null)
+            if (!IsDefinitionAuthoring(authoring) || Application.IsPlaying(authoring.gameObject) || authoring.Converters == null)
                 return false;
-            converterTypes ??= GetConverterTypes;
-            var assigned = new HashSet<Component>(authoring.Converters.Where(binding => binding?.Source != null).Select(binding => binding.Source));
+
             var bindings = new List<GameAssetAuthoringConverterBinding>(authoring.Converters);
-            var discovered = new Dictionary<Type, IReadOnlyList<Type>>();
-            foreach (var source in authoring.GetComponentsInChildren<Component>(true))
+            if (fillSources)
+                AppendUniqueSources(authoring, bindings, converterTypes);
+
+            var changed = bindings.Count != authoring.Converters.Count;
+            if (fillConverters)
             {
-                if (source == null || assigned.Contains(source) || source.GetComponentInParent<GameAssetAuthoring>(true) != authoring)
-                    continue;
-                var sourceType = source.GetType();
-                if (!discovered.TryGetValue(sourceType, out var types))
+                for (var index = 0; index < bindings.Count; index++)
                 {
-                    types = converterTypes(source).OrderBy(type => type.FullName, StringComparer.Ordinal).ThenBy(type => type.AssemblyQualifiedName, StringComparer.Ordinal).ToArray();
-                    discovered.Add(sourceType, types);
+                    var binding = bindings[index];
+                    if (binding?.Source == null || binding.Converter != null || binding.Source.GetComponentInParent<GameAssetAuthoring>(true) != authoring)
+                        continue;
+                    var converter = FirstConverter(converterTypes(binding.Source));
+                    if (converter == null)
+                        continue;
+                    bindings[index] = new GameAssetAuthoringConverterBinding(binding.Source, (GameAssetAuthoringConverter)Activator.CreateInstance(converter));
+                    changed = true;
                 }
-                if (types.Count == 0)
-                    continue;
-                var converter = (GameAssetAuthoringConverter)Activator.CreateInstance(types[0]);
-                bindings.Add(new GameAssetAuthoringConverterBinding(source, converter));
             }
-            if (bindings.Count == authoring.Converters.Count)
+
+            if (!changed)
                 return false;
-            Undo.RecordObject(authoring, "Add GameAsset converters");
+            Undo.RecordObject(authoring, "Fill GameAsset converter bindings");
             authoring.SetConverters(bindings);
             EditorUtility.SetDirty(authoring);
             if (PrefabUtility.IsPartOfPrefabInstance(authoring))
                 PrefabUtility.RecordPrefabInstancePropertyModifications(authoring);
             return true;
         }
+
+        private static void AppendUniqueSources(GameAssetAuthoring authoring, List<GameAssetAuthoringConverterBinding> bindings, Func<Component, IReadOnlyList<Type>> converterTypes)
+        {
+            var assigned = new HashSet<Component>(bindings.Where(binding => binding?.Source != null).Select(binding => binding.Source));
+            var candidates = authoring.GetComponentsInChildren<Component>(true)
+                .Where(source => source != null && source.GetComponentInParent<GameAssetAuthoring>(true) == authoring)
+                .Select(source => (Source: source, Types: converterTypes(source)))
+                .Where(candidate => candidate.Types.Count != 0)
+                .ToArray();
+            var counts = candidates.SelectMany(candidate => candidate.Types).GroupBy(type => type).ToDictionary(group => group.Key, group => group.Count());
+            foreach (var (source, types) in candidates)
+            {
+                if (!assigned.Contains(source) && counts[FirstConverter(types)] == 1)
+                    bindings.Add(new GameAssetAuthoringConverterBinding(source, null));
+            }
+        }
+
+        private static Type FirstConverter(IReadOnlyList<Type> types) => types.OrderBy(type => type.FullName, StringComparer.Ordinal).ThenBy(type => type.AssemblyQualifiedName, StringComparer.Ordinal).FirstOrDefault();
 
         private static string ResourceGuid(UnityEngine.Object resource)
         {
@@ -218,6 +236,11 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             if (instance == null || definition == null || instance.Components == null || definition.Components == null || instance.Converters == null || definition.Converters == null)
             {
                 error = "The prefab instance or source definition has missing authoring data.";
+                return false;
+            }
+            if (!string.Equals(instance.ReadablePrefabKey ?? string.Empty, definition.ReadablePrefabKey ?? string.Empty, StringComparison.Ordinal))
+            {
+                error = "The readable prefab key belongs to the source definition.";
                 return false;
             }
             if (instance.Components.Count != definition.Components.Count)

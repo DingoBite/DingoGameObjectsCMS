@@ -1,7 +1,7 @@
 #if UNITY_EDITOR
 
 using DingoGameObjectsCMS.AssetLibrary;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor

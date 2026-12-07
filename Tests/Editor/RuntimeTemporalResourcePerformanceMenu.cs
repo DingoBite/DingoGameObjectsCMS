@@ -12,7 +12,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     [InitializeOnLoad]
     public static class RuntimeTemporalResourcePerformanceMenu
     {
-        public const string MENU = "DingoCMS/Technical Tests/Measure Temporal Resource Selection";
+        public const string MENU = "Technical Tests/Dingo CMS/Benchmarks/Measure Temporal Resource Selection";
         public const string TEST_NAME = "DingoGameObjectsCMS.Tests.Editor.RuntimeTemporalStructureTests.ResourceSelectionReferenceComparison";
         public const string RESULT_DIRECTORY = "Temp/K2Performance257Phase4/phase6";
         public const string REPORT_PATH = RESULT_DIRECTORY + "/resource-selection.json";

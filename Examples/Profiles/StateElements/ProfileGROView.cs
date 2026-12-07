@@ -17,7 +17,7 @@ namespace DingoGameObjectsCMS.Examples.Profiles.StateElements
         [SerializeField] private EventContainer _delete;
         [SerializeField] private ValueContainer<bool> _active;
 
-        private ProfilesModel Model => new ProfilesModel();
+        private ProfilesModel Model => GetComponentInParent<ProfilesStateElement>(includeInactive: true).Model;
 
         protected override void OnGRODestroy(GameRuntimeObject value)
         {

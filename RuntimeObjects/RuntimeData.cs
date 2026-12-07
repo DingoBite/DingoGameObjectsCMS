@@ -8,9 +8,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects
     [Serializable, Preserve]
     public struct RuntimeInstance : IComponentData
     {
-        public long Id;
-        public FixedString32Bytes StoreId;
-        public uint Epoch;
+        [Hidden] public long Id;
+        [Hidden] public FixedString32Bytes StoreId;
+        [Hidden] public uint Epoch;
     }
 
     [InternalBufferCapacity(0)]

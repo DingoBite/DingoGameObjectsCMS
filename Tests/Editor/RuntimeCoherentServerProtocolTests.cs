@@ -1,10 +1,10 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.AssetObjects;
 using System.Linq;
 using DingoGameObjectsCMS.AssetLibrary;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -12,10 +12,9 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
-using Unity.Entities;
 using UnityEngine;
 using Hash128 = UnityEngine.Hash128;
 using Object = UnityEngine.Object;
@@ -42,8 +41,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private long _actor;
         private GameAsset _asset;
         private GameAssetTemplateCache _templates;
-        private World _world;
-        private GameObject _coroutineParent;
+        private RuntimeSessionTestScope _session;
         private bool _scopeAllowed;
         private bool _failReplication;
         private readonly RuntimeCoherentStreamIdentity _stream = new(7, 2, 3, 4);
@@ -54,16 +52,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _owned.Clear(); _baselines.Clear(); _deltas.Clear(); _fragments.Clear(); _retired.Clear();
             _scopeAllowed = true;
             _failReplication = false;
-            RuntimeStores.ResetState();
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _coroutineParent = new GameObject(nameof(RuntimeCoherentServerProtocolTests));
-                _coroutineParent.AddComponent<CoroutineParent>();
-            }
-            _world = new World(nameof(RuntimeCoherentServerProtocolTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _store = RuntimeStores.GetOrAddRuntimeStore(new FixedString32Bytes("coherent-server"));
+            _session = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, preserveInstalledRuntimeTypes: true);
+            _store = _session.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes("coherent-server"));
             _codecs = new RuntimePatchCodecRegistry(new string('a', 64));
             _codecs.Register(new RuntimeInputConsumptionAtomFixtureGenerated_CommandCodec_1());
             _templates = new GameAssetTemplateCache(_codecs, RuntimeTemplatePatchCodecContext.Instance);
@@ -83,9 +73,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _profile = new RuntimeCoherentSampleProfile("test/server-protocol", 1, _codecs.SchemaHash, "canonical", 1, new string('b', 64), 1);
             _profiles = new RuntimeCoherentSampleProfileRegistry();
             _profiles.Register(_profile); _profiles.Seal();
-            var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "coherent-server-tests", RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), StateStreamCatalogHash = streams.CatalogHash, CoherentSampleCatalogHash = _profiles.CatalogHash, SupportedFeatures = RuntimeProtocolFeatures.CoherentSamples };
+            var descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "coherent-server-tests", RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), StateStreamCatalogHash = streams.CatalogHash, CoherentSampleCatalogHash = _profiles.CatalogHash, SupportedFeatures = RuntimeProtocolFeatures.CoherentSamples };
             _manifest = new RuntimeSessionManifestTemplate(descriptor, catalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = _store.Id, StoreGeneration = _store.StoreGeneration } });
-            _context = new RuntimeProtocolContext(_manifest, catalog, assets, _templates, _codecs, policies, _world, streams, coherentSampleProfiles: _profiles);
+            _context = new RuntimeProtocolContext(_manifest, catalog, assets, _templates, _codecs, policies, _session.World, streams, coherentSampleProfiles: _profiles, life: _session.Life);
             _budget = new RuntimeTemporalHistoryBudget(64 * 1024 * 1024, 256);
             _cache = Own(new RuntimeCoherentSampleCache(_codecs, _profile, _stream, _budget, 4, 16));
             _codec = new RuntimeCoherentSampleCodec(_codecs, _profiles, _cache);
@@ -100,15 +90,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _owned[i].Dispose();
             }
             _owned.Clear();
-            RuntimeStores.ResetState();
-            _templates.Clear();
-            Object.DestroyImmediate(_asset);
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            if (_coroutineParent != null)
-                Object.DestroyImmediate(_coroutineParent);
-            _server = null;
-            _coroutineParent = null;
+            try
+            {
+                _session?.Dispose();
+            }
+            finally
+            {
+                _templates?.Clear();
+                if (_asset != null)
+                    Object.DestroyImmediate(_asset);
+                _server = null;
+            }
             Assert.That(_budget.RetainedBytes, Is.Zero);
             Assert.That(_budget.ActiveReadLeases, Is.Zero);
         }

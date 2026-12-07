@@ -1,13 +1,15 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
-using DingoGameObjectsCMS.Mirror.Protocol;
-using Mirror;
+using DingoGameObjectsCMS.Protocol;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     public class RuntimeCoherentSampleControlWireTests
     {
+        private const int StreamIdentityBytes = 4 * sizeof(ulong);
+        private const int SampleIdentityBytes = StreamIdentityBytes + sizeof(ulong);
+
         [Test]
         public void WovenControlMessagesPreserveEveryEpochAndSeparateProofKind()
         {
@@ -28,10 +30,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             var sample = new RuntimeCoherentSampleIdentity(new RuntimeCoherentStreamIdentity(1, 2, 3, 4), 1);
             var bytes = Pack(new RtCoherentSampleDecoded { Value = new RuntimeCoherentDecodedProof(sample, new string('a', 64)) });
-            bytes[42] = 0xff;
-            Assert.Catch(() => Unpack<RtCoherentSampleDecoded>(bytes));
+            bytes[RuntimeWireCodec.HEADER_BYTES + SampleIdentityBytes] = 0xff;
+            Assert.Throws<FormatException>(() => Unpack<RtCoherentSampleDecoded>(bytes));
             bytes = Pack(new RtCoherentSampleDecoded { Value = new RuntimeCoherentDecodedProof(sample, new string('a', 64)) });
-            Array.Clear(bytes, 2, 8);
+            Array.Clear(bytes, RuntimeWireCodec.HEADER_BYTES, sizeof(ulong));
             Assert.Catch(() => Unpack<RtCoherentSampleDecoded>(bytes));
             bytes = Pack(new RtCoherentSampleRetired { Stream = sample.Stream, Reason = RuntimeCoherentSampleRetirementReason.OwnerRetired });
             bytes[bytes.Length - 1] = 255;
@@ -45,24 +47,18 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void EveryTruncatedControlPrefixFailsAndDefaultProofCannotBeWritten()
         {
             var sample = new RuntimeCoherentSampleIdentity(new RuntimeCoherentStreamIdentity(1, 2, 3, 4), 1);
-            var bytes = Pack(new RtCoherentSampleDecoded { Value = new RuntimeCoherentDecodedProof(sample, new string('a', 64)) });
-            for (var length = 2; length < bytes.Length; length++)
-            {
-                var truncated = new byte[length];
-                Array.Copy(bytes, truncated, length);
-                Assert.Catch(() => Unpack<RtCoherentSampleDecoded>(truncated), $"Truncated length {length}");
-            }
+            TruncatedPrefixesFail(new RtCoherentSampleDecoded { Value = new RuntimeCoherentDecodedProof(sample, new string('a', 64)) });
             Assert.Throws<ArgumentException>(() => Pack(default(RtCoherentSampleDecoded)));
             Assert.Throws<ArgumentException>(() => Pack(default(RtCoherentSampleRetired)));
         }
 
         [Test]
-        public void ExplicitBudgetUsesActualWovenHeaderAndBatcherWithoutAnActiveTransport()
+        public void ExplicitBudgetUsesActualCmsDatagramHeader()
         {
             var sample = new RuntimeCoherentSampleIdentity(new RuntimeCoherentStreamIdentity(1, 2, 3, 4), 1);
             var message = new RtCoherentSampleDecoded { Value = new RuntimeCoherentDecodedProof(sample, new string('a', 64)) };
             var packed = Pack(message).Length;
-            var budget = packed + Batcher.MaxMessageOverhead(packed);
+            var budget = packed;
             Assert.That(RuntimeCoherentSampleControlTransportBudget.FitsPacket(message, budget), Is.True);
             Assert.That(RuntimeCoherentSampleControlTransportBudget.FitsPacket(message, budget - 1), Is.False);
         }
@@ -81,7 +77,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(floor.Value.RetiredThrough, Is.EqualTo(99));
             Assert.That(floor.Value.RequestId, Is.EqualTo(7));
             Assert.That(initial.Value.RetiredThrough, Is.Zero);
-            Assert.That(NetworkMessageId<RtCoherentSampleRecovery>.Id, Is.Not.EqualTo(NetworkMessageId<RtCoherentSampleDecoded>.Id));
+            Assert.That(RuntimeWireCodec.GetMessageId<RtCoherentSampleRecovery>(), Is.Not.EqualTo(RuntimeWireCodec.GetMessageId<RtCoherentSampleDecoded>()));
         }
 
         [Test]
@@ -96,7 +92,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             bytes[bytes.Length - 1] = 255;
             Assert.Catch(() => Unpack<RtCoherentSampleRecovery>(bytes));
             bytes = Pack(request);
-            Array.Clear(bytes, 34, 8);
+            Array.Clear(bytes, RuntimeWireCodec.HEADER_BYTES + StreamIdentityBytes, sizeof(ulong));
             Assert.Catch(() => Unpack<RtCoherentSampleRecovery>(bytes));
             bytes = Pack(floor);
             Array.Resize(ref bytes, bytes.Length + 1);
@@ -105,32 +101,38 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.Throws<ArgumentException>(() => Pack(default(RtCoherentSampleRetirement)));
         }
 
-        private static void TruncatedPrefixesFail<T>(T message) where T : struct, NetworkMessage
+        private static void TruncatedPrefixesFail<T>(T message) where T : struct
         {
             var bytes = Pack(message);
-            for (var length = 2; length < bytes.Length; length++)
+            for (var length = 0; length < bytes.Length; length++)
             {
-                var truncated = new byte[length];
-                Array.Copy(bytes, truncated, length);
-                Assert.Catch(() => Unpack<T>(truncated), $"Truncated {typeof(T).Name}: {length}");
+                var reader = new RuntimeWireReader(new ArraySegment<byte>(bytes, 0, length));
+                var hasHeader = RuntimeWireCodec.UnpackId(reader, out var id);
+                Assert.That(hasHeader, Is.EqualTo(length >= RuntimeWireCodec.HEADER_BYTES));
+                if (hasHeader)
+                {
+                    Assert.That(id, Is.EqualTo(RuntimeWireCodec.GetMessageId<T>()));
+                    Assert.Catch(() => reader.Read<T>(), $"Truncated {typeof(T).Name}: {length}");
+                }
             }
         }
 
-        private static byte[] Pack<T>(T value) where T : struct, NetworkMessage
+        private static byte[] Pack<T>(T value) where T : struct
         {
-            using var writer = NetworkWriterPool.Get();
-            NetworkMessages.Pack(value, writer);
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(value, writer);
             return writer.ToArray();
         }
-        private static T Unpack<T>(byte[] bytes) where T : struct, NetworkMessage
+        private static T Unpack<T>(byte[] bytes) where T : struct
         {
-            using var reader = NetworkReaderPool.Get(bytes);
-            Assert.That(reader.ReadUShort(), Is.EqualTo(NetworkMessageId<T>.Id));
+            var reader = new RuntimeWireReader(bytes);
+            Assert.That(RuntimeWireCodec.UnpackId(reader, out var id), Is.True);
+            Assert.That(id, Is.EqualTo(RuntimeWireCodec.GetMessageId<T>()));
             var value = reader.Read<T>();
             Assert.That(reader.Remaining, Is.Zero);
             return value;
         }
-        private static T RoundTrip<T>(T value) where T : struct, NetworkMessage => Unpack<T>(Pack(value));
+        private static T RoundTrip<T>(T value) where T : struct => Unpack<T>(Pack(value));
     }
 }
 #endif

@@ -1,13 +1,14 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Entities;
 using UnityEngine;
@@ -25,13 +26,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeCoherentSampleProfile _profile;
         private RuntimeCoherentStreamIdentity _stream;
         private World _world;
+        private RuntimeSessionTestScope _session;
         private GameObject _coroutineParent;
         private uint _type;
 
-        [UnitySetUp]
-        public IEnumerator SetUp()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generated.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void SetUp()
         {
-            yield return _generated.CompileGeneratedCodecs();
             _registry = _generated.GetGeneratedRegistry();
             _type = _registry.Get(typeof(RuntimeSnapshotFixture_GRC)).ComponentTypeId;
             _profile = new RuntimeCoherentSampleProfile("test/canonical-cache", 1, _registry.SchemaHash, "cms/canonical", 1, HASH, _type);
@@ -41,9 +45,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _coroutineParent = new GameObject(nameof(RuntimeCoherentSampleCacheTests));
                 _coroutineParent.AddComponent<CoroutineParent>();
             }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeCoherentSampleCacheTests));
-            RuntimeStores.SetupWorld(_world);
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeCoherentSampleCacheTests), preserveInstalledRuntimeTypes: true);
+            _world = _session.World;
             _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
         }
 
@@ -55,9 +58,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _owned[i].Dispose();
             }
             _owned.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            _session?.Dispose();
             if (_coroutineParent != null)
                 Object.DestroyImmediate(_coroutineParent);
             _coroutineParent = null;
@@ -275,8 +276,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void SourceCaptureUsesOneCompletedMultistoreBoundaryAndSurvivesHistoryDisposal()
         {
-            var firstStore = RuntimeStores.GetOrAddRuntimeStore("coherent-first");
-            var secondStore = RuntimeStores.GetOrAddRuntimeStore("coherent-second");
+            var firstStore = _session.Session.Stores.GetOrAddRuntimeStore("coherent-first");
+            var secondStore = _session.Session.Stores.GetOrAddRuntimeStore("coherent-second");
             var first = CreateObject(firstStore, 10);
             var second = CreateObject(secondStore, 20);
             var history = History(firstStore, secondStore);
@@ -299,7 +300,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void CompletedCaptureCanonicalizesEachSelectedValueOnlyOnce()
         {
             var codec = InstallEncodeProbe();
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-single-pass");
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-single-pass");
             var first = CreateObject(store, 10);
             var second = CreateObject(store, 20);
             var history = History(store);
@@ -322,7 +323,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void CompletedCaptureFreezesDependenciesBeforeCanonicalCodecCallbacks()
         {
             var codec = InstallEncodeProbe();
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-frozen-dependency");
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-frozen-dependency");
             var live = CreateObject(store, 10);
             var history = History(store);
             Enrol(history, store, live);
@@ -349,7 +350,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void CompletedCaptureBlocksReentrantCaptureAndDecodedAdmission()
         {
             var codec = InstallEncodeProbe();
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-reentrant-capture");
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-reentrant-capture");
             var live = CreateObject(store, 10);
             var history = History(store);
             Enrol(history, store, live);
@@ -382,7 +383,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void CompletedCaptureCannotPublishAfterCodecRetiresItsHistoryOrCache(bool retireHistory)
         {
             var codec = InstallEncodeProbe();
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-retired-capture");
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-retired-capture");
             var live = CreateObject(store, 10);
             var history = History(store);
             Enrol(history, store, live);
@@ -409,7 +410,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void CompletedCaptureCannotAdmitASequenceRetiredInsideCanonicalCodec()
         {
             var codec = InstallEncodeProbe();
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-retired-sequence");
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-retired-sequence");
             var live = CreateObject(store, 10);
             var history = History(store);
             Enrol(history, store, live);
@@ -430,7 +431,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void CompletedCaptureRechecksSourceAfterAdmissionEstimatorRetiresHistory()
         {
             var codec = InstallEncodeProbe();
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-estimate-retirement");
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-estimate-retirement");
             var live = CreateObject(store, 10);
             var history = History(store);
             Enrol(history, store, live);
@@ -456,7 +457,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void IncompleteLifecycleCohortCannotPublishAComponentOnlyCapture()
         {
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-incomplete");
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-incomplete");
             var live = CreateObject(store, 10);
             var history = History(store);
             Success(history.TryEnrol<RuntimeSnapshotFixture_GRC>(store, live.InstanceId, out _));
@@ -469,8 +470,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void DifferentHistoryAndTickCannotAttestTheSourceBoundary()
         {
-            var firstStore = RuntimeStores.GetOrAddRuntimeStore("coherent-source");
-            var otherStore = RuntimeStores.GetOrAddRuntimeStore("coherent-other");
+            var firstStore = _session.Session.Stores.GetOrAddRuntimeStore("coherent-source");
+            var otherStore = _session.Session.Stores.GetOrAddRuntimeStore("coherent-other");
             var history = History(firstStore);
             var other = History(otherStore);
             Success(history.CaptureCompleted(9, out var capture));
@@ -485,7 +486,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void ClientRealmCaptureCannotBecomeAuthoritative()
         {
-            var store = RuntimeStores.GetOrAddRuntimeStore("coherent-client", realm: StoreRealm.Client);
+            var store = _session.Session.Stores.GetOrAddRuntimeStore("coherent-client", realm: StoreRealm.Client);
             var history = History(store);
             Success(history.CaptureCompleted(9, out var capture));
             var cache = Cache();

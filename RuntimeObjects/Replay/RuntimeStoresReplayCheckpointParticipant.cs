@@ -6,6 +6,7 @@ using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using Unity.Collections;
 using Unity.Entities;
@@ -102,10 +103,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         {
             Participant = participant
                           ?? throw new ArgumentNullException(nameof(participant));
-            _stores = stores
-                      ?? throw new ArgumentNullException(nameof(stores));
-            _storesById = storesById
-                          ?? throw new ArgumentNullException(nameof(storesById));
+            if (stores == null)
+                throw new ArgumentNullException(nameof(stores));
+            if (storesById == null)
+                throw new ArgumentNullException(nameof(storesById));
+            _stores = Array.AsReadOnly(stores.ToArray());
+            _storesById = storesById.ToDictionary(pair => pair.Key, pair => pair.Value);
+            var registry = Participant.StoreRegistry;
+            if (_stores.Any(store => store == null || !ReferenceEquals(store.Registry, registry))
+                || _storesById.Values.Any(store => store == null || !ReferenceEquals(store.Registry, registry)))
+                throw new ArgumentException("Checkpoint stage contains a Store from a different runtime session.");
             PersistentContext = persistentContext
                                 ?? throw new ArgumentNullException(
                                     nameof(persistentContext));
@@ -203,6 +210,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         public const int MAX_PATCH_BYTES = 64 * 1024 * 1024;
 
         private readonly World _world;
+        private readonly RuntimeStoreRegistry _stores;
         private readonly StoreRealm _realm;
         private readonly StoreRealm _snapshotRealm;
         private readonly GameAssetLibraryLock _assetLock;
@@ -217,6 +225,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         public uint CurrentVersion => SECTION_VERSION;
         public StoreRealm Realm => _realm;
         public RuntimeReplayStoreScope StoreScope => _storeScope;
+        internal RuntimeStoreRegistry StoreRegistry => _stores;
 
         public void AppendCheckpointSchemaFingerprint(
             RuntimeReplayCheckpointWriter writer)
@@ -230,16 +239,19 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             writer.WriteString(_templates.CodecRegistry.SchemaHash);
         }
 
-        public RuntimeStoresReplayCheckpointParticipant(
-            World world,
-            StoreRealm realm,
-            GameAssetLibraryLock assetLock,
-            GameAssetTemplateCache templates,
-            RuntimeReplayStoreScope storeScope,
-            RuntimeReplayReferenceClosureBinding referenceClosureBinding =
-                null,
-            StoreRealm? snapshotRealm = null)
+        public static RuntimeStoresReplayCheckpointParticipant ForSession(RuntimeSessionContext context, StoreRealm realm, GameAssetLibraryLock assetLock, GameAssetTemplateCache templates, RuntimeReplayStoreScope storeScope, RuntimeReplayReferenceClosureBinding referenceClosureBinding = null, StoreRealm? snapshotRealm = null)
         {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            if (context.IsDisposed)
+                throw new ObjectDisposedException(nameof(RuntimeSessionContext));
+
+            return new RuntimeStoresReplayCheckpointParticipant(context.Stores, context.World, realm, assetLock, templates, storeScope, referenceClosureBinding, snapshotRealm);
+        }
+
+        private RuntimeStoresReplayCheckpointParticipant(RuntimeStoreRegistry stores, World world, StoreRealm realm, GameAssetLibraryLock assetLock, GameAssetTemplateCache templates, RuntimeReplayStoreScope storeScope, RuntimeReplayReferenceClosureBinding referenceClosureBinding, StoreRealm? snapshotRealm)
+        {
+            _stores = stores;
             _world = world != null && world.IsCreated
                 ? world
                 : throw new ArgumentException(
@@ -402,7 +414,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             for (var i = 0; i < _storeScope.Count; i++)
             {
                 var storeId = _storeScope.TakeStoreId(i);
-                if (!RuntimeStores.TryGetRuntimeStore(
+                if (!_stores.TryGetRuntimeStore(
                         storeId,
                         _realm,
                         out var store)
@@ -443,7 +455,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             }
 
             var activeStoreCount = 0;
-            foreach (var store in RuntimeStores.EnumerateStores(_realm))
+            foreach (var store in _stores.EnumerateStores(_realm))
             {
                 activeStoreCount++;
                 if (_storeScope.Contains(store.Id))
@@ -493,7 +505,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                 RuntimeStore store;
                 var hasStore = _captureStage != null
                     ? _captureStage.TryTakeStore(storeId, out store)
-                    : RuntimeStores.TryGetRuntimeStore(
+                    : _stores.TryGetRuntimeStore(
                         storeId,
                         _realm,
                         out store);
@@ -527,7 +539,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                 {
                     StoreId = store.Id,
                     Realm = store.Realm,
-                    NetDirection = RuntimeStores.GetNetDir(store.Id),
+                    NetDirection = _stores.GetNetDir(store.Id),
                     CapturedRevision = store.StoreRevision,
                     NextObjectId = store.NextObjectId,
                     HasRoot = authority.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out _),
@@ -681,12 +693,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             }
             return new RuntimePersistentPatchCodecContext(value =>
             {
-                if (!RuntimeStores.TryGetRuntimeStore(value.StoreId, _realm, out var store) || !store.IsRuntimeInstanceActive(value) || !Read(store).TryTakeObjectGuid(value.Id, out var objectGuid) || !objectGuid.isValid)
+                if (!_stores.TryGetRuntimeStore(value.StoreId, _realm, out var store) || !store.IsRuntimeInstanceActive(value) || !Read(store).TryTakeObjectGuid(value.Id, out var objectGuid) || !objectGuid.isValid)
                     throw new InvalidOperationException($"Runtime reference '{value.StoreId}/{value.Id}' epoch {value.Epoch} is absent from authoritative checkpoint membership.");
                 return new RuntimePatchObjectReference(value.StoreId, objectGuid);
             }, reference =>
             {
-                if (!RuntimeStores.TryGetRuntimeStore(reference.StoreId, _realm, out var store) || !Read(store).TryGetObjectId(reference.ObjectGuid, out var objectId))
+                if (!_stores.TryGetRuntimeStore(reference.StoreId, _realm, out var store) || !Read(store).TryGetObjectId(reference.ObjectGuid, out var objectId))
                     throw new InvalidOperationException($"Persistent runtime reference '{reference.StoreId}/{reference.ObjectGuid}' is absent from authoritative checkpoint membership.");
                 return new RuntimeInstance { StoreId = store.Id, Id = objectId, Epoch = store.Epoch };
             });
@@ -1047,7 +1059,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     var source = snapshot.Stores[i];
                     var staged = stagedById[source.StoreId];
                     staged.RestoreObjectIdAllocator(source.NextObjectId);
-                    RuntimeStores.FinalizeRestoredSnapshot(
+                    _stores.FinalizeRestoredSnapshot(
                         staged,
                         source.CapturedRevision);
                 }
@@ -1061,7 +1073,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                     {
                         try
                         {
-                            RuntimeStores.PublishPreparedRestoreStores(
+                            _stores.PublishPreparedRestoreStores(
                                 stagedStores,
                                 directions,
                                 replaceRealm: false);
@@ -1071,7 +1083,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                             // Publication can commit before a binding observer throws.
                             // The registry, rather than callback completion, owns this boundary.
                             if (stagedStores.All(store =>
-                                    RuntimeStores.TryGetRuntimeStore(store.Id, store.Realm, out var published)
+                                    _stores.TryGetRuntimeStore(store.Id, store.Realm, out var published)
                                     && ReferenceEquals(published, store)))
                             {
                                 stage.MarkPublished();
@@ -1100,7 +1112,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                  storeIndex++)
             {
                 var source = snapshot.Stores[storeIndex];
-                var staged = RuntimeStores.PrepareRestoreStore(
+                var staged = _stores.PrepareRestoreStore(
                     source.StoreId,
                     _realm);
                 stagedStores.Add(staged);

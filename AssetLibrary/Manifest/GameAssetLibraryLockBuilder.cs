@@ -20,7 +20,10 @@ namespace DingoGameObjectsCMS.AssetLibrary
             return Build(templateCache, mountedModules, null);
         }
 
-        public static GameAssetLibraryLock Build(GameAssetTemplateCache templateCache, IReadOnlyList<ModPackage> mountedModules, PrefabGameAssetDefinitions prefabDefinitions)
+        public static GameAssetLibraryLock Build(GameAssetTemplateCache templateCache, IReadOnlyList<ModPackage> mountedModules, PrefabGameAssetDefinitions prefabDefinitions, NativePrefabOverridePolicy prefabPolicy = NativePrefabOverridePolicy.InstanceWins) =>
+            Build(templateCache, mountedModules, prefabDefinitions, prefabPolicy, null);
+
+        internal static GameAssetLibraryLock Build(GameAssetTemplateCache templateCache, IReadOnlyList<ModPackage> mountedModules, PrefabGameAssetDefinitions prefabDefinitions, NativePrefabOverridePolicy prefabPolicy, GameAssetContentVariants variants)
         {
             if (templateCache == null)
                 throw new ArgumentNullException(nameof(templateCache));
@@ -32,9 +35,11 @@ namespace DingoGameObjectsCMS.AssetLibrary
                 throw new InvalidOperationException("Prefab GameAsset definitions require native content hashes. Reconcile the prefab index before building the session library.");
 
             var assetLock = new GameAssetLibraryLock();
+            var nativeOverrides = new NativePrefabContentOverrides(prefabPolicy);
             var latestByIdentity = new Dictionary<string, GameAsset>(
                 StringComparer.Ordinal);
             var authoredAssets = new List<GameAsset>();
+            var skippedAssetRequests = new HashSet<string>(StringComparer.Ordinal);
             var moduleIds = new HashSet<string>(StringComparer.Ordinal);
             var orderedModules = mountedModules
                 .OrderBy(module => module?.ModuleId, StringComparer.Ordinal)
@@ -64,8 +69,16 @@ namespace DingoGameObjectsCMS.AssetLibrary
                      assetIndex++)
                 {
                     var authored = module.Assets[assetIndex];
-                    if (!module.TryGet(authored.Key, out var asset)
-                        || asset is not GameAsset gameAsset)
+                    if (nativeOverrides.TryRead(module, authored.Key, prefabDefinitions))
+                        continue;
+                    var loaded = module.TryGet(authored.Key, out var asset, out var skippedUnknownType);
+                    if (skippedUnknownType)
+                    {
+                        skippedAssetRequests.Add(GameAssetRequestKey.Normalize(authored.Key));
+                        skippedAssetRequests.Add(GameAssetRequestKey.Normalize(BuildIdentityRequest(authored.Key)));
+                        continue;
+                    }
+                    if (!loaded || asset is not GameAsset gameAsset)
                     {
                         throw new InvalidOperationException(
                             $"Mounted asset '{authored.Key}' is not a loadable {nameof(GameAsset)}.");
@@ -75,8 +88,9 @@ namespace DingoGameObjectsCMS.AssetLibrary
                 }
             }
 
-            if (prefabDefinitions != null)
-                authoredAssets.AddRange(prefabDefinitions.Assets);
+            var nativeAssets = prefabDefinitions?.PrepareNativeMount(nativeOverrides, variants);
+            if (nativeAssets != null)
+                authoredAssets.AddRange(nativeAssets);
 
             var exactKeys = new HashSet<string>(StringComparer.Ordinal);
             var guids = new Dictionary<UnityEngine.Hash128, GameAssetKey>();
@@ -106,27 +120,29 @@ namespace DingoGameObjectsCMS.AssetLibrary
                     gameAsset);
             }
 
+            prefabDefinitions?.RegisterAliases(assetLock);
             if (prefabDefinitions != null)
                 authoredAssets.AddRange(prefabDefinitions.RegisterOverrides(assetLock, templateCache));
 
             if (prefabDefinitions?.Assets.Count > 0)
-                assetLock.SetMod(new GameAssetLibraryLockMod(PrefabGameAssetDefinitions.MOD, 1, string.Empty, CalculateNativeModuleHash(templateCache, prefabDefinitions)));
+                assetLock.SetMod(new GameAssetLibraryLockMod(PrefabGameAssetDefinitions.MOD, 1, string.Empty, CalculateNativeModuleHash(templateCache, prefabDefinitions.NativeContentHash, nativeAssets, nativeOverrides)));
 
             GameAssetDerivedAssetRegistrar.RegisterAuthoredOverrides(
                 assetLock,
                 templateCache,
-                authoredAssets);
+                authoredAssets,
+                request => skippedAssetRequests.Contains(GameAssetRequestKey.Normalize(request)));
 
             return assetLock.Seal();
         }
 
-        private static string CalculateNativeModuleHash(GameAssetTemplateCache templateCache, PrefabGameAssetDefinitions prefabDefinitions)
+        private static string CalculateNativeModuleHash(GameAssetTemplateCache templateCache, string nativeContentHash, IReadOnlyList<GameAsset> nativeAssets, NativePrefabContentOverrides nativeOverrides)
         {
             using var writer = new CanonicalPatchBinaryWriter();
             writer.WriteUInt32(1);
-            writer.WriteString(prefabDefinitions.NativeContentHash);
-            writer.WriteInt32(prefabDefinitions.Assets.Count);
-            foreach (var asset in prefabDefinitions.Assets.OrderBy(asset => GameAssetRequestKey.Normalize(asset.Key), StringComparer.Ordinal))
+            writer.WriteString(nativeContentHash);
+            writer.WriteInt32(nativeAssets.Count);
+            foreach (var asset in nativeAssets.OrderBy(asset => GameAssetRequestKey.Normalize(asset.Key), StringComparer.Ordinal))
             {
                 var blueprint = templateCache.GetOrCreate(new GameAssetReference(asset.Key), asset);
                 writer.WriteString(asset.Key.Mod);
@@ -136,6 +152,8 @@ namespace DingoGameObjectsCMS.AssetLibrary
                 writer.WriteHash128(asset.GUID);
                 writer.WriteString(blueprint.Asset.MaterializedContentHash);
             }
+            if (nativeOverrides.HasChanges)
+                nativeOverrides.WriteFingerprint(writer);
             using var hash = SHA256.Create();
             return BitConverter.ToString(hash.ComputeHash(writer.ToArray())).Replace("-", string.Empty).ToLowerInvariant();
         }
@@ -172,7 +190,7 @@ namespace DingoGameObjectsCMS.AssetLibrary
                 || string.IsNullOrWhiteSpace(entry.MaterializedContentHash))
                 return false;
 
-            if (!IsLatestVersionRequest(key) && !KeysEqual(key, entry.ResolvedKey))
+            if (!IsLatestVersionRequest(key) && !KeysEqual(key, entry.ResolvedKey) && !assetLock.IsAliasFor(key, entry.ResolvedKey))
                 return false;
 
             if (!entry.HasResolvedAsset)

@@ -3,17 +3,23 @@ using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.AssetObjects.Authoring;
+using DingoGameObjectsCMS.Serialization;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using UnityEngine.TestTools;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve, HideInTypeMenu, GameAssetSetupOrder(-10)]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.prefab-early", FormerNames = new[] { nameof(PrefabAuthoringEarly_GAC) })]
     public class PrefabAuthoringEarly_GAC : GameAssetComponent { }
 
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.prefab-alpha", FormerNames = new[] { nameof(PrefabAuthoringAlpha_GAC) })]
     public class PrefabAuthoringAlpha_GAC : GameAssetComponent
     {
         public int Value;
@@ -22,12 +28,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.prefab-beta", FormerNames = new[] { nameof(PrefabAuthoringBeta_GAC) })]
     public class PrefabAuthoringBeta_GAC : GameAssetComponent { }
 
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.prefab-derived-alpha", FormerNames = new[] { nameof(PrefabAuthoringDerivedAlpha_GAC) })]
     public class PrefabAuthoringDerivedAlpha_GAC : PrefabAuthoringAlpha_GAC { }
 
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class PrefabAuthoringTransformConverter : GameAssetAuthoringConverter
     {
         public int Offset;
@@ -47,6 +58,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class PrefabAuthoringDuplicateConverter : GameAssetAuthoringConverter
     {
         public override Type SourceComponentType => typeof(Transform);
@@ -58,6 +70,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class PrefabAuthoringNullConverter : GameAssetAuthoringConverter
     {
         public bool NullList;
@@ -71,6 +84,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class PrefabAuthoringThrowingConverter : GameAssetAuthoringConverter
     {
         public override Type SourceComponentType => typeof(Transform);

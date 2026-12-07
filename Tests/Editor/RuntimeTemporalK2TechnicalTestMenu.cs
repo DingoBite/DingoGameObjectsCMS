@@ -1,4 +1,4 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.IO;
 using UnityEditor;
@@ -12,7 +12,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     [InitializeOnLoad]
     public static class RuntimeTemporalK2TechnicalTestMenu
     {
-        public const string MENU = "DingoCMS/Technical Tests/Run Temporal Protocol Harness";
+        public const string MENU = "Technical Tests/Dingo CMS/Protocol/Run Temporal Protocol Tests";
         public const string ACTIVE_KEY = "DingoCMS.TemporalK2TechnicalTests.Active";
         public const string RESULT_DIRECTORY = "Temp/K2Phase6";
         public const string RESULT_PATH = RESULT_DIRECTORY + "/temporal-k2-technical-tests.xml";

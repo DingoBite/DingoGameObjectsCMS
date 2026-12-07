@@ -1,6 +1,6 @@
 using System;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
-using DingoGameObjectsCMS.Stores;
+using DingoGameObjectsCMS.Sessions;
 using UnityEngine;
 
 namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
@@ -18,12 +18,18 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             _decode = decode ?? throw new ArgumentNullException(nameof(decode));
         }
 
-        public static RuntimePersistentPatchCodecContext ForActiveRealm(StoreRealm realm)
+        public static RuntimePersistentPatchCodecContext ForActiveRealm(RuntimeSessionContext context, StoreRealm realm)
         {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            if (context.IsDisposed)
+                throw new ObjectDisposedException(nameof(RuntimeSessionContext));
+
+            var stores = context.Stores;
             return new RuntimePersistentPatchCodecContext(
                 value =>
                 {
-                    if (!RuntimeStores.TryGetRuntimeStore(value.StoreId, realm, out var store)
+                    if (!stores.TryGetRuntimeStore(value.StoreId, realm, out var store)
                         || !store.IsRuntimeInstanceActive(value)
                         || !store.TryTakeRO(value.Id, out var runtimeObject)
                         || runtimeObject == null
@@ -37,7 +43,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
                 },
                 reference =>
                 {
-                    if (!RuntimeStores.TryGetRuntimeStore(reference.StoreId, realm, out var store)
+                    if (!stores.TryGetRuntimeStore(reference.StoreId, realm, out var store)
                         || !store.TryTakeRO(reference.ObjectGuid, out var runtimeObject)
                         || runtimeObject == null)
                     {

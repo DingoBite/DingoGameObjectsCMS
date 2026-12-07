@@ -5,14 +5,17 @@ using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Entities;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeStoreFlushStateTestComponent : GameRuntimeComponent
     {
     }
@@ -21,6 +24,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     {
         private const uint COMPONENT_TYPE_ID = uint.MaxValue;
         private World _world;
+        private RuntimeSessionTestScope _session;
         private RuntimeStore _store;
         private GameObject _ownedCoroutineParent;
 
@@ -33,19 +37,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _ownedCoroutineParent.AddComponent<CoroutineParent>();
             }
 
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeStoreFlushStateTests));
-            RuntimeStores.SetupWorld(_world);
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeStoreFlushStateTests), preserveInstalledRuntimeTypes: true);
+            _world = _session.World;
             _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _store = RuntimeStores.GetOrAddRuntimeStore("flush-state-tests");
+            _store = _session.Session.Stores.GetOrAddRuntimeStore("flush-state-tests");
         }
 
         [TearDown]
         public void TearDown()
         {
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            _session?.Dispose();
             if (_ownedCoroutineParent != null)
                 Object.DestroyImmediate(_ownedCoroutineParent);
         }
@@ -192,8 +193,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 inProgressBeforeRemoval = _store.IsFlushInProgress;
                 retiredBeforeRemoval = _store.Retired;
                 removed = matchGeneration
-                    ? RuntimeStores.RemoveRuntimeStore(_store.Id, _store.StoreGeneration, _store.Realm)
-                    : RuntimeStores.RemoveRuntimeStore(_store.Id, _store.Realm);
+                    ? _session.Session.Stores.RemoveRuntimeStore(_store.Id, _store.StoreGeneration, _store.Realm)
+                    : _session.Session.Stores.RemoveRuntimeStore(_store.Id, _store.Realm);
                 inProgressAfterRemoval = _store.IsFlushInProgress;
                 retiredAfterRemoval = _store.Retired;
             };
@@ -209,7 +210,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(retiredAfterRemoval, Is.True);
             Assert.That(_store.Retired, Is.True);
             Assert.That(_store.IsFlushInProgress, Is.False);
-            Assert.That(RuntimeStores.GetRuntimeStore(_store.Id, _store.Realm), Is.Null);
+            Assert.That(_session.Session.Stores.GetRuntimeStore(_store.Id, _store.Realm), Is.Null);
         }
 
         private void QueueAllPublishStages()

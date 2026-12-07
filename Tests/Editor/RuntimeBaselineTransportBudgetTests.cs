@@ -1,9 +1,8 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 
 using System;
 using System.Text.RegularExpressions;
-using DingoGameObjectsCMS.Mirror.Protocol;
-using Mirror;
+using DingoGameObjectsCMS.Protocol;
 using NUnit.Framework;
 using Unity.Collections;
 using UnityEngine;
@@ -16,12 +15,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void SessionManifest_ExactPackedBudgetRejectsBeforeTheHandshakePublishesManifestSent()
         {
-            var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = new string('b', 2048), RuntimeSchemaHash = "schema", AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(Array.Empty<RuntimeAssetCatalogEntry>()), ResourceCatalogHash = "resources", StateStreamCatalogHash = "streams" };
+            var descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = new string('b', 2048), RuntimeSchemaHash = "schema", AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(Array.Empty<RuntimeAssetCatalogEntry>()), ResourceCatalogHash = "resources", StateStreamCatalogHash = "streams" };
             var template = new RuntimeSessionManifestTemplate(descriptor, Array.Empty<RuntimeAssetCatalogEntry>(), Array.Empty<RuntimeStoreCatalogEntry>());
             var message = template.CreateSnapshot(1).ToWireManifest();
             message.AssignedConnectionId = 7;
-            using var writer = NetworkWriterPool.Get();
-            NetworkMessages.Pack(message, writer);
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(message, writer);
             Assert.That(RuntimeSessionManifestTransportBudget.Validate(message, writer.Position).Accepted, Is.True);
             var rejected = RuntimeSessionManifestTransportBudget.Validate(message, writer.Position - 1);
             Assert.That(rejected.Accepted, Is.False);
@@ -40,7 +39,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void SessionManifest_PreflightExceptionIsReportedAndCannotPublishManifestSent()
         {
-            var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "build", RuntimeSchemaHash = "schema", AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(Array.Empty<RuntimeAssetCatalogEntry>()), ResourceCatalogHash = "resources", StateStreamCatalogHash = "streams" };
+            var descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "build", RuntimeSchemaHash = "schema", AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(Array.Empty<RuntimeAssetCatalogEntry>()), ResourceCatalogHash = "resources", StateStreamCatalogHash = "streams" };
             var template = new RuntimeSessionManifestTemplate(descriptor, Array.Empty<RuntimeAssetCatalogEntry>(), Array.Empty<RuntimeStoreCatalogEntry>());
             var handshake = new RuntimeSessionServerHandshake(1, template);
             LogAssert.Expect(LogType.Exception, new Regex("scripted manifest preparation failure"));
@@ -53,7 +52,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
-        public void Split_UsesMirrorReliablePacketBudgetAndStillReassembles()
+        public void Split_UsesReliableDatagramBudgetAndStillReassembles()
         {
             const int reliablePacketBytes = 1_150;
             var store = new NetStoreRef(
@@ -93,13 +92,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Is.EqualTo(
                     (payload.Length + payloadCapacity - 1)
                     / payloadCapacity));
-            var maxPackedBytes = reliablePacketBytes
-                                 - Batcher.MaxMessageOverhead(
-                                     reliablePacketBytes);
+            var maxPackedBytes = reliablePacketBytes;
             for (var i = 0; i < chunks.Count; i++)
             {
-                using var writer = NetworkWriterPool.Get();
-                NetworkMessages.Pack(
+                using var writer = new RuntimeWireWriter();
+                RuntimeWireCodec.Pack(
                     new RtBaselineChunk { Value = chunks[i] },
                     writer);
                 Assert.That(

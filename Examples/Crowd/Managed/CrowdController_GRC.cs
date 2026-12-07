@@ -7,10 +7,12 @@ using Unity.Entities;
 using Unity.Mathematics;
 using Unity.Transforms;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Examples.Crowd.Managed
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp")]
     public sealed class CrowdController_GRC : GameRuntimeComponent<CrowdController_GRC>
     {
         public int CrowdCount = 8;
@@ -72,6 +74,7 @@ namespace DingoGameObjectsCMS.Examples.Crowd.Managed
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp")]
     public sealed class CrowdAgent_GRC : GameRuntimeComponent<CrowdAgent_GRC>
     {
         public int Index;

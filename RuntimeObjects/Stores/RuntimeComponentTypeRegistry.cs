@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
@@ -36,6 +37,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 #endif
 
         public static bool IsInitialized { get; private set; }
+        // static: 3 — identify each installation or restoration of the runtime component table.
         public static ulong InitializationVersion { get; private set; }
         public static int Count => _typeById.Count;
         public static string RegistryHash { get; private set; }
@@ -113,15 +115,21 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             }
 
             var builder = new StringBuilder();
+            var owners = new Dictionary<(string AssemblyName, string FullName), Type>();
             foreach (var entry in entries.Where(entry => entry != null).OrderBy(entry => entry.Id))
             {
                 var type = entry.RuntimeType
                            ?? throw new TypeLoadException($"Active compiled runtime component entry id={entry.Id} requires RuntimeType = typeof(T).");
+                var persisted = type.GetCustomAttribute<RuntimeComponentRegistryIdentityAttribute>();
+                var identity = (AssemblyName: persisted?.AssemblyName ?? type.Assembly.GetName().Name, FullName: persisted?.FullName ?? type.FullName);
+                if (owners.TryGetValue(identity, out var owner) && owner != type)
+                    throw new InvalidOperationException($"Runtime components '{owner.FullName}' and '{type.FullName}' both claim registry identity '{identity.AssemblyName}:{identity.FullName}'.");
+                owners[identity] = type;
                 builder.Append(entry.Id)
                     .Append('|')
-                    .Append(type.Assembly.GetName().Name)
+                    .Append(identity.AssemblyName)
                     .Append('|')
-                    .Append(type.FullName)
+                    .Append(identity.FullName)
                     .Append('\n');
             }
 
@@ -146,11 +154,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public static void InitializeFromManifest(Manifest manifest)
         {
+            StartupConfigurationLease.UpdateConfiguration(() =>
+            {
 #if UNITY_EDITOR
-            // An independent initialization owns the registry from this point on.
-            _initializationScope = null;
+                // An independent initialization owns the registry from this point on.
+                _initializationScope = null;
 #endif
-            InitializeManifest(manifest);
+                InitializeManifest(manifest);
+            });
         }
 
 #if UNITY_EDITOR
@@ -161,18 +172,22 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         /// </summary>
         public static IDisposable InitializeScoped(Manifest manifest)
         {
-            var scope = new InitializationScope();
-            _initializationScope = scope;
-            try
+            InitializationScope scope = null;
+            StartupConfigurationLease.UpdateConfiguration(() =>
             {
-                InitializeManifest(manifest);
-                return scope;
-            }
-            catch
-            {
-                scope.Dispose();
-                throw;
-            }
+                scope = new InitializationScope();
+                _initializationScope = scope;
+                try
+                {
+                    InitializeManifest(manifest);
+                }
+                catch
+                {
+                    scope.Dispose();
+                    throw;
+                }
+            });
+            return scope;
         }
 #endif
 
@@ -259,6 +274,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             private bool _disposed;
 
             public void Dispose()
+            {
+                if (!_disposed)
+                    StartupConfigurationLease.UpdateConfiguration(Restore);
+            }
+
+            private void Restore()
             {
                 if (_disposed)
                     return;

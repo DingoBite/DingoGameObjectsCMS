@@ -1,4 +1,4 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.IO;
 using UnityEditor;
@@ -12,7 +12,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     [InitializeOnLoad]
     public static class RuntimeTickInputPerformanceMenu
     {
-        public const string MENU = "DingoCMS/Technical Tests/Measure Tick Input and Replay Performance";
+        public const string MENU = "Technical Tests/Dingo CMS/Benchmarks/Tick Input/Measure Tick Input and Replay Performance";
         public const string TEST_NAME = "DingoGameObjectsCMS.Tests.Editor.RuntimeTickInputPerformanceTests.MeasureInputWindowsAndPreparedReplayDepths";
         public const string XML_PATH = RuntimeTickInputPerformanceTests.RESULT_DIRECTORY + "/input-replay.xml";
         private const string ACTIVE_KEY = "DingoCMS.TickInputPerformance257.Active";

@@ -1,5 +1,10 @@
 # Confirmed roots and closed schema workspaces
 
+A temporal operation resolves its Stores from the owning session. The
+membership validation version belongs to each Store, so changes in another World
+cannot invalidate a session's selected Stores. A replay operation keeps the
+originating life and validates its Store handles again before publication.
+
 `RuntimeTemporalState` is composed by `RuntimeTemporalHistory.TryCreateState`
 from an exact available completed capture. The capture must still match the
 enrolled bindings and live Store publication metadata. One state owner may be
@@ -168,9 +173,10 @@ is unchanged. Exact registration/lifetime, operation identity, cancellation and
 publication admission are still checked at each boundary. Selected write or
 membership changes force the original full scan; a cache miss is not itself a
 stale operation. Active structural scopes and saturated certificates disable
-reuse. A conservative global GRO membership certificate also covers unbound
-backend edits after ClearRuntimeContext; unrelated composition changes can
-therefore cause a rescan without invalidating the selected state.
+reuse. Each Store owns its membership version. Deserialization of an unlinked
+GRO leaves Store versions unchanged. Clearing an object's runtime link
+invalidates the previous Store's certificate. A selected component on an object
+that remains indexed without its runtime link is checked on every read.
 
 Immutable frames and initialized State bindings use sorted enrolment indexes
 with full handle equality. Numeric collisions cannot select another owner or

@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 
 namespace DingoGameObjectsCMS.Serialization
 {
@@ -7,17 +8,19 @@ namespace DingoGameObjectsCMS.Serialization
         private static IRuntimePayloadSerializer _serializer = CreateDefaultSerializer();
 
         public static IRuntimePayloadSerializer Current =>
-            _serializer ?? throw new InvalidOperationException(
+            Volatile.Read(ref _serializer) ?? throw new InvalidOperationException(
                 "Runtime payload serializer is not configured. Register one via RuntimePayloadSerialization.SetSerializer(...).");
 
         public static void SetSerializer(IRuntimePayloadSerializer serializer)
         {
-            _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
+            if (serializer == null)
+                throw new ArgumentNullException(nameof(serializer));
+            StartupConfigurationLease.UpdateConfiguration(() => Volatile.Write(ref _serializer, serializer));
         }
 
         public static void ResetToDefault()
         {
-            _serializer = CreateDefaultSerializer();
+            StartupConfigurationLease.UpdateConfiguration(() => Volatile.Write(ref _serializer, CreateDefaultSerializer()));
         }
 
         private static IRuntimePayloadSerializer CreateDefaultSerializer()

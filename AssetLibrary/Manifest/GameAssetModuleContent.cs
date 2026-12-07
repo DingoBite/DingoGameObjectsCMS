@@ -94,6 +94,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
         public bool IsDiskBacked => _storage.IsDiskBacked;
         public string ModuleId { get; }
         public int ManifestVersion { get; }
+        public IReadOnlyList<string> ContentTypes { get; }
         public string GeneratedUtc { get; }
         public IReadOnlyList<GameAssetModuleAssetEntry> Assets { get; }
         public IReadOnlyList<GameAssetModuleFileEntry> Files { get; }
@@ -109,6 +110,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             _preparedDocuments = preparedDocuments;
             ModuleId = source.ModuleId;
             ManifestVersion = source.ManifestVersion;
+            ContentTypes = source.ContentTypes;
             GeneratedUtc = source.GeneratedUtc;
             Assets = source.Assets;
             Files = source.Files;
@@ -150,6 +152,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             }
 
             ManifestVersion = manifest.ManifestVersion;
+            ContentTypes = manifest.ContentTypes == null ? null : Array.AsReadOnly(manifest.ContentTypes.ToArray());
             GeneratedUtc = manifest.GeneratedUtc;
             var sourceAssets = manifest.Assets
                                ?? new List<ModManifestEntry>();
@@ -300,14 +303,17 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
         public static GameAssetModuleContentSnapshot ScanDiskBacked(string moduleRoot, string expectedModuleId, CancellationToken cancellation, params string[] excludedRelativePaths)
             => ScanCore(moduleRoot, expectedModuleId, true, cancellation, excludedRelativePaths);
 
-        private static GameAssetModuleContentSnapshot ScanCore(string moduleRoot, string expectedModuleId, bool diskBacked, CancellationToken cancellation, string[] excludedRelativePaths)
+        internal static GameAssetModuleContentSnapshot ScanOwnedDiskBacked(string moduleRoot, string moduleId) =>
+            ScanCore(moduleRoot, moduleId, true, default, Array.Empty<string>(), ownsRoot: true);
+
+        private static GameAssetModuleContentSnapshot ScanCore(string moduleRoot, string expectedModuleId, bool diskBacked, CancellationToken cancellation, string[] excludedRelativePaths, bool ownsRoot = false)
         {
             var root = RequireModuleRoot(moduleRoot);
             expectedModuleId = RequireCanonicalModuleId(expectedModuleId);
             var exclusions = BuildExclusions(excludedRelativePaths);
 
             var firstDisk = diskBacked ? new DiskGameAssetModuleStorage(root) : null;
-            var disk = diskBacked ? new DiskGameAssetModuleStorage(root) : null;
+            var disk = diskBacked ? new DiskGameAssetModuleStorage(root, ownsRoot) : null;
             using var firstStorage = firstDisk?.AcquireLease();
             using var storage = disk?.AcquireLease();
             var firstCapture = CaptureFiles(root, exclusions, firstDisk, firstStorage, cancellation);
@@ -509,6 +515,20 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             CancellationToken cancellation)
         {
             var result = new List<GameAssetModuleContentFile>();
+            VisitModuleFiles(root, exclusions, cancellation, (relativePath, physicalPath) =>
+            {
+                result.Add(disk != null ? new GameAssetModuleContentFile(disk.CaptureEntry(relativePath, Classify(relativePath), cancellation), storage) : new GameAssetModuleContentFile(relativePath, Classify(relativePath), File.ReadAllBytes(physicalPath)));
+            });
+            result.Sort((left, right) => StringComparer.Ordinal.Compare(left.RelativePath, right.RelativePath));
+            ValidateUniquePaths(result);
+            return result;
+        }
+
+        internal static void VisitModuleFiles(string root, Action<string, string> visit) =>
+            VisitModuleFiles(RequireModuleRoot(root), null, default, visit);
+
+        private static void VisitModuleFiles(string root, HashSet<string> exclusions, CancellationToken cancellation, Action<string, string> visit)
+        {
             var directories = new Stack<string>();
             directories.Push(root);
             while (directories.Count > 0)
@@ -540,20 +560,13 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                     {
                         continue;
                     }
-                    if (exclusions.Contains(relativePath))
+                    if (exclusions?.Contains(relativePath) == true)
                     {
                         continue;
                     }
-                    result.Add(disk != null ? new GameAssetModuleContentFile(disk.CaptureEntry(relativePath, Classify(relativePath), cancellation), storage) : new GameAssetModuleContentFile(relativePath, Classify(relativePath), File.ReadAllBytes(diskFiles[index])));
+                    visit(relativePath, diskFiles[index]);
                 }
             }
-
-            result.Sort((left, right) =>
-                StringComparer.Ordinal.Compare(
-                    left.RelativePath,
-                    right.RelativePath));
-            ValidateUniquePaths(result);
-            return result;
         }
 
         private static bool HaveIdenticalContent(

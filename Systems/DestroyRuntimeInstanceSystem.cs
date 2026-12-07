@@ -1,4 +1,5 @@
 using DingoGameObjectsCMS.RuntimeObjects;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using Unity.Collections;
 using Unity.Entities;
@@ -17,6 +18,9 @@ namespace DingoGameObjectsCMS.Systems
     {
         protected override void OnUpdate()
         {
+            if (!RuntimeSessionWorldBinding.TryGetStores(World, out var stores))
+                return;
+
             using var ecb = new EntityCommandBuffer(Allocator.Temp);
             var destroyStateLookup = SystemAPI.GetComponentLookup<RuntimeEntityDestroyState>(isReadOnly: false);
             
@@ -25,8 +29,8 @@ namespace DingoGameObjectsCMS.Systems
                 if (destroyStateLookup.HasComponent(e) && destroyStateLookup[e].Pending != 0)
                     continue;
 
-                var store = r.ValueRO.Instance.ResolveStore(r.ValueRO.Realm);
-                if (store != null && store.Remove(r.ValueRO.Instance.Id, ecb, out var instanceE))
+                if (r.ValueRO.Instance.TryResolveActiveStore(stores, r.ValueRO.Realm, out var store)
+                    && store.Remove(r.ValueRO.Instance.Id, ecb, out var instanceE))
                 {
                     if (instanceE != e)
                         ecb.DestroyEntity(e);

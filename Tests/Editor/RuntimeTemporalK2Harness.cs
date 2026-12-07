@@ -1,22 +1,22 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetObjects;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
+using DingoGameObjectsCMS.Transport;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
-using DingoUnityExtensions;
-using Mirror;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using Unity.Collections;
-using Unity.Entities;
 using Unity.Mathematics;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -71,8 +71,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private readonly RuntimeCoherentSampleProfile _profile;
         private readonly RuntimeCoherentSampleProfileRegistry _profiles;
         private readonly RuntimeTemporalComponentHandle[] _clientComponents = new RuntimeTemporalComponentHandle[2];
-        private readonly World _world;
-        private readonly GameObject _coroutineParent;
+        private readonly RuntimeSessionTestScope _scope;
+        private readonly RuntimeSessionContext _replica;
         private readonly GameAsset _asset;
         private readonly GameAssetTemplateCache _templates;
         private readonly IDisposable _registryScope;
@@ -145,20 +145,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
             ClientBudget = new RuntimeTemporalHistoryBudget(64 * 1024 * 1024, 512);
             try
             {
-                RuntimeStores.ResetState();
                 _registryScope = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(1, typeof(RuntimeInputConsumptionAtomTestCommand)) }, ReservedIds = new List<int>() });
-                if (CoroutineParent.GetNoCheck() == null)
-                {
-                    _coroutineParent = new GameObject(nameof(RuntimeTemporalK2Harness));
-                    _coroutineParent.AddComponent<CoroutineParent>();
-                }
-                _world = new World(nameof(RuntimeTemporalK2Harness));
-                RuntimeStores.SetupWorld(_world);
-                _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
+                _scope = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, label: nameof(RuntimeTemporalK2Harness), preserveInstalledRuntimeTypes: true);
+                _replica = _scope.AddPeer(RuntimeExecutionRole.ClientReplica, "K2 replica");
                 _codecs = new RuntimePatchCodecRegistry(RuntimeInputConsumptionAtomFixtureGenerated.CATALOG_HASH);
                 _codecs.Register(new RuntimeInputConsumptionAtomFixtureGenerated_CommandCodec_1());
                 _inputs = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
-                TickServer = Own(new RuntimeTickInputServerCoordinator(_inputs));
+                TickServer = Own(new RuntimeTickInputServerCoordinator(_inputs, life: _scope.Life));
                 _templates = new GameAssetTemplateCache(_codecs, RuntimeTemplatePatchCodecContext.Instance);
                 var key = new GameAssetKey("test", "runtime", "k2_synthetic", "1.0.0");
                 _asset = ScriptableObject.CreateInstance<GameAsset>();
@@ -170,7 +163,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 var catalog = RuntimeSessionAssetCatalog.FromLock(assets);
                 for (var i = 0; i < 2; i++)
                 {
-                    ServerStores[i] = RuntimeStores.GetOrAddRuntimeStore(new FixedString32Bytes($"k2-synthetic-{i}"));
+                    ServerStores[i] = _scope.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes($"k2-synthetic-{i}"));
                     ActorIds[i] = ServerStores[i].Spawn(new GameAssetInstance(Hash128.Compute($"k2-synthetic-{i}"), new GameAssetReference(key), null), assets, _templates).InstanceId;
                     SetInitialValue(ServerStores[i], ActorIds[i]);
                 }
@@ -182,13 +175,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _profiles = new RuntimeCoherentSampleProfileRegistry();
                 _profiles.Register(_profile);
                 _profiles.Seal();
-                var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = FIXTURE_VERSION, RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), StateStreamCatalogHash = streams.CatalogHash, InputCatalogHash = _inputs.CatalogHash, InputConsumptionCatalogHash = _inputs.ConsumptionCatalogHash, CoherentSampleCatalogHash = _profiles.CatalogHash, SupportedFeatures = RuntimeProtocolFeatures.TickInput | RuntimeProtocolFeatures.CoherentSamples };
+                var descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = FIXTURE_VERSION, RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), StateStreamCatalogHash = streams.CatalogHash, InputCatalogHash = _inputs.CatalogHash, InputConsumptionCatalogHash = _inputs.ConsumptionCatalogHash, CoherentSampleCatalogHash = _profiles.CatalogHash, SupportedFeatures = RuntimeProtocolFeatures.TickInput | RuntimeProtocolFeatures.CoherentSamples };
                 var manifest = new RuntimeSessionManifestTemplate(descriptor, catalog.ManifestEntries, ServerStores.Select(store => new RuntimeStoreCatalogEntry { StoreId = store.Id, StoreGeneration = store.StoreGeneration }).ToArray());
-                var serverContext = new RuntimeProtocolContext(manifest, catalog, assets, _templates, _codecs, policies, _world, streams, inputSchema: _inputs, coherentSampleProfiles: _profiles, tickInputs: TickServer);
+                var serverContext = new RuntimeProtocolContext(manifest, catalog, assets, _templates, _codecs, policies, _scope.World, streams, inputSchema: _inputs, coherentSampleProfiles: _profiles, tickInputs: TickServer, life: _scope.Life);
                 RuntimeSessionManifestSnapshot offeredManifest = null;
-                Server = Own(new RuntimeProtocolServerCoordinator(serverContext, new RuntimeProtocolServerOutput((_, value) => offeredManifest = value, (_, code, detail) => Rejections.Add($"server:{code}:{detail}"), (_, value) => Client.ReceiveBaselineChunk(value, Now), (_, value) => Client.ReceiveDelta(value, Now), (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, tickInputOwnership: (_, value) => OfferToClient(Channels.Unreliable, new RtTickInputOwnership { Value = value }), tickInputReceipt: (_, value) => { Receipts.Add(value); OfferToClient(Channels.Reliable, new RtTickInputReceipt { Value = value }); }, tickInputRetired: (_, binding, reason) => OfferToClient(Channels.Reliable, new RtTickInputRetired { Binding = binding, Reason = reason }), coherentSampleFragment: (_, value) => { OfferedFragments.Add(value); OfferToClient(Channels.Unreliable, new RtCoherentSampleFragment { Value = value }); }, coherentSamplePayloadBytes: _ => RuntimeCoherentSampleTransportBudget.GetPayloadBudget(_packetBudgetBytes), coherentSampleRetired: (_, stream, reason) => OfferToClient(Channels.Reliable, new RtCoherentSampleRetired { Stream = stream, Reason = reason }), coherentSampleRetirement: (_, value) => OfferToClient(Channels.Reliable, new RtCoherentSampleRetirement { Value = value })), firstSessionId: Stream.SessionId));
-                var clientContext = new RuntimeProtocolContext(new RuntimeSessionClientExpectation(descriptor, manifest.Assets, ServerStores.Select(store => store.Id.ToString()).ToArray()), catalog, assets, _templates, _codecs, policies, _world, streams, inputSchema: _inputs, coherentSampleProfiles: _profiles);
-                Client = Own(new RuntimeProtocolClientCoordinator(clientContext, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (code, detail) => Rejections.Add($"client:{code}:{detail}"), ack => Server.ReceiveAck(ConnectionId, ack), _ => { }, _ => { }, tickInput: value => OfferToServer(Channels.Unreliable, new RtTickInputPacket { Value = value }), tickInputFitsTransport: value => RuntimeTickInputTransportBudget.Fits(value, _packetBudgetBytes), coherentSampleDecoded: value => { Decoded.Add(value); OfferToServer(Channels.Reliable, new RtCoherentSampleDecoded { Value = value }); }, coherentSampleApplied: value => { Applied.Add(value); OfferToServer(Channels.Reliable, new RtCoherentSampleApplied { Value = value }); }, coherentSampleRecovery: value => { Recoveries.Add(value); OfferToServer(Channels.Reliable, new RtCoherentSampleRecovery { Value = value }); }, coherentSampleRetired: (stream, reason) => OfferToServer(Channels.Reliable, new RtCoherentSampleRetired { Stream = stream, Reason = reason }), tickInputRetired: (binding, reason) => OfferToServer(Channels.Reliable, new RtTickInputRetired { Binding = binding, Reason = reason })), 1));
+                Server = Own(new RuntimeProtocolServerCoordinator(serverContext, new RuntimeProtocolServerOutput((_, value) => offeredManifest = value, (_, code, detail) => Rejections.Add($"server:{code}:{detail}"), (_, value) => Client.ReceiveBaselineChunk(value, Now), (_, value) => Client.ReceiveDelta(value, Now), (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, tickInputOwnership: (_, value) => OfferToClient(RuntimeTransportDelivery.Unreliable, new RtTickInputOwnership { Value = value }), tickInputReceipt: (_, value) => { Receipts.Add(value); OfferToClient(RuntimeTransportDelivery.ReliableOrdered, new RtTickInputReceipt { Value = value }); }, tickInputRetired: (_, binding, reason) => OfferToClient(RuntimeTransportDelivery.ReliableOrdered, new RtTickInputRetired { Binding = binding, Reason = reason }), coherentSampleFragment: (_, value) => { OfferedFragments.Add(value); OfferToClient(RuntimeTransportDelivery.Unreliable, new RtCoherentSampleFragment { Value = value }); }, coherentSamplePayloadBytes: _ => RuntimeCoherentSampleTransportBudget.GetPayloadBudget(_packetBudgetBytes), coherentSampleRetired: (_, stream, reason) => OfferToClient(RuntimeTransportDelivery.ReliableOrdered, new RtCoherentSampleRetired { Stream = stream, Reason = reason }), coherentSampleRetirement: (_, value) => OfferToClient(RuntimeTransportDelivery.ReliableOrdered, new RtCoherentSampleRetirement { Value = value })), firstSessionId: Stream.SessionId));
+                var clientContext = new RuntimeProtocolContext(new RuntimeSessionClientExpectation(descriptor, manifest.Assets, ServerStores.Select(store => store.Id.ToString()).ToArray()), catalog, assets, _templates, _codecs, policies, _replica.World, streams, inputSchema: _inputs, coherentSampleProfiles: _profiles, life: _replica.CurrentLife);
+                Client = Own(new RuntimeProtocolClientCoordinator(clientContext, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (code, detail) => Rejections.Add($"client:{code}:{detail}"), ack => Server.ReceiveAck(ConnectionId, ack), _ => { }, _ => { }, tickInput: value => OfferToServer(RuntimeTransportDelivery.Unreliable, new RtTickInputPacket { Value = value }), tickInputFitsTransport: value => RuntimeTickInputTransportBudget.Fits(value, _packetBudgetBytes), coherentSampleDecoded: value => { Decoded.Add(value); OfferToServer(RuntimeTransportDelivery.ReliableOrdered, new RtCoherentSampleDecoded { Value = value }); }, coherentSampleApplied: value => { Applied.Add(value); OfferToServer(RuntimeTransportDelivery.ReliableOrdered, new RtCoherentSampleApplied { Value = value }); }, coherentSampleRecovery: value => { Recoveries.Add(value); OfferToServer(RuntimeTransportDelivery.ReliableOrdered, new RtCoherentSampleRecovery { Value = value }); }, coherentSampleRetired: (stream, reason) => OfferToServer(RuntimeTransportDelivery.ReliableOrdered, new RtCoherentSampleRetired { Stream = stream, Reason = reason }), tickInputRetired: (binding, reason) => OfferToServer(RuntimeTransportDelivery.ReliableOrdered, new RtTickInputRetired { Binding = binding, Reason = reason })), 1));
                 RegisterRoutes();
                 Server.AddConnection(ConnectionId);
                 Client.BeginHandshake();
@@ -199,7 +192,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Require(Client.IsReplicaReady, "initial replica baselines");
                 for (var i = 0; i < 2; i++)
                 {
-                    ClientStores[i] = RuntimeStores.GetRuntimeStore(ServerStores[i].Id, StoreRealm.Client);
+                    ClientStores[i] = _replica.Stores.GetRuntimeStore(ServerStores[i].Id, StoreRealm.Client);
                     SetInitialValue(ClientStores[i], ActorIds[i]);
                 }
                 ServerHistory = Own(new RuntimeTemporalHistory(_codecs, ServerBudget, 32, 8, ServerStores.Select(store => new RuntimeTemporalStoreSelection(store, typeof(RuntimeInputConsumptionAtomTestCommand))).ToArray()));
@@ -358,25 +351,23 @@ namespace DingoGameObjectsCMS.Tests.Editor
             if (_disposed)
                 return;
             _disposed = true;
-            Server?.Dispose();
-            Client?.Dispose();
-            Transport.ClearQueue();
+            var failures = new List<Exception>();
+            RuntimeSessionCleanup.Run(failures, () => Server?.Dispose());
+            RuntimeSessionCleanup.Run(failures, () => Client?.Dispose());
+            RuntimeSessionCleanup.Run(failures, () => Transport.ClearQueue());
             for (var i = _owned.Count - 1; i >= 0; i--)
             {
-                _owned[i].Dispose();
+                RuntimeSessionCleanup.Run(failures, _owned[i].Dispose);
             }
             _owned.Clear();
             if (ClientStores[0] != null)
                 ClientStores[0].DirtyPublishCompleted -= OnPublication;
-            RuntimeStores.ResetState();
-            _templates?.Clear();
+            RuntimeSessionCleanup.Run(failures, () => _scope?.Dispose());
+            RuntimeSessionCleanup.Run(failures, () => _templates?.Clear());
             if (_asset != null)
-                Object.DestroyImmediate(_asset);
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            if (_coroutineParent != null)
-                Object.DestroyImmediate(_coroutineParent);
-            _registryScope?.Dispose();
+                RuntimeSessionCleanup.Run(failures, () => Object.DestroyImmediate(_asset));
+            RuntimeSessionCleanup.Run(failures, () => _registryScope?.Dispose());
+            RuntimeSessionCleanup.ThrowIfFailed(failures);
         }
 
         private void RegisterRoutes()
@@ -449,7 +440,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     return RuntimeTemporalHistoryResult.BaselineMismatch;
                 foreach (var submitted in Submissions.Where(value => value.Accepted))
                 {
-                    if (!Outbox.TryReadReplay<RuntimeInputConsumptionTestCommand>(submitted.Origin, RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Client), out var replay, anchor))
+                    if (!Outbox.TryReadReplay<RuntimeInputConsumptionTestCommand>(submitted.Origin, RuntimeNetworkPatchCodecContext.ForActiveRealm(_replica, StoreRealm.Client), out var replay, anchor))
                         continue;
                     foreach (var unit in replay.Units)
                     {
@@ -497,8 +488,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private static RuntimeInputConsumptionAtomTestCommand Value(RuntimeStore store, long actor) => store.TakeRO(actor).TakeRO<RuntimeInputConsumptionAtomTestCommand>();
         private static void SetInitialValue(RuntimeStore store, long actor) { store.TakeRW(actor).AddOrReplaceById(1, new RuntimeInputConsumptionAtomTestCommand()); store.SetDirty(actor, 1); store.FlushToQuiescence(); }
         private NetStoreRef StoreRef(int index) => new(ServerStores[index].Id, ServerStores[index].StoreGeneration);
-        private void OfferToClient<T>(int channel, T message) where T : struct, NetworkMessage => Transport.Offer(RuntimeTemporalFaultDirection.ServerToClient, channel, message);
-        private void OfferToServer<T>(int channel, T message) where T : struct, NetworkMessage => Transport.Offer(RuntimeTemporalFaultDirection.ClientToServer, channel, message);
+        private void OfferToClient<T>(RuntimeTransportDelivery channel, T message) where T : struct => Transport.Offer(RuntimeTemporalFaultDirection.ServerToClient, channel, message);
+        private void OfferToServer<T>(RuntimeTransportDelivery channel, T message) where T : struct => Transport.Offer(RuntimeTemporalFaultDirection.ClientToServer, channel, message);
         private T Own<T>(T value) where T : IDisposable { _owned.Add(value); return value; }
         private static void Require(bool accepted, string operation)
         {

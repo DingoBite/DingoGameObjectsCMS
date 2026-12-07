@@ -50,7 +50,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void Advance()
         {
-            if (!CanAdvance)
+            if (!CanAdvance || _store.IsPublishingDirty)
                 throw new InvalidOperationException("A local publication can advance once.");
             _advanced = true;
             if (Count != 0)
@@ -59,8 +59,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void Notify()
         {
-            if (_store == null || !_advanced || _notified)
-                throw new InvalidOperationException("A local publication must advance before its single notification.");
+            if (_store == null || !_advanced || _notified || _store.IsPublishingDirty)
+                throw new InvalidOperationException("A local publication must advance and notify once outside dirty dispatch.");
             _notified = true;
             if (!IsCurrent)
                 return;
@@ -83,9 +83,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
     public partial class RuntimeStore
     {
+        internal bool IsPublishingDirty => _flushInProgress || _publishingDirtyStreams || _publishingDirtyCompletion;
         /// <summary>SDK cohort owner calls this only after every selected value has been installed.</summary>
         public void AdvanceLocalPublication()
         {
+            if (IsPublishingDirty)
+                throw new InvalidOperationException("Cannot advance a local publication during dirty dispatch.");
             if (DirtyPublishVersion == ulong.MaxValue)
                 throw new InvalidOperationException("Temporal local publication exhausted the dirty version range.");
             DirtyPublishVersion++;
@@ -98,53 +101,64 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public void NotifyLocalPublication(NativeArray<RuntimeStructureDirty> structure, NativeArray<ObjectStructDirty> componentStructure, NativeArray<ObjectComponentDirty> changes)
         {
+            if (IsPublishingDirty)
+                throw new InvalidOperationException("Cannot notify a local publication during dirty dispatch.");
             var ownership = _temporalOwnership;
             var epoch = Epoch;
             var generation = StoreGeneration;
             var version = DirtyPublishVersion;
+            var collectionSequence = ++_collectionSequence;
             var kinds = RuntimeStoreDirtyKinds.Presentation;
-            if (structure.IsCreated && structure.Length != 0)
+            _publishingDirtyStreams = true;
+            try
             {
-                kinds |= RuntimeStoreDirtyKinds.Structure;
-                try
+                if (structure.IsCreated && structure.Length != 0)
                 {
-                    _all.V = _all.V;
+                    kinds |= RuntimeStoreDirtyKinds.Structure;
+                    try
+                    {
+                        _all.V = _all.V;
+                    }
+                    catch (Exception exception)
+                    {
+                        Debug.LogException(exception);
+                    }
+                    if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                        return;
+                    try
+                    {
+                        _parents.V = _parents.V;
+                    }
+                    catch (Exception exception)
+                    {
+                        Debug.LogException(exception);
+                    }
+                    if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                        return;
+                    _structureChangesDispatcher.Invoke(structure);
+                    if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                        return;
                 }
-                catch (Exception exception)
+                if (componentStructure.IsCreated && componentStructure.Length != 0)
                 {
-                    Debug.LogException(exception);
+                    kinds |= RuntimeStoreDirtyKinds.ComponentStructure;
+                    _componentStructureChangesDispatcher.Invoke(componentStructure);
+                    if (!IsLocalPublicationCurrent(ownership, epoch, generation))
+                        return;
                 }
-                if (!IsLocalPublicationCurrent(ownership, epoch, generation))
-                    return;
-                try
+                if (changes.IsCreated && changes.Length != 0)
                 {
-                    _parents.V = _parents.V;
+                    kinds |= RuntimeStoreDirtyKinds.ComponentData;
+                    _componentChangesDispatcher.Invoke(changes);
                 }
-                catch (Exception exception)
-                {
-                    Debug.LogException(exception);
-                }
-                if (!IsLocalPublicationCurrent(ownership, epoch, generation))
-                    return;
-                _structureChangesDispatcher.Invoke(structure);
                 if (!IsLocalPublicationCurrent(ownership, epoch, generation))
                     return;
             }
-            if (componentStructure.IsCreated && componentStructure.Length != 0)
+            finally
             {
-                kinds |= RuntimeStoreDirtyKinds.ComponentStructure;
-                _componentStructureChangesDispatcher.Invoke(componentStructure);
-                if (!IsLocalPublicationCurrent(ownership, epoch, generation))
-                    return;
+                _publishingDirtyStreams = false;
             }
-            if (changes.IsCreated && changes.Length != 0)
-            {
-                kinds |= RuntimeStoreDirtyKinds.ComponentData;
-                _componentChangesDispatcher.Invoke(changes);
-            }
-            if (!IsLocalPublicationCurrent(ownership, epoch, generation))
-                return;
-            _dirtyPublishCompletedDispatcher.Invoke(new RuntimeStoreDirtyPublish(generation, version, kinds));
+            NotifyDirtyPublishCompleted(new RuntimeStoreDirtyPublish(generation, version, kinds, isLocalPublication: true), collectionSequence, structure, componentStructure, changes);
         }
 
         private bool IsLocalPublicationCurrent(RuntimeStoreTemporalOwnership ownership, uint epoch, uint generation) => !Retired && ReferenceEquals(_temporalOwnership, ownership) && ownership?.Retired != true && Epoch == epoch && StoreGeneration == generation;

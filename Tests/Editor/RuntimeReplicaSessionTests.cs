@@ -1,87 +1,69 @@
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.AssetLibrary;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
-using Unity.Entities;
-using UnityEngine;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     public class RuntimeReplicaSessionTests
     {
-        private World _world;
-        private GameObject _ownedCoroutineParent;
+        private RuntimeSessionTestScope _session;
+        private RuntimeStoreRegistry Stores => _session.Session.Stores;
         private readonly FixedString32Bytes _storeId = new("replica-session-tests");
 
         [SetUp]
-        public void SetUp()
-        {
-            RuntimeStores.ResetState();
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _ownedCoroutineParent = new GameObject(nameof(RuntimeReplicaSessionTests));
-                _ownedCoroutineParent.AddComponent<CoroutineParent>();
-            }
-            _world = new World(nameof(RuntimeReplicaSessionTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-        }
+        public void SetUp() => _session = new RuntimeSessionTestScope(RuntimeExecutionRole.ClientReplica);
 
         [TearDown]
-        public void TearDown()
-        {
-            RuntimeStores.ResetState();
-            _world.Dispose();
-            if (_ownedCoroutineParent != null)
-                UnityEngine.Object.DestroyImmediate(_ownedCoroutineParent);
-        }
+        public void TearDown() => _session?.Dispose();
 
         [Test]
         public void NewSession_PreservesLocalEpochAndAcceptsLowerRemoteGeneration()
         {
             var previous = Prepare(4);
-            RuntimeStores.PublishPreparedReplicaStore(previous, StoreNetDir.None);
+            Stores.PublishPreparedReplicaStore(previous, StoreNetDir.None);
             var previousHandle = new RuntimeInstance { StoreId = _storeId, Id = 1, Epoch = previous.Epoch };
-            RuntimeStores.RemoveRuntimeStore(_storeId, StoreRealm.Client);
-            RuntimeStores.BeginReplicaSession(new[] { _storeId });
+            Stores.RemoveRuntimeStore(_storeId, StoreRealm.Client);
+            Stores.BeginReplicaSession(new[] { _storeId });
             var current = Prepare(1);
-            RuntimeStores.PublishPreparedReplicaStore(current, StoreNetDir.None);
+            Stores.PublishPreparedReplicaStore(current, StoreNetDir.None);
             Assert.That(current.StoreGeneration, Is.EqualTo(1));
             Assert.That(current.Epoch, Is.GreaterThan(previous.Epoch));
             Assert.That(current.IsRuntimeInstanceActive(previousHandle), Is.False);
 
-            var older = new RuntimeStore(_storeId, StoreRealm.Client, _world);
-            RuntimeStores.PrepareReplicaStore(older, 3);
-            var stale = new RuntimeStore(_storeId, StoreRealm.Client, _world);
-            Assert.Throws<InvalidOperationException>(() => RuntimeStores.PrepareReplicaStore(stale, 2),
+            var older = Stores.CreateDetachedStore(_storeId, StoreRealm.Client);
+            Stores.PrepareReplicaStore(older, 3);
+            var stale = Stores.CreateDetachedStore(_storeId, StoreRealm.Client);
+            Assert.Throws<InvalidOperationException>(() => Stores.PrepareReplicaStore(stale, 2),
                 "Within a session, lower generations must still be rejected.");
-            RuntimeStores.SetRuntimeStore(older);
-            RuntimeStores.SetRuntimeStore(stale);
+            older.Retire();
+            stale.Retire();
         }
 
         [Test]
         public void NewSession_CannotResetAnActiveStoreOrPartialGroupReservations()
         {
             var previous = Prepare(4);
-            RuntimeStores.PublishPreparedReplicaStore(previous, StoreNetDir.None);
-            RuntimeStores.RemoveRuntimeStore(_storeId, StoreRealm.Client);
+            Stores.PublishPreparedReplicaStore(previous, StoreNetDir.None);
+            Stores.RemoveRuntimeStore(_storeId, StoreRealm.Client);
             var activeId = new FixedString32Bytes("still-active");
-            var active = RuntimeStores.GetOrAddRuntimeStore(activeId, realm: StoreRealm.Client);
+            var active = Stores.GetOrAddRuntimeStore(activeId, realm: StoreRealm.Client);
             Assert.Throws<InvalidOperationException>(() =>
-                RuntimeStores.BeginReplicaSession(new[] { _storeId, activeId }));
-            Assert.That(RuntimeStores.GetRuntimeStore(activeId, StoreRealm.Client), Is.SameAs(active));
+                Stores.BeginReplicaSession(new[] { _storeId, activeId }));
+            Assert.That(Stores.GetRuntimeStore(activeId, StoreRealm.Client), Is.SameAs(active));
             Assert.That(active.Retired, Is.False);
-            var stale = new RuntimeStore(_storeId, StoreRealm.Client, _world);
-            Assert.Throws<InvalidOperationException>(() => RuntimeStores.PrepareReplicaStore(stale, 1),
+            var stale = Stores.CreateDetachedStore(_storeId, StoreRealm.Client);
+            Assert.Throws<InvalidOperationException>(() => Stores.PrepareReplicaStore(stale, 1),
                 "Validation of the full group must finish before any reservation is cleared.");
-            RuntimeStores.SetRuntimeStore(stale);
+            stale.Retire();
         }
 
         [TestCase(false)]
@@ -89,23 +71,23 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void PreparedStage_FromPreviousSessionCannotPublishWithReusedGeneration(bool grouped)
         {
             var previous = Prepare(1);
-            RuntimeStores.BeginReplicaSession(new[] { _storeId });
+            Stores.BeginReplicaSession(new[] { _storeId });
             var current = Prepare(1);
-            RuntimeStores.PublishPreparedReplicaStore(current, StoreNetDir.None);
+            Stores.PublishPreparedReplicaStore(current, StoreNetDir.None);
             Assert.That(current.Epoch, Is.GreaterThan(previous.Epoch));
             if (grouped)
             {
                 Assert.Throws<InvalidOperationException>(() =>
-                    RuntimeStores.PublishPreparedReplicaStores(new[] { previous }, StoreNetDir.None));
+                    Stores.PublishPreparedReplicaStores(new[] { previous }, StoreNetDir.None));
             }
             else
             {
                 Assert.Throws<InvalidOperationException>(() =>
-                    RuntimeStores.PublishPreparedReplicaStore(previous, StoreNetDir.None));
+                    Stores.PublishPreparedReplicaStore(previous, StoreNetDir.None));
             }
-            Assert.That(RuntimeStores.GetRuntimeStore(_storeId, StoreRealm.Client), Is.SameAs(current));
+            Assert.That(Stores.GetRuntimeStore(_storeId, StoreRealm.Client), Is.SameAs(current));
             Assert.That(current.Retired, Is.False);
-            RuntimeStores.SetRuntimeStore(previous);
+            Assert.That(previous.Retired, Is.True);
         }
 
         [TestCase(false)]
@@ -115,12 +97,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var ids = grouped ? new[] { _storeId, new FixedString32Bytes("replica-second") } : new[] { _storeId };
             var previous = new RuntimeStore[ids.Length];
             var stages = new RuntimeReplicaBaselineStage[ids.Length];
-            var realms = new RuntimeReplicaStagingRealms();
+            var realms = new RuntimeReplicaStagingRealms(_session.Session);
             for (var i = 0; i < ids.Length; i++)
             {
-                previous[i] = new RuntimeStore(ids[i], StoreRealm.Client, _world);
-                RuntimeStores.PrepareReplicaStore(previous[i], 1);
-                RuntimeStores.PublishPreparedReplicaStore(previous[i], StoreNetDir.None);
+                previous[i] = Stores.PrepareReplicaStore(ids[i], 1);
+                Stores.PublishPreparedReplicaStore(previous[i], StoreNetDir.None);
                 stages[i] = PrepareBaseline(ids[i], 2, realms);
                 stages[i].Build();
             }
@@ -134,8 +115,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 for (var i = 0; i < ids.Length; i++)
                 {
                     Assert.That(published[ids[i]], Is.SameAs(stages[i].Store));
-                    Assert.That(RuntimeStores.GetRuntimeStore(ids[i], StoreRealm.Client), Is.SameAs(stages[i].Store));
-                    Assert.That(RuntimeStores.GetNetDir(ids[i]), Is.EqualTo(StoreNetDir.S2C));
+                    Assert.That(Stores.GetRuntimeStore(ids[i], StoreRealm.Client), Is.SameAs(stages[i].Store));
+                    Assert.That(Stores.GetNetDir(ids[i]), Is.EqualTo(StoreNetDir.S2C));
                 }
                 throw injected;
             };
@@ -148,8 +129,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     Assert.That(stages[i].Store.Retired, Is.False);
                 }
             };
-            RuntimeStores.ClientStores.OnValueChange += failObserver;
-            RuntimeStores.StoreLifecycleChanged += observeLifecycle;
+            Stores.ClientStores.OnValueChange += failObserver;
+            Stores.StoreLifecycleChanged += observeLifecycle;
             try
             {
                 var applier = new RuntimeReplicaBaselineApplier();
@@ -177,15 +158,15 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     Assert.Throws<InvalidOperationException>(() => applier.PublishGroup(stages));
                 else
                     Assert.Throws<InvalidOperationException>(() => applier.Publish(stages[0]));
-                RuntimeStores.PublishPreparedReplicaStores(committed);
-                RuntimeStores.PublishPreparedReplicaStore(committed[0]);
+                Stores.PublishPreparedReplicaStores(committed);
+                Stores.PublishPreparedReplicaStore(committed[0]);
                 Assert.That(notifications, Is.EqualTo(1), "Repeated committed publication must not notify bindings again.");
                 Assert.That(changes, Has.Count.EqualTo(ids.Length));
             }
             finally
             {
-                RuntimeStores.ClientStores.OnValueChange -= failObserver;
-                RuntimeStores.StoreLifecycleChanged -= observeLifecycle;
+                Stores.ClientStores.OnValueChange -= failObserver;
+                Stores.StoreLifecycleChanged -= observeLifecycle;
             }
         }
 
@@ -196,19 +177,18 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var ids = grouped ? new[] { _storeId, new FixedString32Bytes("replica-second") } : new[] { _storeId };
             var previous = new RuntimeStore[ids.Length];
             var stages = new RuntimeReplicaBaselineStage[ids.Length];
-            var realms = new RuntimeReplicaStagingRealms();
+            var realms = new RuntimeReplicaStagingRealms(_session.Session);
             for (var i = 0; i < ids.Length; i++)
             {
-                previous[i] = new RuntimeStore(ids[i], StoreRealm.Client, _world);
-                RuntimeStores.PrepareReplicaStore(previous[i], 1);
-                RuntimeStores.PublishPreparedReplicaStore(previous[i], StoreNetDir.None);
+                previous[i] = Stores.PrepareReplicaStore(ids[i], 1);
+                Stores.PublishPreparedReplicaStore(previous[i], StoreNetDir.None);
                 stages[i] = PrepareBaseline(ids[i], 2, realms);
                 stages[i].Build();
             }
-            var superseding = PrepareBaseline(ids[ids.Length - 1], 3, new RuntimeReplicaStagingRealms());
+            var superseding = PrepareBaseline(ids[ids.Length - 1], 3, new RuntimeReplicaStagingRealms(_session.Session));
             var notifications = 0;
             Action<IReadOnlyDictionary<FixedString32Bytes, RuntimeStore>> observe = _ => notifications++;
-            RuntimeStores.ClientStores.OnValueChange += observe;
+            Stores.ClientStores.OnValueChange += observe;
             try
             {
                 var applier = new RuntimeReplicaBaselineApplier();
@@ -219,7 +199,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(notifications, Is.Zero);
                 for (var i = 0; i < ids.Length; i++)
                 {
-                    Assert.That(RuntimeStores.GetRuntimeStore(ids[i], StoreRealm.Client), Is.SameAs(previous[i]));
+                    Assert.That(Stores.GetRuntimeStore(ids[i], StoreRealm.Client), Is.SameAs(previous[i]));
                     Assert.That(previous[i].Retired, Is.False);
                     Assert.That(stages[i].State, Is.EqualTo(grouped
                         ? RuntimeReplicaBaselineStageState.Built : RuntimeReplicaBaselineStageState.Failed));
@@ -230,7 +210,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
             finally
             {
-                RuntimeStores.ClientStores.OnValueChange -= observe;
+                Stores.ClientStores.OnValueChange -= observe;
                 superseding.Abort();
             }
         }
@@ -244,7 +224,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             policies.Seal(Array.Empty<uint>());
             var codec = new RuntimeStoreBaselineCodec(codecs);
             var factory = new RuntimeReplicaBaselineSpawnFactory(RuntimeSessionAssetCatalog.FromLock(assetLock), assetLock, templates, policies);
-            var stager = new RuntimeReplicaBaselineStager(_world, codec, factory, realms);
+            var stager = RuntimeReplicaBaselineStager.ForSession(_session.Session, codec, factory, realms);
             return stager.Prepare(codec.Encode(new RuntimeStoreBaselinePayload
             {
                 Store = new NetStoreRef(id, generation),
@@ -253,11 +233,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }));
         }
 
-        private RuntimeStore Prepare(uint generation)
-        {
-            var store = new RuntimeStore(_storeId, StoreRealm.Client, _world);
-            RuntimeStores.PrepareReplicaStore(store, generation);
-            return store;
-        }
+        private RuntimeStore Prepare(uint generation) => Stores.PrepareReplicaStore(_storeId, generation);
     }
 }

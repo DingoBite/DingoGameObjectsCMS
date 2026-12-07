@@ -1,4 +1,4 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -7,7 +7,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -324,7 +324,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     [InitializeOnLoad]
     public static class RuntimeCoherentSamplePerformanceMenu
     {
-        public const string MENU = "DingoCMS/Technical Tests/Measure Coherent Sample Performance";
+        public const string MENU = "Technical Tests/Dingo CMS/Benchmarks/Measure Coherent Sample Performance";
         public const string ACTIVE_KEY = "DingoCMS.CoherentSamplePerformance257.Active";
         public const string XML_PATH = RuntimeCoherentSamplePerformanceTests.RESULT_DIRECTORY + "/scaled-codec.xml";
         public const string TEST_NAME = "DingoGameObjectsCMS.Tests.Editor.RuntimeCoherentSamplePerformanceTests.MeasureScaledCanonicalCacheAndCodecCosts";

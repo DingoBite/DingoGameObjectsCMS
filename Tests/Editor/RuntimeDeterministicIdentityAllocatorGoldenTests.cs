@@ -1,4 +1,6 @@
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using DingoGameObjectsCMS.Stores;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -22,24 +24,19 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void SessionReplacementAndRestore_KeepTheExpectedSequence()
         {
-            try
-            {
-                RuntimeInstanceIdentity.BeginDeterministicSession(0, "scope");
-                Assert.That(RuntimeInstanceIdentity.Next().ToString(), Is.EqualTo("b6fd666e27f7255a3353cb2f23a26221"));
-                var state = RuntimeInstanceIdentity.State;
+            using var scope = new RuntimeSessionTestScope(identity: new RuntimeDeterministicIdentityState(0, "scope", 0));
+            var first = scope.Session.Identity;
+            Assert.That(first.Next().ToString(), Is.EqualTo("b6fd666e27f7255a3353cb2f23a26221"));
+            var state = first.State;
 
-                RuntimeInstanceIdentity.BeginDeterministicSession(42, "players", ulong.MaxValue - 1);
-                Assert.That(RuntimeInstanceIdentity.Next().ToString(), Is.EqualTo("a52967140887a120565227b2e9057fe3"));
+            using var replacement = scope.AddPeer(RuntimeExecutionRole.OfflineAuthoritative, identity: new RuntimeDeterministicIdentityState(42, "players", ulong.MaxValue - 1));
+            Assert.That(replacement.Identity.Next().ToString(), Is.EqualTo("a52967140887a120565227b2e9057fe3"));
+            replacement.Identity.Restore(state);
+            Assert.That(replacement.Identity.Next().ToString(), Is.EqualTo("54a6599aa75d80a9f5102699ba585dba"));
 
-                RuntimeInstanceIdentity.Restore(state);
-                Assert.That(RuntimeInstanceIdentity.Next().ToString(), Is.EqualTo("54a6599aa75d80a9f5102699ba585dba"));
-            }
-            finally
-            {
-                RuntimeInstanceIdentity.EndDeterministicSession();
-            }
-
-            Assert.That(RuntimeInstanceIdentity.HasDeterministicSession, Is.False);
+            replacement.Dispose();
+            Assert.That(replacement.Identity.HasDeterministicSession, Is.False);
+            Assert.That(first.State.NextSequence, Is.EqualTo(state.NextSequence));
         }
     }
 }

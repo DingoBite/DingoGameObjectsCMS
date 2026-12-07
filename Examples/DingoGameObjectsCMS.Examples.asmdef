@@ -1,0 +1,20 @@
+{
+  "name": "DingoGameObjectsCMS.Examples",
+  "references": [
+    "DingoGameObjectsCMS",
+    "AppStructure",
+    "BindAssembly",
+    "DingoProjectAppStructure",
+    "Dingo.UnityExtensions",
+    "NaughtyAttributes.Core",
+    "Unity.Entities",
+    "Unity.Collections",
+    "Unity.Transforms",
+    "Unity.Mathematics",
+    "Unity.Burst"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": false
+}

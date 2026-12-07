@@ -153,12 +153,16 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
     public sealed class DiskGameAssetModuleStorage : GameAssetModuleContentStorage
     {
         private readonly string _root;
+        private readonly bool _ownsRoot;
         public override string DiagnosticLocation => _root;
         public override bool IsDiskBacked => true;
 
-        public DiskGameAssetModuleStorage(string immutableModuleRoot)
+        public DiskGameAssetModuleStorage(string immutableModuleRoot) : this(immutableModuleRoot, false) {}
+
+        internal DiskGameAssetModuleStorage(string immutableModuleRoot, bool ownsRoot)
         {
             _root = Path.GetFullPath(immutableModuleRoot);
+            _ownsRoot = ownsRoot;
             if (!Directory.Exists(_root) || (File.GetAttributes(_root) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("A module storage requires an existing ordinary root directory.");
         }
@@ -186,7 +190,26 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             }
         }
 
-        private FileStream OpenPhysical(string relativePath)
+        protected override void Retire()
+        {
+            if (_ownsRoot)
+                DeleteOwnedRoot(_root);
+        }
+
+        internal static void DeleteOwnedRoot(string root)
+        {
+            try
+            {
+                if (Directory.Exists(root))
+                    Directory.Delete(root, true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                UnityEngine.Debug.LogWarning($"Could not remove retired GameAsset snapshot '{root}': {exception.Message}");
+            }
+        }
+
+        internal FileStream OpenPhysical(string relativePath)
         {
             var path = GameAssetModuleContentScanner.ResolveInsideRoot(_root, relativePath);
             for (var current = path; current != null && current.Length >= _root.Length; current = Path.GetDirectoryName(current))

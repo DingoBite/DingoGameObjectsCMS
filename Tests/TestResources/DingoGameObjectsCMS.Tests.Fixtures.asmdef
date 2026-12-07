@@ -1,0 +1,11 @@
+{
+  "name": "DingoGameObjectsCMS.Tests.Fixtures",
+  "references": [
+    "DingoGameObjectsCMS"
+  ],
+  "includePlatforms": [],
+  "autoReferenced": false,
+  "defineConstraints": [
+    "UNITY_INCLUDE_TESTS"
+  ]
+}

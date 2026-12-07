@@ -7,8 +7,8 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
-using Unity.Entities;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
@@ -23,14 +23,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimePatchCodecRegistry _registry;
         private RuntimeTemporalHistoryBudget _budget;
         private RuntimeStore _store;
-        private World _world;
+        private RuntimeSessionTestScope _session;
         private GameObject _coroutineParent;
         private uint _typeId;
 
-        [UnitySetUp]
-        public IEnumerator SetUp()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generated.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void SetUp()
         {
-            yield return _generated.CompileGeneratedCodecs();
             _registry = _generated.GetGeneratedRegistry();
             _typeId = _registry.Get(typeof(RuntimeSnapshotFixture_GRC)).ComponentTypeId;
             if (CoroutineParent.GetNoCheck() == null)
@@ -38,11 +40,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _coroutineParent = new GameObject(nameof(RuntimeTemporalLookupTests));
                 _coroutineParent.AddComponent<CoroutineParent>();
             }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeTemporalLookupTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _store = RuntimeStores.GetOrAddRuntimeStore("temporal-lookup");
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeTemporalLookupTests), preserveInstalledRuntimeTypes: true);
+            _store = _session.Session.Stores.GetOrAddRuntimeStore("temporal-lookup");
             _budget = new RuntimeTemporalHistoryBudget(2_000_000, 128);
         }
 
@@ -61,9 +60,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _entries.Clear();
             Assert.That(_budget.RetainedBytes, Is.Zero);
             Assert.That(_budget.ActiveReadLeases, Is.Zero);
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            _session?.Dispose();
+            _session = null;
             if (_coroutineParent != null)
                 Object.DestroyImmediate(_coroutineParent);
         }

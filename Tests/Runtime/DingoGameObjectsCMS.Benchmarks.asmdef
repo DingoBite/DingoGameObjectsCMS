@@ -1,0 +1,16 @@
+{
+  "name": "DingoGameObjectsCMS.Benchmarks",
+  "references": [
+    "DingoGameObjectsCMS",
+    "DingoProjectAppStructure",
+    "Dingo.UnityExtensions",
+    "Unity.Collections",
+    "Unity.Entities",
+    "Unity.Mathematics"
+  ],
+  "includePlatforms": [],
+  "autoReferenced": false,
+  "defineConstraints": [
+    "UNITY_EDITOR || DINGOCMS_BENCHMARKS"
+  ]
+}

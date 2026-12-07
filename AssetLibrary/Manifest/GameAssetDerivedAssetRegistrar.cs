@@ -18,6 +18,15 @@ namespace DingoGameObjectsCMS.AssetLibrary
             GameAssetTemplateCache templateCache,
             IReadOnlyList<GameAsset> authoredAssets)
         {
+            return RegisterAuthoredOverrides(assetLock, templateCache, authoredAssets, null);
+        }
+
+        internal static IReadOnlyList<GameAssetKey> RegisterAuthoredOverrides(
+            GameAssetLibraryLock assetLock,
+            GameAssetTemplateCache templateCache,
+            IReadOnlyList<GameAsset> authoredAssets,
+            Func<GameAssetKey, bool> wasSkipped)
+        {
             if (assetLock == null)
                 throw new ArgumentNullException(nameof(assetLock));
             if (templateCache == null)
@@ -44,7 +53,10 @@ namespace DingoGameObjectsCMS.AssetLibrary
                 for (var index = 0; index < sites.Count; index++)
                 {
                     var site = sites[index];
-                    var baseAsset = ResolveBase(assetLock, site);
+                    var baseAsset = ResolveBase(assetLock, site, wasSkipped);
+                    if (baseAsset == null)
+                        continue;
+
                     var baseBlueprint = templateCache.ResolveStrict(site.Asset, assetLock);
                     var guid = GameAssetDerivedIdentity.CreateGuid(
                         baseBlueprint.Asset,
@@ -77,7 +89,8 @@ namespace DingoGameObjectsCMS.AssetLibrary
 
         private static GameAsset ResolveBase(
             GameAssetLibraryLock assetLock,
-            in GameAssetOverrideSite site)
+            in GameAssetOverrideSite site,
+            Func<GameAssetKey, bool> wasSkipped)
         {
             if (GameAssetLibraryLockBuilder.TryResolve(
                     site.Asset.RequestedKey,
@@ -87,6 +100,9 @@ namespace DingoGameObjectsCMS.AssetLibrary
             {
                 return gameAsset;
             }
+
+            if (wasSkipped?.Invoke(site.Asset.RequestedKey) == true)
+                return null;
 
             throw new InvalidDataException(
                 $"GameAsset '{site.Owner}' overrides '{site.Asset.RequestedKey}' at '{site.Path}', "

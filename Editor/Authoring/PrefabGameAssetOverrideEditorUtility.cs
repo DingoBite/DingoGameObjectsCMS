@@ -122,11 +122,16 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             if (index == null)
                 throw new ArgumentNullException(nameof(index));
             var records = index.Overrides.ToDictionary(entry => entry.Id, StringComparer.Ordinal);
+            var sceneGuid = string.IsNullOrEmpty(scene.path) ? null : AssetDatabase.AssetPathToGUID(scene.path);
+            var scenePrefix = string.IsNullOrEmpty(sceneGuid) ? null : sceneGuid + ":";
+            var placements = new Dictionary<GameAssetAuthoring, string>();
             var changed = false;
             foreach (var root in scene.GetRootGameObjects())
             {
                 foreach (var authoring in root.GetComponentsInChildren<GameAssetAuthoring>(true))
                 {
+                    var bakedPlacement = authoring.PlacementId;
+                    var scenePlacement = scenePrefix != null && bakedPlacement?.StartsWith(scenePrefix, StringComparison.Ordinal) == true ? bakedPlacement : null;
                     if (!GameAssetAuthoringEditorUtility.TryGetDefinition(authoring, out var source, out var sourceGuid, out _))
                     {
                         // Processed scene copies can lose their prefab connections after authoring validation.
@@ -134,13 +139,30 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                         var bakedSource = string.IsNullOrEmpty(authoring.SourceDefinitionGuid) ? null : index.Entries.FirstOrDefault(entry => entry.GUID == authoring.SourceDefinitionGuid && entry.Authoring != null)?.Authoring;
                         var bakedOverride = authoring.RuntimeOverrideId;
                         if (PrefabUtility.GetCorrespondingObjectFromSource(authoring) == null && bakedSource != null && (string.IsNullOrEmpty(bakedOverride) || records.TryGetValue(bakedOverride, out var bakedRecord) && bakedRecord.Source == bakedSource))
+                        {
+                            placements.Add(authoring, scenePrefix == null ? bakedPlacement : scenePlacement);
                             continue;
+                        }
                         changed |= authoring.SetRuntimeDefinitionSource(null);
+                        placements.Add(authoring, null);
                         continue;
                     }
-                    var hasOverride = TryGetRecordId(authoring, scene.path, out var recordId) && records.TryGetValue(recordId, out var record) && record.Source == source;
+                    // Unity may keep the prefab connection while omitting the processed copy's object ID.
+                    if (!TryGetRecordId(authoring, scene.path, out var recordId))
+                        recordId = scenePlacement;
+                    var hasOverride = recordId != null && records.TryGetValue(recordId, out var record) && record.Source == source;
                     changed |= authoring.SetRuntimeDefinitionSource(sourceGuid, hasOverride ? recordId : null);
+                    placements.Add(authoring, recordId);
                 }
+            }
+            var duplicates = FindDuplicatePlacementIds(placements.Values);
+            foreach (var id in duplicates)
+            {
+                Debug.LogError(DuplicatePlacementError(scene.path, id));
+            }
+            foreach (var pair in placements)
+            {
+                changed |= pair.Key.SetRuntimePlacementId(duplicates.Contains(pair.Value) ? null : pair.Value);
             }
             return changed;
         }
@@ -164,15 +186,21 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 return false;
             try
             {
-                var serializer = JsonSerializer.Create(GameAssetJson.Settings);
-                serializer.Converters.Insert(0, new PrefabGameAssetUnityIdentityJsonConverter());
-                var originalByType = original.Components.ToDictionary(component => component.GetType(), component => SerializeComponent(component, serializer));
+                var serializer = CreateComponentSerializer(includeNulls: false);
+                JsonSerializer sparseSerializer = null;
+                var originalByType = original.Components.ToDictionary(component => component.GetType());
                 var changed = new List<JObject>();
+                var sparse = new GameAssetOverrides();
                 foreach (var component in effective.Components)
                 {
+                    var sourceComponent = originalByType[component.GetType()];
                     var value = SerializeComponent(component, serializer);
-                    if (!JToken.DeepEquals(value, originalByType[component.GetType()]))
-                        changed.Add(value);
+                    if (JToken.DeepEquals(value, SerializeComponent(sourceComponent, serializer)))
+                        continue;
+
+                    changed.Add(value);
+                    sparseSerializer ??= CreateComponentSerializer(includeNulls: true);
+                    PrefabGameAssetSparseOverrides.Collect(SerializeComponent(sourceComponent, sparseSerializer), SerializeComponent(component, sparseSerializer), sparse);
                 }
                 if (changed.Count == 0)
                     return true;
@@ -182,7 +210,8 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                     return false;
                 }
                 var overridesJson = GameAssetDocumentComposer.CanonicalizeOverrides(new GameAssetOverrides { OverrideComponents = changed });
-                entry = new PrefabGameAssetOverrideEntry(recordId, source, CloneComponents(effective.Components), overridesJson, collectHash ? PrefabGameAssetContentHashUtility.Compute(assetPath, effective.Components, hashCache) : null);
+                var sparseOverridesJson = sparse.HasAny ? GameAssetDocumentComposer.CanonicalizeOverrides(sparse) : null;
+                entry = new PrefabGameAssetOverrideEntry(recordId, source, CloneComponents(effective.Components), overridesJson, collectHash ? PrefabGameAssetContentHashUtility.Compute(assetPath, effective.Components, hashCache) : null, sparseOverridesJson);
                 return true;
             }
             catch (Exception exception)
@@ -195,6 +224,11 @@ namespace DingoGameObjectsCMS.Editor.Authoring
         public static bool BakeHierarchy(GameObject root, string path)
         {
             return BakeHierarchy(root, path, new GameAssetAuthoringPreparation());
+        }
+
+        public static bool BakeScene(Scene scene)
+        {
+            return BakeHierarchies(scene.GetRootGameObjects(), scene.path, new GameAssetAuthoringPreparation());
         }
 
         public static void BakeSavedAssets(IEnumerable<string> paths, bool savePrefabs = true, GameAssetAuthoringPreparation preparation = null)
@@ -241,10 +275,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                         var scene = SceneManager.GetSceneByPath(path);
                         if (!scene.IsValid() || !scene.isLoaded)
                             continue;
-                        foreach (var root in scene.GetRootGameObjects())
-                        {
-                            BakeHierarchy(root, path, preparation);
-                        }
+                        BakeHierarchies(scene.GetRootGameObjects(), path, preparation);
                     }
                 }
             }
@@ -256,9 +287,17 @@ namespace DingoGameObjectsCMS.Editor.Authoring
 
         private static bool BakeHierarchy(GameObject root, string path, GameAssetAuthoringPreparation preparation)
         {
+            return BakeHierarchies(new[] { root }, path, preparation);
+        }
+
+        private static bool BakeHierarchies(IEnumerable<GameObject> roots, string path, GameAssetAuthoringPreparation preparation)
+        {
+            var placements = roots.SelectMany(root => root.GetComponentsInChildren<GameAssetAuthoring>(true)).ToDictionary(authoring => authoring, authoring => GetPlacementId(authoring, path));
+            var duplicates = FindDuplicatePlacementIds(placements.Values);
             var changed = false;
-            foreach (var authoring in root.GetComponentsInChildren<GameAssetAuthoring>(true))
+            foreach (var pair in placements)
             {
+                var authoring = pair.Key;
                 GameAssetAuthoringEditorUtility.TryPrepareConverters(authoring, out var prepared, out _, preparation);
                 changed |= prepared || EditorUtility.IsDirty(authoring);
                 if (!TryCreatePreparedOverride(authoring, path, out var entry, out var sourceGuid, out _, preparation, null, false))
@@ -268,7 +307,10 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                         sourceGuid = null;
                     entry = null;
                 }
-                if (authoring.SetRuntimeDefinitionSource(sourceGuid, entry?.Id))
+                var placementId = string.IsNullOrEmpty(sourceGuid) || duplicates.Contains(pair.Value) ? null : pair.Value;
+                var definitionChanged = authoring.SetRuntimeDefinitionSource(sourceGuid, entry?.Id);
+                var placementChanged = authoring.SetRuntimePlacementId(placementId);
+                if (definitionChanged || placementChanged)
                 {
                     EditorUtility.SetDirty(authoring);
                     if (PrefabUtility.IsPartOfPrefabInstance(authoring))
@@ -279,12 +321,21 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             return changed;
         }
 
+        private static JsonSerializer CreateComponentSerializer(bool includeNulls)
+        {
+            var serializer = JsonSerializer.Create(GameAssetJson.Settings);
+            if (includeNulls)
+                serializer.NullValueHandling = NullValueHandling.Include;
+            serializer.Converters.Insert(0, new PrefabGameAssetUnityIdentityJsonConverter());
+            return serializer;
+        }
+
         private static JObject SerializeComponent(GameAssetComponent component, JsonSerializer serializer)
         {
             var result = JObject.FromObject(component, serializer);
             serializer.SerializationBinder.BindToName(component.GetType(), out _, out var typeName);
-            result["$type"] = typeName;
-            return result;
+            result[GameAssetDocumentComposer.TYPE_PROPERTY] = typeName;
+            return GameAssetDocumentComposer.NormalizeTypeNames(result);
         }
 
         private static bool TryGetRecordId(GameAssetAuthoring authoring, string path, out string recordId)
@@ -297,6 +348,12 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             recordId = assetGuid + ":" + id.targetObjectId + ":" + id.targetPrefabId;
             return true;
         }
+
+        internal static string GetPlacementId(GameAssetAuthoring authoring, string path) => TryGetRecordId(authoring, path, out var id) ? id : null;
+
+        internal static HashSet<string> FindDuplicatePlacementIds(IEnumerable<string> ids) => ids.Where(id => !string.IsNullOrEmpty(id)).GroupBy(id => id, StringComparer.Ordinal).Where(group => group.Skip(1).Any()).Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
+
+        internal static string DuplicatePlacementError(string path, string id) => $"[Prefab GameAsset content] {path}: duplicate placement identity '{id}'. Fallback: the affected placements have no runtime placement address.";
 
         private static IReadOnlyList<GameAssetComponent> CloneComponents(IEnumerable<GameAssetComponent> components)
         {
@@ -319,6 +376,9 @@ namespace DingoGameObjectsCMS.Editor.Authoring
 
     public class PrefabGameAssetUnityIdentityJsonConverter : JsonConverter
     {
+        public const string ASSET_GUID_PROPERTY = "UnityAssetGuid";
+        public const string FILE_ID_PROPERTY = "LocalFileId";
+
         public override bool CanConvert(Type objectType) => typeof(UnityEngine.Object).IsAssignableFrom(objectType);
 
         public override void WriteJson(JsonWriter writer, object value, JsonSerializer serializer)
@@ -331,9 +391,9 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             if (!AssetDatabase.TryGetGUIDAndLocalFileIdentifier(asset, out string guid, out long fileId) || string.IsNullOrEmpty(guid))
                 throw new InvalidOperationException("Definition resources must be persistent Unity assets: " + asset.name);
             writer.WriteStartObject();
-            writer.WritePropertyName("UnityAssetGuid");
+            writer.WritePropertyName(ASSET_GUID_PROPERTY);
             writer.WriteValue(guid);
-            writer.WritePropertyName("LocalFileId");
+            writer.WritePropertyName(FILE_ID_PROPERTY);
             writer.WriteValue(fileId);
             writer.WriteEndObject();
         }
@@ -361,12 +421,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             _saving = true;
             try
             {
-                var changed = false;
-                foreach (var root in scene.GetRootGameObjects())
-                {
-                    changed |= PrefabGameAssetOverrideEditorUtility.BakeHierarchy(root, scene.path);
-                }
-                if (changed)
+                if (PrefabGameAssetOverrideEditorUtility.BakeScene(scene))
                     EditorSceneManager.SaveScene(scene);
                 PrefabGameAssetIndexEditorUtility.RequestReconcile();
             }

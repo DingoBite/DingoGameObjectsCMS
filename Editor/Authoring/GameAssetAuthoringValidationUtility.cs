@@ -15,6 +15,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
         static GameAssetAuthoringValidationUtility()
         {
             GameAssetAuthoring.ValidationRequested += Request;
+            GameAssetAuthoring.ResetRequested += authoring => GameAssetAuthoringEditorUtility.ResetConverterBindings(authoring);
             ObjectChangeEvents.changesPublished += OnObjectChanges;
             EditorApplication.update += PreparePending;
             foreach (var authoring in Resources.FindObjectsOfTypeAll<GameAssetAuthoring>())

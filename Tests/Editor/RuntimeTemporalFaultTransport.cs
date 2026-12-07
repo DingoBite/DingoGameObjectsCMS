@@ -1,8 +1,9 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
+using DingoGameObjectsCMS.Protocol;
+using DingoGameObjectsCMS.Transport;
 using System.Collections.Generic;
 using System.IO;
-using Mirror;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -11,7 +12,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public readonly struct RuntimeTemporalFaultOfferInfo
     {
         public readonly RuntimeTemporalFaultDirection Direction;
-        public readonly int Channel;
+        public readonly RuntimeTransportDelivery Channel;
         public readonly Type MessageType;
         public readonly ushort MessageId;
         public readonly long Ordinal;
@@ -19,7 +20,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public readonly long OfferedStep;
         public readonly int WovenBytes;
 
-        public RuntimeTemporalFaultOfferInfo(RuntimeTemporalFaultDirection direction, int channel, Type messageType, ushort messageId, long ordinal, long typeOrdinal, long offeredStep, int wovenBytes)
+        public RuntimeTemporalFaultOfferInfo(RuntimeTemporalFaultDirection direction, RuntimeTransportDelivery channel, Type messageType, ushort messageId, long ordinal, long typeOrdinal, long offeredStep, int wovenBytes)
         {
             Direction = direction;
             Channel = channel;
@@ -57,7 +58,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
-    /// <summary>Immutable owned wire evidence. BatchedBytes measures one message in a real Mirror Batcher, excluding socket headers.</summary>
+    /// <summary>Immutable owned wire evidence. BatchedBytes records one complete CMS datagram and excludes adapter or socket headers.</summary>
     public class RuntimeTemporalFaultRecord
     {
         public readonly RuntimeTemporalFaultOfferInfo Info;
@@ -101,10 +102,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public class RuntimeTemporalFaultRoute
     {
         public readonly Type MessageType;
-        public readonly Func<NetworkReader, object> Read;
+        public readonly Func<RuntimeWireReader, object> Read;
         public readonly Action<object> Receive;
 
-        public RuntimeTemporalFaultRoute(Type messageType, Func<NetworkReader, object> read, Action<object> receive)
+        public RuntimeTemporalFaultRoute(Type messageType, Func<RuntimeWireReader, object> read, Action<object> receive)
         {
             MessageType = messageType;
             Read = read;
@@ -173,36 +174,36 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _readonlyDeliveries = _deliveries.AsReadOnly();
         }
 
-        public void Register<T>(RuntimeTemporalFaultDirection direction, Action<T> receive) where T : struct, NetworkMessage
+        public void Register<T>(RuntimeTemporalFaultDirection direction, Action<T> receive) where T : struct
         {
             ValidateDirection(direction);
             if (receive == null)
                 throw new ArgumentNullException(nameof(receive));
-            var key = (direction, NetworkMessageId<T>.Id);
+            var key = (direction, RuntimeWireCodec.GetMessageId<T>());
             if (_routes.ContainsKey(key))
                 throw new InvalidOperationException("A woven message route is already registered for this direction and id.");
             _routes.Add(key, new RuntimeTemporalFaultRoute(typeof(T), reader => reader.Read<T>(), value => receive((T)value)));
         }
 
-        public RuntimeTemporalFaultRecord Offer<T>(RuntimeTemporalFaultDirection direction, int channel, T message) where T : struct, NetworkMessage
+        public RuntimeTemporalFaultRecord Offer<T>(RuntimeTemporalFaultDirection direction, RuntimeTransportDelivery channel, T message) where T : struct
         {
             ValidateDirection(direction);
             ValidateChannel(channel);
             var bytes = RuntimeTemporalFaultWire.Pack(message);
-            var info = CreateInfo(direction, channel, typeof(T), NetworkMessageId<T>.Id, bytes.Length);
+            var info = CreateInfo(direction, channel, typeof(T), RuntimeWireCodec.GetMessageId<T>(), bytes.Length);
             var decision = _schedule?.Invoke(info) ?? default;
-            if (channel == Channels.Reliable && (decision.Drop || decision.DuplicateCount != 0 || decision.CorruptXor != 0))
+            if (channel == RuntimeTransportDelivery.ReliableOrdered && (decision.Drop || decision.DuplicateCount != 0 || decision.CorruptXor != 0))
                 throw new ArgumentException("Ordinary reliable offers support delay only; raw adversarial injection is a separate boundary probe.");
             if (decision.CorruptXor != 0 && decision.CorruptByteOffset >= bytes.Length)
                 throw new ArgumentOutOfRangeException(nameof(decision), "Corruption offset must address the packed woven message.");
             var dueStep = checked(CurrentStep + decision.DelaySteps);
-            if (channel == Channels.Reliable && _reliableDue.TryGetValue(direction, out var previousDue))
+            if (channel == RuntimeTransportDelivery.ReliableOrdered && _reliableDue.TryGetValue(direction, out var previousDue))
                 dueStep = Math.Max(dueStep, previousDue);
             var count = checked(1 + decision.DuplicateCount);
             var lastDueStep = checked(dueStep + checked(decision.DuplicateSpacingSteps * decision.DuplicateCount));
-            var batchedBytes = RuntimeTemporalFaultWire.MeasureBatchedBytes(bytes, _packetBudgetBytes, CurrentStep);
-            if (channel == Channels.Unreliable && batchedBytes > _packetBudgetBytes)
-                throw new ArgumentException("The single-message unreliable Mirror batch exceeds the explicit fixture packet budget.");
+            var batchedBytes = RuntimeTemporalFaultWire.MeasureDatagramBytes(bytes);
+            if (channel == RuntimeTransportDelivery.Unreliable && batchedBytes > _packetBudgetBytes)
+                throw new ArgumentException("The unreliable CMS datagram exceeds the fixture packet budget.");
             Reserve(count, bytes.Length, decision.Drop ? 0 : count);
             if (decision.CorruptXor != 0)
                 bytes[decision.CorruptByteOffset] ^= decision.CorruptXor;
@@ -218,13 +219,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
             OfferedWovenBytes += bytes.Length;
             OfferedBatchedBytes += batchedBytes;
             DuplicatedPackets += decision.DuplicateCount;
-            if (channel == Channels.Reliable)
+            if (channel == RuntimeTransportDelivery.ReliableOrdered)
                 _reliableDue[direction] = dueStep;
             return first;
         }
 
         /// <summary>Bypasses normal channel semantics deliberately. This tests malformed/stale/adversarial admission, not reliable transport behavior.</summary>
-        public RuntimeTemporalFaultRecord InjectRaw(RuntimeTemporalFaultDirection direction, int channel, byte[] wovenBytes, long dueStep)
+        public RuntimeTemporalFaultRecord InjectRaw(RuntimeTemporalFaultDirection direction, RuntimeTransportDelivery channel, byte[] wovenBytes, long dueStep)
         {
             ValidateDirection(direction);
             ValidateChannel(channel);
@@ -232,14 +233,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 throw new ArgumentNullException(nameof(wovenBytes));
             if (dueStep < CurrentStep)
                 throw new ArgumentOutOfRangeException(nameof(dueStep));
-            ushort id;
-            using (var reader = NetworkReaderPool.Get(wovenBytes))
-            {
-                NetworkMessages.UnpackId(reader, out id);
-            }
+            var reader = new RuntimeWireReader(wovenBytes);
+            RuntimeWireCodec.UnpackId(reader, out var id);
             _routes.TryGetValue((direction, id), out var route);
             var info = CreateInfo(direction, channel, route?.MessageType, id, wovenBytes.Length);
-            var batchedBytes = RuntimeTemporalFaultWire.MeasureBatchedBytes(wovenBytes, _packetBudgetBytes, CurrentStep);
+            var batchedBytes = RuntimeTemporalFaultWire.MeasureDatagramBytes(wovenBytes);
             Reserve(1, wovenBytes.Length, 1);
             var record = new RuntimeTemporalFaultRecord(info, dueStep, 0, false, false, true, wovenBytes, batchedBytes);
             AddRecord(record);
@@ -295,7 +293,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             return count;
         }
 
-        private RuntimeTemporalFaultOfferInfo CreateInfo(RuntimeTemporalFaultDirection direction, int channel, Type type, ushort id, int wovenBytes)
+        private RuntimeTemporalFaultOfferInfo CreateInfo(RuntimeTemporalFaultDirection direction, RuntimeTransportDelivery channel, Type type, ushort id, int wovenBytes)
         {
             _typeOrdinals.TryGetValue((direction, id), out var typeOrdinal);
             return new RuntimeTemporalFaultOfferInfo(direction, channel, type, id, checked(_nextOrdinal + 1), checked(typeOrdinal + 1), CurrentStep, wovenBytes);
@@ -345,8 +343,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             object value;
             try
             {
-                using var reader = NetworkReaderPool.Get(packet.CopyWovenBytes());
-                if (!NetworkMessages.UnpackId(reader, out var id) || !_routes.TryGetValue((packet.Info.Direction, id), out route))
+                var reader = new RuntimeWireReader(packet.CopyWovenBytes());
+                if (!RuntimeWireCodec.UnpackId(reader, out var id) || !_routes.TryGetValue((packet.Info.Direction, id), out route))
                     throw new FormatException("The woven packet has no registered receiving route.");
                 value = route.Read(reader);
                 if (reader.Remaining != 0)
@@ -371,38 +369,23 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 throw new ArgumentOutOfRangeException(nameof(direction));
         }
 
-        private static void ValidateChannel(int channel)
+        private static void ValidateChannel(RuntimeTransportDelivery channel)
         {
-            if (channel != Channels.Reliable && channel != Channels.Unreliable)
+            if (channel != RuntimeTransportDelivery.ReliableOrdered && channel != RuntimeTransportDelivery.Unreliable)
                 throw new ArgumentOutOfRangeException(nameof(channel));
         }
     }
 
     public static class RuntimeTemporalFaultWire
     {
-        public static byte[] Pack<T>(T message) where T : struct, NetworkMessage
+        public static byte[] Pack<T>(T message) where T : struct
         {
-            using var writer = NetworkWriterPool.Get();
-            NetworkMessages.Pack(message, writer);
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(message, writer);
             return writer.ToArray();
         }
 
-        public static int MeasureBatchedBytes(byte[] bytes, int packetBudgetBytes, long step)
-        {
-            var batcher = new Batcher(packetBudgetBytes);
-            try
-            {
-                batcher.AddMessage(new ArraySegment<byte>(bytes), step);
-                using var writer = NetworkWriterPool.Get();
-                if (!batcher.GetBatch(writer))
-                    throw new InvalidOperationException("The Mirror Batcher did not emit its single-message fixture batch.");
-                return writer.Position;
-            }
-            finally
-            {
-                batcher.Clear();
-            }
-        }
+        public static int MeasureDatagramBytes(byte[] bytes) => bytes.Length;
     }
 }
 #endif

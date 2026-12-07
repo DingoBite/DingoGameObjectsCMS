@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using NUnit.Framework;
 

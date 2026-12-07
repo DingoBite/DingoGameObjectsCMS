@@ -8,8 +8,8 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
-using Unity.Entities;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
@@ -24,25 +24,24 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimePatchCodecRegistry _registry;
         private RuntimeStore _firstStore;
         private RuntimeStore _secondStore;
-        private World _world;
+        private RuntimeSessionTestScope _session;
         private GameObject _ownedCoroutineParent;
 
-        [UnitySetUp]
-        public IEnumerator SetUp()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generatedFixture.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void SetUp()
         {
-            yield return _generatedFixture.CompileGeneratedCodecs();
             _registry = _generatedFixture.GetGeneratedRegistry();
             if (CoroutineParent.GetNoCheck() == null)
             {
                 _ownedCoroutineParent = new GameObject(nameof(RuntimeTemporalHistoryTests));
                 _ownedCoroutineParent.AddComponent<CoroutineParent>();
             }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeTemporalHistoryTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _firstStore = RuntimeStores.GetOrAddRuntimeStore("temporal-first");
-            _secondStore = RuntimeStores.GetOrAddRuntimeStore("temporal-second");
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeTemporalHistoryTests), preserveInstalledRuntimeTypes: true);
+            _firstStore = _session.Session.Stores.GetOrAddRuntimeStore("temporal-first");
+            _secondStore = _session.Session.Stores.GetOrAddRuntimeStore("temporal-second");
         }
 
         [TearDown]
@@ -58,9 +57,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 history.Dispose();
             }
             _histories.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            _session?.Dispose();
+            _session = null;
             if (_ownedCoroutineParent != null)
                 Object.DestroyImmediate(_ownedCoroutineParent);
             _ownedCoroutineParent = null;
@@ -392,7 +390,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Enrol(history, _secondStore, second);
             var capture = Capture(history, 1);
             var lease = Read(history, capture);
-            RuntimeStores.RemoveRuntimeStore(_secondStore.Id, _secondStore.Realm);
+            _session.Session.Stores.RemoveRuntimeStore(_secondStore.Id, _secondStore.Realm);
 
             Assert.That(history.State, Is.EqualTo(RuntimeTemporalHistoryState.Retired));
             Assert.That(history.CaptureCompleted(2, out _), Is.EqualTo(RuntimeTemporalHistoryResult.StaleOwner));
@@ -431,14 +429,15 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var oldComponent = Enrol(oldHistory, _firstStore, runtimeObject);
             var oldCapture = Capture(oldHistory, 1);
             var oldLease = Read(oldHistory, oldCapture);
-            var replacement = new RuntimeStore(_firstStore.Id, _firstStore.Realm, _world);
-            RuntimeStores.SetRuntimeStore(replacement);
-            RuntimeStores.SetRuntimeStore(_firstStore);
+            var stores = _firstStore.Registry;
+            var retired = _firstStore;
+            _firstStore = stores.SetRuntimeStore(stores.CreateDetachedStore(retired.Id, retired.Realm));
+            Assert.That(retired.Retired, Is.True);
             var currentObject = CreateObject(_firstStore, 152);
             var currentHistory = CreateHistory(selections: new[] { Select(_firstStore) });
             var currentComponent = Enrol(currentHistory, _firstStore, currentObject);
 
-            Assert.That(RuntimeStores.GetRuntimeStore(_firstStore.Id, _firstStore.Realm), Is.SameAs(_firstStore));
+            Assert.That(_session.Session.Stores.GetRuntimeStore(_firstStore.Id, _firstStore.Realm), Is.SameAs(_firstStore));
             Assert.That(_firstStore.Retired, Is.False);
             Assert.That(oldHistory.State, Is.EqualTo(RuntimeTemporalHistoryState.Retired));
             Assert.That(currentComponent.StoreGeneration, Is.GreaterThan(oldComponent.StoreGeneration));
@@ -628,7 +627,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 if (disposeOwner)
                     history.Dispose();
                 else
-                    RuntimeStores.ResetState();
+                    _session.Session.Dispose();
             };
             codec.BeforeEstimate = () =>
             {

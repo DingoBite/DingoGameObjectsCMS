@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using DingoGameObjectsCMS.AssetLibrary.AssetsEdit;
 
 namespace DingoGameObjectsCMS.AssetLibrary.Manifest
@@ -10,26 +13,36 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
         public readonly string InstalledModuleRoot;
         public readonly string ContentHash;
         public readonly bool Changed;
+        public readonly int CopiedFiles;
+        public readonly long CopiedBytes;
 
-        public GameAssetPackageProvisioningResult(
-            string sourceModuleRoot,
-            string installedModuleRoot,
-            string contentHash,
-            bool changed)
+        public GameAssetPackageProvisioningResult(string sourceModuleRoot, string installedModuleRoot, string contentHash, bool changed)
+            : this(sourceModuleRoot, installedModuleRoot, contentHash, changed, 0, 0) {}
+
+        internal GameAssetPackageProvisioningResult(string sourceModuleRoot, string installedModuleRoot, string contentHash, bool changed, int copiedFiles, long copiedBytes)
         {
             SourceModuleRoot = sourceModuleRoot;
             InstalledModuleRoot = installedModuleRoot;
             ContentHash = contentHash;
             Changed = changed;
+            CopiedFiles = copiedFiles;
+            CopiedBytes = copiedBytes;
         }
     }
 
     public static class GameAssetPackageProvisioner
     {
-        public static GameAssetPackageProvisioningResult ProvisionModule(
-            string sourceModuleRoot,
-            string destinationAssetsRoot,
-            string moduleId)
+        public static GameAssetPackageProvisioningResult ProvisionModule(string sourceModuleRoot, string destinationAssetsRoot, string moduleId) =>
+            WithInstallation(sourceModuleRoot, destinationAssetsRoot, moduleId, result => result);
+
+        public static GameAssetSessionSourceState ReadSessionSourceState(string sourceBaseRoot, string destinationAssetsRoot) =>
+            GameAssetSessionSourceReader.Read(sourceBaseRoot, GameAssetModPathPolicy.GetAssetsRootPath(destinationAssetsRoot));
+
+        public static GameAssetInstalledRevision ProvisionSessionRevision(string sourceBaseRoot, string destinationAssetsRoot) =>
+            WithInstallation(sourceBaseRoot, destinationAssetsRoot, GameAssetLibraryManifest.BASE_MOD,
+                result => GameAssetLibraryManifest.CaptureInstalledRevision(result.InstalledModuleRoot, Path.GetDirectoryName(result.InstalledModuleRoot), result));
+
+        private static T WithInstallation<T>(string sourceModuleRoot, string destinationAssetsRoot, string moduleId, Func<GameAssetPackageProvisioningResult, T> useInstallation)
         {
             var sourceRoot = Path.GetFullPath(
                 sourceModuleRoot
@@ -37,9 +50,6 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                     nameof(sourceModuleRoot)));
             var canonicalModuleId = GameAssetModuleContentScanner
                 .RequireCanonicalModuleId(moduleId);
-            var source = GameAssetModuleContentScanner.Scan(
-                sourceRoot,
-                canonicalModuleId);
             var assetsRoot = GameAssetModPathPolicy.GetAssetsRootPath(
                 destinationAssetsRoot);
             Directory.CreateDirectory(assetsRoot);
@@ -48,12 +58,39 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 canonicalModuleId,
                 assetsRoot);
 
+            // Separate Players may install the same package into one persistent data directory.
+            // Check the installed hash and publish the staging directory under the same ownership.
+            var identity = Path.DirectorySeparatorChar == '\\' ? installedRoot.ToUpperInvariant() : installedRoot;
+            using var sha = SHA256.Create();
+            var name = "DingoCMS.Provision." + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(identity))).Replace("-", string.Empty);
+            using var mutex = new Mutex(false, name);
+            try
+            {
+                mutex.WaitOne();
+            }
+            catch (AbandonedMutexException)
+            {
+                // This caller now owns the mutex and will validate the installed tree again.
+            }
+            try
+            {
+                return useInstallation(ProvisionLocked(sourceRoot, assetsRoot, installedRoot, canonicalModuleId));
+            }
+            finally
+            {
+                mutex.ReleaseMutex();
+            }
+        }
+
+        private static GameAssetPackageProvisioningResult ProvisionLocked(string sourceRoot, string assetsRoot, string installedRoot, string canonicalModuleId)
+        {
+            var sourceHash = ReadModuleHash(sourceRoot, canonicalModuleId);
             if (PathsEqual(sourceRoot, installedRoot))
             {
                 return new GameAssetPackageProvisioningResult(
                     sourceRoot,
                     installedRoot,
-                    source.ContentHash,
+                    sourceHash,
                     changed: false);
             }
 
@@ -63,13 +100,13 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                     out var installedHash)
                 && string.Equals(
                     installedHash,
-                    source.ContentHash,
+                    sourceHash,
                     StringComparison.Ordinal))
             {
                 return new GameAssetPackageProvisioningResult(
                     sourceRoot,
                     installedRoot,
-                    source.ContentHash,
+                    sourceHash,
                     changed: false);
             }
 
@@ -83,13 +120,13 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             var movedExistingInstallation = false;
             try
             {
-                CopyModule(sourceRoot, stagingRoot);
-                var staged = GameAssetModuleContentScanner.Scan(
+                var (copiedFiles, copiedBytes) = CopyModule(sourceRoot, stagingRoot);
+                var stagedHash = ReadModuleHash(
                     stagingRoot,
                     canonicalModuleId);
                 if (!string.Equals(
-                        staged.ContentHash,
-                        source.ContentHash,
+                        stagedHash,
+                        sourceHash,
                         StringComparison.Ordinal))
                 {
                     throw new InvalidDataException(
@@ -104,12 +141,12 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 }
 
                 Directory.Move(stagingRoot, installedRoot);
-                var installed = GameAssetModuleContentScanner.Scan(
+                var installedHashAfterMove = ReadModuleHash(
                     installedRoot,
                     canonicalModuleId);
                 if (!string.Equals(
-                        installed.ContentHash,
-                        source.ContentHash,
+                        installedHashAfterMove,
+                        sourceHash,
                         StringComparison.Ordinal))
                 {
                     throw new InvalidDataException(
@@ -125,8 +162,10 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 return new GameAssetPackageProvisioningResult(
                     sourceRoot,
                     installedRoot,
-                    source.ContentHash,
-                    changed: true);
+                    sourceHash,
+                    changed: true,
+                    copiedFiles,
+                    copiedBytes);
             }
             catch
             {
@@ -163,9 +202,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
 
             try
             {
-                contentHash = GameAssetModuleContentScanner
-                    .Scan(moduleRoot, moduleId)
-                    .ContentHash;
+                contentHash = ReadModuleHash(moduleRoot, moduleId);
                 return true;
             }
             catch (Exception exception) when (
@@ -176,9 +213,51 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
             }
         }
 
-        private static void CopyModule(string sourceRoot, string targetRoot)
+        // Pin a filesystem revision for live catalogs without retaining every resource in memory.
+        internal static GameAssetModuleContentSnapshot CaptureRuntimeRevision(string sourceRoot, string moduleId, out int copiedFiles, out long copiedBytes)
+        {
+            using var source = GameAssetModuleContentScanner.ScanDiskBacked(sourceRoot, moduleId);
+            var revision = Path.Combine(Path.GetTempPath(), "dingo-cms-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(revision);
+            copiedFiles = 0;
+            copiedBytes = 0;
+            try
+            {
+                foreach (var file in source.Files)
+                {
+                    var path = GameAssetModuleContentScanner.ResolveInsideRoot(revision, file.RelativePath);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    using var input = source.RequireFile(file.RelativePath).OpenRead();
+                    using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+                    input.CopyTo(output);
+                    copiedFiles++;
+                    copiedBytes += output.Length;
+                }
+
+                var captured = GameAssetModuleContentScanner.ScanOwnedDiskBacked(revision, moduleId);
+                if (string.Equals(source.ContentHash, captured.ContentHash, StringComparison.Ordinal))
+                    return captured;
+                captured.Dispose();
+                throw new InvalidDataException($"GameAsset module '{moduleId}' changed while capturing its runtime revision.");
+            }
+            catch
+            {
+                DiskGameAssetModuleStorage.DeleteOwnedRoot(revision);
+                throw;
+            }
+        }
+
+        private static string ReadModuleHash(string root, string moduleId)
+        {
+            using var module = GameAssetModuleContentScanner.ScanDiskBacked(root, moduleId);
+            return module.ContentHash;
+        }
+
+        private static (int Files, long Bytes) CopyModule(string sourceRoot, string targetRoot)
         {
             Directory.CreateDirectory(targetRoot);
+            var copiedFiles = 0;
+            long copiedBytes = 0;
             var directories = Directory.GetDirectories(
                 sourceRoot,
                 "*",
@@ -213,7 +292,10 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 var target = Path.Combine(targetRoot, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(target));
                 File.Copy(files[index], target, overwrite: false);
+                copiedFiles++;
+                copiedBytes += new FileInfo(target).Length;
             }
+            return (copiedFiles, copiedBytes);
         }
 
         private static bool PathsEqual(string left, string right)

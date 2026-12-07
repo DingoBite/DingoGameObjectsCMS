@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using Unity.Collections;
 using Unity.Entities;
@@ -165,6 +166,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         private readonly RuntimeCommandJournal _journal;
         private readonly RuntimeReplayCheckpointRegistry _checkpointRegistry;
         private readonly World _world;
+        private readonly RuntimeStoreRegistry _stores;
         private readonly StoreRealm _realm;
 
         private Dictionary<FixedString32Bytes, RuntimeCheckpointStoreVersion>
@@ -176,14 +178,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         public RuntimeCheckpointBoundary CurrentBoundary { get; private set; }
         public bool HasCheckpoint => CurrentCheckpoint != null;
 
-        public RuntimeDotsCheckpointCoordinator(
-            RuntimeDotsCheckpointGroup group,
-            RuntimeCommandsBus commandsBus,
-            RuntimeCommandJournal journal,
-            RuntimeReplayCheckpointRegistry checkpointRegistry,
-            World world,
-            StoreRealm realm)
+        public RuntimeDotsCheckpointCoordinator(RuntimeSessionContext context, RuntimeDotsCheckpointGroup group, RuntimeCommandsBus commandsBus, RuntimeCommandJournal journal, RuntimeReplayCheckpointRegistry checkpointRegistry, StoreRealm realm)
         {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            if (context.IsDisposed)
+                throw new ObjectDisposedException(nameof(RuntimeSessionContext));
+
+            _stores = context.Stores;
             _group = group
                      ?? throw new ArgumentNullException(nameof(group));
             _commandsBus = commandsBus
@@ -205,11 +207,13 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
                 throw new InvalidOperationException(
                     "A DOTS checkpoint coordinator requires a sealed checkpoint registry.");
             }
-            _world = world != null && world.IsCreated
-                ? world
-                : throw new ArgumentException(
-                    "A DOTS checkpoint coordinator requires a created ECS World.",
-                    nameof(world));
+            if (checkpointRegistry.TryTakeParticipant<RuntimeStoresReplayCheckpointParticipant>(out var storeParticipant)
+                && !ReferenceEquals(storeParticipant.StoreRegistry, _stores))
+                throw new ArgumentException("The DOTS checkpoint coordinator and its RuntimeStore participant must belong to the same runtime context.", nameof(checkpointRegistry));
+
+            _world = context.World;
+            if (!_world.IsCreated)
+                throw new ArgumentException("A DOTS checkpoint coordinator requires a created ECS World.", nameof(context));
             _realm = realm;
 
             _journal.ConfigureWindow(
@@ -221,6 +225,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
         public RuntimeReplayCheckpointEnvelope CaptureAtCompletedTick(
             long completedTick)
         {
+            if (_stores.Context.IsDisposed)
+                throw new ObjectDisposedException(nameof(RuntimeSessionContext));
+
             ValidateBarrier(completedTick);
             if (_captureInProgress)
             {
@@ -269,7 +276,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             out RuntimeCheckpointBoundary boundary)
         {
             boundary = default;
-            if (!HasCheckpoint
+            if (_stores.Context.IsDisposed
+                || !HasCheckpoint
                 || !_journal.TryGetWindow(
                     _group.GroupId,
                     out var window)
@@ -283,7 +291,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             if (_group.StoreScope == null)
             {
                 var activeStoreCount = 0;
-                foreach (var store in RuntimeStores.EnumerateStores(_realm))
+                foreach (var store in _stores.EnumerateStores(_realm))
                 {
                     activeStoreCount++;
                     if (!_checkpointStoreVersions.ContainsKey(store.Id))
@@ -299,7 +307,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
 
             foreach (var pair in _checkpointStoreVersions)
             {
-                if (!RuntimeStores.TryGetRuntimeStore(
+                if (!_stores.TryGetRuntimeStore(
                         pair.Key,
                         _realm,
                         out var store)
@@ -404,14 +412,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             var storeScope = _group.StoreScope;
             if (storeScope == null)
             {
-                RuntimeStores.FlushToQuiescence(_realm);
+                _stores.FlushToQuiescence(_realm);
                 return;
             }
 
             for (var i = 0; i < storeScope.Count; i++)
             {
                 var storeId = storeScope.TakeStoreId(i);
-                if (!RuntimeStores.TryGetRuntimeStore(
+                if (!_stores.TryGetRuntimeStore(
                         storeId,
                         _realm,
                         out var store))
@@ -435,7 +443,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             if (storeScope == null)
             {
                 var stores = new List<RuntimeStore>(
-                    RuntimeStores.EnumerateStores(_realm));
+                    _stores.EnumerateStores(_realm));
                 stores.Sort(
                     (left, right) => left.Id.CompareTo(right.Id));
                 for (var i = 0; i < stores.Count; i++)
@@ -451,7 +459,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Replay
             for (var i = 0; i < storeScope.Count; i++)
             {
                 var storeId = storeScope.TakeStoreId(i);
-                if (!RuntimeStores.TryGetRuntimeStore(
+                if (!_stores.TryGetRuntimeStore(
                         storeId,
                         _realm,
                         out var store))

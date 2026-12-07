@@ -1,0 +1,149 @@
+using System;
+using System.Linq;
+using DingoGameObjectsCMS.AssetLibrary.Manifest;
+using DingoGameObjectsCMS.AssetObjects.Authoring;
+using DingoGameObjectsCMS.RuntimeObjects;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+namespace DingoGameObjectsCMS.Editor.Authoring
+{
+    public static class NativeCatalogPreview
+    {
+        private static Func<PrefabGameAssetIndex, GameAssetRuntimeEnvironment> _openProfile;
+        private static string _profileName;
+
+        public static void Configure(string name, Func<PrefabGameAssetIndex, GameAssetRuntimeEnvironment> openProfile)
+        {
+            _profileName = name;
+            _openProfile = openProfile;
+        }
+
+        public static JObject Read(JObject query)
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                return Failure("Native authoring preview requires Edit mode.");
+            if (_openProfile == null || !PrefabGameAssetIndexConfiguration.IsConfigured)
+                return Failure("This project has no configured native preview profile.");
+            var index = AssetDatabase.LoadAssetAtPath<PrefabGameAssetIndex>(PrefabGameAssetIndexConfiguration.IndexAssetPath);
+            if (index == null)
+                return Failure($"The prepared prefab index is unavailable at {PrefabGameAssetIndexConfiguration.IndexAssetPath}.");
+
+            using var environment = _openProfile(index);
+            var profile = new JObject
+            {
+                ["name"] = _profileName,
+                ["index"] = PrefabGameAssetIndexConfiguration.IndexAssetPath,
+                ["nativeContentHash"] = environment.PrefabDefinitions.NativeContentHash,
+                ["fingerprint"] = environment.ContentProfileFingerprint,
+                ["runtimeSchemaHash"] = environment.RuntimeSchemaHash,
+                ["policy"] = environment.PrefabOverridePolicy.ToString(),
+                ["modules"] = new JArray(environment.LibraryLock.Mods.Values.OrderBy(module => module.Mod, StringComparer.Ordinal).Select(module => new JObject
+                {
+                    ["moduleId"] = module.Mod,
+                    ["version"] = module.ManifestVersion,
+                    ["contentHash"] = module.ContentHash
+                }))
+            };
+            var result = Read(index, environment, query ?? new JObject());
+            result["profile"] = profile;
+            return result;
+        }
+
+        public static JObject Read(PrefabGameAssetIndex index, GameAssetRuntimeEnvironment environment, JObject query)
+        {
+            var sourceGuid = query.Value<string>("guid");
+            var key = query["key"] as JObject;
+            var placementId = query.Value<string>("placementId");
+            if (sourceGuid == null && key == null && placementId == null)
+                return new JObject { ["ok"] = true, ["rows"] = new JArray(index.Entries.Select(Describe)) };
+            if (key != null && sourceGuid != null)
+                return Failure("Choose either key or guid.");
+            if (key != null)
+            {
+                var requested = key.ToObject<GameAssetKey>();
+                if (!environment.PrefabDefinitions.TryResolveRootKey(requested, out var canonical))
+                    return Failure($"Unknown or ambiguous native key '{requested}'.");
+                sourceGuid = canonical.Key;
+            }
+            var source = index.Entries.FirstOrDefault(entry => string.Equals(entry.GUID, sourceGuid, StringComparison.OrdinalIgnoreCase));
+            if (source == null)
+                return Failure($"Unknown source prefab '{sourceGuid}'.");
+            var response = Describe(source);
+            response["overrideIds"] = new JArray(index.Overrides.Where(record => record.Source == source.Authoring).Select(record => record.Id));
+            if (placementId != null)
+                return ReadPlacement(placementId, source, index, environment, response);
+            return ReadPrepared(source, null, null, environment, response);
+        }
+
+        private static JObject ReadPlacement(string placementId, PrefabGameAssetIndexEntry source, PrefabGameAssetIndex index, GameAssetRuntimeEnvironment environment, JObject response)
+        {
+            var parts = placementId.Split(':');
+            if (parts.Length != 3 || !Guid.TryParseExact(parts[0], "N", out _) || !ulong.TryParse(parts[1], out _) || !ulong.TryParse(parts[2], out _))
+                return Failure("A saved CMS placement ID is required.");
+            var path = AssetDatabase.GUIDToAssetPath(parts[0]);
+            if (path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+            {
+                var preview = EditorSceneManager.OpenPreviewScene(path);
+                try
+                {
+                    return Resolve(preview.GetRootGameObjects());
+                }
+                finally
+                {
+                    EditorSceneManager.ClosePreviewScene(preview);
+                }
+            }
+            if (path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+            {
+                var root = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                if (root != null)
+                    return Resolve(new[] { root });
+            }
+            return Failure("The placement's saved scene or prefab is unavailable.");
+
+            JObject Resolve(GameObject[] roots)
+            {
+                var matches = roots.SelectMany(root => root.GetComponentsInChildren<GameAssetAuthoring>(true)).Where(authoring => PrefabGameAssetOverrideEditorUtility.GetPlacementId(authoring, path) == placementId).Take(2).ToArray();
+                if (matches.Length != 1 || !GameAssetAuthoringEditorUtility.TryGetDefinition(matches[0], out var definition, out _, out _) || definition != source.Authoring)
+                    return Failure("The saved placement is missing, ambiguous, or belongs to another prefab definition.");
+                var record = index.Overrides.FirstOrDefault(entry => entry.Id == placementId && entry.Source == source.Authoring);
+                response["composition"] = path;
+                if (record?.OverridesJson != null)
+                {
+                    try
+                    {
+                        response["localOverride"] = JObject.Parse(record.OverridesJson);
+                    }
+                    catch (JsonReaderException error)
+                    {
+                        response["localOverrideDiagnostic"] = error.Message;
+                    }
+                }
+                return ReadPrepared(source, placementId, record?.Id, environment, response);
+            }
+        }
+
+        private static JObject ReadPrepared(PrefabGameAssetIndexEntry source, string placementId, string overrideId, GameAssetRuntimeEnvironment environment, JObject response)
+        {
+            var key = new GameAssetKey(PrefabGameAssetDefinitions.MOD, PrefabGameAssetDefinitions.TYPE, source.GUID, PrefabGameAssetDefinitions.VERSION);
+            environment.TryReadPreparedNativePrefab(key, placementId, overrideId, out var content);
+            response.Merge(PreparedNativePrefabInspection.Describe(content, environment));
+            return response;
+        }
+
+        private static JObject Describe(PrefabGameAssetIndexEntry entry) => new()
+        {
+            ["guid"] = entry.GUID,
+            ["sourcePrefab"] = AssetDatabase.GetAssetPath(entry.Authoring),
+            ["readableKey"] = entry.ReadablePrefabKey,
+            ["canonicalKey"] = JObject.FromObject(new GameAssetKey(PrefabGameAssetDefinitions.MOD, PrefabGameAssetDefinitions.TYPE, entry.GUID, PrefabGameAssetDefinitions.VERSION))
+        };
+
+        private static JObject Failure(string reason) => new() { ["ok"] = false, ["reason"] = reason };
+    }
+}

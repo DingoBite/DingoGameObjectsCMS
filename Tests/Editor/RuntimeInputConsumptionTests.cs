@@ -13,10 +13,12 @@ using DingoGameObjectsCMS.Tests.Editor.Generated;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeInputConsumptionArrayTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeInputConsumptionTestTransition[] Transitions;
@@ -24,6 +26,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeInputConsumptionBoolTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public bool Pressed;
@@ -31,6 +34,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeInputConsumptionSignalTestCommand : GameRuntimeComponent, ICommandLogic
     {
         [NonSerialized] public Action Executor;

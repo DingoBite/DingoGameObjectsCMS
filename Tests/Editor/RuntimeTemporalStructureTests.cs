@@ -8,9 +8,9 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Newtonsoft.Json;
-using Unity.Entities;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
@@ -32,15 +32,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeTemporalObjectHandle _object;
         private GameRuntimeObject _live;
         private RuntimeTemporalReadLease _initial;
-        private World _world;
+        private RuntimeSessionTestScope _session;
         private GameObject _coroutineParent;
         private uint _typeId;
         private uint _unselectedType;
 
-        [UnitySetUp]
-        public IEnumerator SetUp()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generated.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void SetUp()
         {
-            yield return _generated.CompileGeneratedCodecs();
             _registry = _generated.GetGeneratedRegistry();
             _typeId = _registry.Get(typeof(RuntimeSnapshotFixture_GRC)).ComponentTypeId;
             _unselectedType = _registry.Get(typeof(RuntimeSnapshotReadonlyFixture_GRC)).ComponentTypeId;
@@ -49,11 +51,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _coroutineParent = new GameObject(nameof(RuntimeTemporalStructureTests));
                 _coroutineParent.AddComponent<CoroutineParent>();
             }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeTemporalStructureTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _store = RuntimeStores.GetOrAddRuntimeStore("temporal-structure");
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeTemporalStructureTests), preserveInstalledRuntimeTypes: true);
+            _store = _session.Session.Stores.GetOrAddRuntimeStore("temporal-structure");
             _lifecycle = new RuntimeTemporalStructureOwnerProbe();
         }
 
@@ -65,9 +64,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _owned[i].Dispose();
             }
             _owned.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            _session?.Dispose();
+            _session = null;
             if (_coroutineParent != null)
                 Object.DestroyImmediate(_coroutineParent);
             Assert.That(_lifecycle.ActiveLeases, Is.Zero, "Every immutable root and retained reader must release its resource pin.");
@@ -411,8 +409,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             GameRuntimeObject replacementObject = null;
             _lifecycle.OnApply = () =>
             {
-                Assert.That(RuntimeStores.RemoveRuntimeStore(_store.Id, _store.Realm), Is.True);
-                replacement = RuntimeStores.GetOrAddRuntimeStore(_store.Id);
+                Assert.That(_session.Session.Stores.RemoveRuntimeStore(_store.Id, _store.Realm), Is.True);
+                replacement = _session.Session.Stores.GetOrAddRuntimeStore(_store.Id);
                 replacementObject = replacement.Create();
                 replacementObject.AddOrReplaceById(_typeId, Value(555));
                 replacement.FlushToQuiescence();
@@ -477,7 +475,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 if (estimates != estimateStage)
                     return;
                 if (retireStore)
-                    Assert.That(RuntimeStores.RemoveRuntimeStore(_store.Id, _store.Realm), Is.True);
+                    Assert.That(_session.Session.Stores.RemoveRuntimeStore(_store.Id, _store.Realm), Is.True);
                 else
                     workspace.Dispose();
             };
@@ -802,7 +800,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         private RuntimeTemporalStoreRevision[] Dependencies(ulong revision) => new[] { new RuntimeTemporalStoreRevision(_store, revision) };
-        private RuntimePatchCodecContext Context() => RuntimePersistentPatchCodecContext.ForActiveRealm(_store.Realm);
+        private RuntimePatchCodecContext Context() => RuntimePersistentPatchCodecContext.ForActiveRealm(_session.Session, _store.Realm);
         private static RuntimeSnapshotFixture_GRC Value(int count) => new() { Count = count, Numbers = new List<int> { 3, 5 }, Indices = new[] { 7, 11 }, Nested = new RuntimeSnapshotNestedValue { Entries = new List<int> { 13 } } };
         private static void Success(RuntimeTemporalHistoryResult result) => Assert.That(result, Is.EqualTo(RuntimeTemporalHistoryResult.Success));
 

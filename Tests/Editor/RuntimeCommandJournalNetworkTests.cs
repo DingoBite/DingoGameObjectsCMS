@@ -2,22 +2,24 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using DingoGameObjectsCMS.AssetLibrary;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
-using Unity.Entities;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandJournalNetworkTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public static int ExecutionCount;
@@ -83,37 +85,24 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private const string THIRD_CHECKPOINT_HASH =
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
-        private World _world;
-        private GameObject _ownedCoroutineParent;
+        private RuntimeSessionTestScope _scope;
+        private RuntimeSessionContext _replica;
 
         [SetUp]
         public void SetUp()
         {
             RuntimeCommandJournalNetworkTestCommand.ExecutionCount = 0;
             RuntimeCommandJournalNetworkTestCommand.ThrowOnExecute = false;
-            RuntimeStores.ResetState();
-            RuntimeExecutionContext.ResetState();
-            EnsureCoroutineParent();
-            _world = new World(nameof(RuntimeCommandJournalNetworkTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<
-                EndSimulationEntityCommandBufferSystem>();
+            _scope = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, label: nameof(RuntimeCommandJournalNetworkTests), preserveInstalledRuntimeTypes: true);
+            _replica = _scope.AddPeer(RuntimeExecutionRole.ClientReplica, "Command journal replica");
         }
 
         [TearDown]
         public void TearDown()
         {
-            RuntimeStores.ResetState();
-            RuntimeExecutionContext.ResetState();
-            if (_world != null && _world.IsCreated)
-            {
-                _world.Dispose();
-            }
-            if (_ownedCoroutineParent != null)
-            {
-                UnityEngine.Object.DestroyImmediate(
-                    _ownedCoroutineParent);
-            }
+            _scope?.Dispose();
+            _scope = null;
+            _replica = null;
         }
 
         [Test]
@@ -122,7 +111,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var expected = CreateDescriptor(RuntimeProtocol.VERSION);
             var actual = CreateDescriptor((ushort)(RuntimeProtocol.VERSION + 1));
 
-            Assert.That(RuntimeProtocol.VERSION, Is.EqualTo(8));
+            Assert.That(RuntimeProtocol.VERSION, Is.EqualTo(10));
             Assert.That(
                 RuntimeSessionDescriptorValidator.Validate(expected, actual),
                 Is.EqualTo(RuntimeProtocolRejectCode.ProtocolVersionMismatch));
@@ -172,10 +161,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var store = new NetStoreRef(new FixedString32Bytes("map"), 1);
             var fixture = CreateProtocolFixture(store);
             var bus = CreateBus();
-            var context = new RuntimeProtocolContext(
+            RuntimeProtocolContext CreateContext(RuntimeSessionContext owner) => new RuntimeProtocolContext(
                 RuntimeSessionClientExpectation.FromServerTemplate(fixture.Manifest),
                 fixture.AssetCatalog, fixture.AssetLock, fixture.Templates, fixture.PatchCodecs,
-                fixture.Policies, _world, fixture.Streams, commandsBus: bus,
+                fixture.Policies, owner.World, fixture.Streams, commandsBus: bus,
                 commandEncoder: (GameRuntimeCommand encodedCommand, in RuntimeExecutionState encodedAuthority, ulong sequence, out RuntimeCommandEnvelope envelope) =>
                 {
                     envelope = new RuntimeCommandEnvelope
@@ -186,12 +175,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
                         Payload = BitConverter.GetBytes(encodedCommand.Get<RuntimeCommandJournalNetworkTestCommand>().Value),
                     };
                     return true;
-                });
+                }, life: owner.CurrentLife);
             var retiredPackets = new List<RuntimeCommandEnvelope>();
             var currentPackets = new List<RuntimeCommandEnvelope>();
-            using var retired = new RuntimeProtocolClientCoordinator(context,
+            var retiredReplica = _scope.AddPeer(RuntimeExecutionRole.ClientReplica, "Retired command dispatcher");
+            using var retired = new RuntimeProtocolClientCoordinator(CreateContext(retiredReplica),
                 new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, retiredPackets.Add), 41);
-            using var current = new RuntimeProtocolClientCoordinator(context,
+            using var current = new RuntimeProtocolClientCoordinator(CreateContext(_replica),
                 new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, currentPackets.Add), 42);
             var session = BeginClientSession(current, fixture, 43);
             var baseline = SendBaseline(current, fixture, session.SessionId, store, 1, 1, null);
@@ -216,6 +206,64 @@ namespace DingoGameObjectsCMS.Tests.Editor
             current.Dispose();
             Assert.That(bus.HasOutboundDispatcher, Is.False);
             Assert.Throws<InvalidOperationException>(() => bus.Dispatch(command, in authority));
+        }
+
+        [Test]
+        public void ClientCoordinator_CommitsCheckpointBeforeStoppingConsumersFromStorePublication()
+        {
+            var context = _replica;
+            var life = context.CurrentLife;
+            var store = new NetStoreRef(new FixedString32Bytes("checkpoint-stop-slice"), 1);
+            var fixture = CreateProtocolFixture(store);
+            var recovery = CreateRecoveryCheckpoint("world", 5, 0, new byte[] { 1, 2, 3 });
+            var transaction = new RecordingRestoreTransaction();
+            var acknowledged = 0;
+            var released = false;
+            var observerCalled = false;
+            var readyChanges = new List<bool>();
+            life.TryAddCleanup(() =>
+            {
+                Assert.That(transaction.IsCommitted, Is.True);
+                Assert.That(transaction.IsDisposed, Is.True);
+                released = true;
+            });
+            context.Stores.StoreLifecycleChanged += change =>
+            {
+                if (change.Kind != RuntimeStoreLifecycleKind.Registered)
+                    return;
+                observerCalled = true;
+                Assert.That(transaction.IsPrepared, Is.True);
+                Assert.That(transaction.IsCommitted, Is.False);
+                life.StopConsumers();
+                Assert.That(life.IsCurrent, Is.False);
+                Assert.That(life.CancellationToken.IsCancellationRequested, Is.False);
+            };
+
+            using var coordinator = new RuntimeProtocolClientCoordinator(
+                fixture.CreateClientContext(CreateBus(), new RuntimeCommandJournalScope(store.StoreId), _ => { },
+                    (_, _, staged) =>
+                    {
+                        Assert.That(staged.Count, Is.EqualTo(1));
+                        Assert.That(context.Stores.GetRuntimeStore(store.StoreId, StoreRealm.Client), Is.Null);
+                        return transaction;
+                    }),
+                new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => Assert.Fail("Stopped replica sent a rejection."),
+                    _ => acknowledged++, _ => Assert.Fail("Stopped replica requested a resync."), _ => { }, _ => { }),
+                clientNonce: 23);
+            coordinator.ReplicaReadyChanged += readyChanges.Add;
+
+            var handshake = BeginClientSession(coordinator, fixture, sessionId: 37);
+            SendBaseline(coordinator, fixture, handshake.SessionId, store, baselineId: 1, deliverySequence: 1, recovery.Boundary);
+            foreach (var chunk in RuntimeCheckpointChunker.Split(handshake.SessionId, recovery))
+                coordinator.ReceiveCheckpointChunk(chunk, nowSeconds: 1);
+
+            Assert.That(observerCalled, Is.True);
+            Assert.That(transaction.IsCommitted && transaction.IsDisposed, Is.True);
+            Assert.That(life.CancellationToken.IsCancellationRequested && released, Is.True);
+            Assert.That(acknowledged, Is.Zero);
+            Assert.That(readyChanges.Contains(true), Is.False);
+            Assert.That(coordinator.IsReplicaReady, Is.False);
+            Assert.That(context.Stores.GetRuntimeStore(store.StoreId, StoreRealm.Client), Is.Not.Null);
         }
 
         [Test]
@@ -250,7 +298,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                                     recovery.Boundary.CheckpointHash));
                             Assert.That(stagedStores, Has.Count.EqualTo(1));
                             Assert.That(
-                                RuntimeStores.TryGetRuntimeStore(
+                                _replica.Stores.TryGetRuntimeStore(
                                     store.StoreId,
                                     store.StoreGeneration,
                                     StoreRealm.Client,
@@ -308,7 +356,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 checkpointResult.Kind,
                 Is.EqualTo(RuntimeClientReceiveResultKind.Buffered));
             Assert.That(
-                RuntimeStores.TryGetRuntimeStore(
+                _replica.Stores.TryGetRuntimeStore(
                     store.StoreId,
                     store.StoreGeneration,
                     StoreRealm.Client,
@@ -368,7 +416,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 notifications++;
                 throw new InvalidOperationException("Expected committed checkpoint replica observer failure.");
             };
-            RuntimeStores.ClientStores.OnValueChange += failObserver;
+            _replica.Stores.ClientStores.OnValueChange += failObserver;
             try
             {
                 UnityEngine.TestTools.LogAssert.Expect(LogType.Exception,
@@ -391,7 +439,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 var committed = new RuntimeStore[stores.Length];
                 for (var i = 0; i < stores.Length; i++)
                 {
-                    committed[i] = RuntimeStores.GetRuntimeStore(stores[i].StoreId, StoreRealm.Client);
+                    committed[i] = _replica.Stores.GetRuntimeStore(stores[i].StoreId, StoreRealm.Client);
                     Assert.That(committed[i], Is.Not.Null);
                     Assert.That(committed[i].Retired, Is.False);
                 }
@@ -407,13 +455,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(resyncs, Is.Empty);
                 for (var i = 0; i < stores.Length; i++)
                 {
-                    Assert.That(RuntimeStores.GetRuntimeStore(stores[i].StoreId, StoreRealm.Client), Is.SameAs(committed[i]));
+                    Assert.That(_replica.Stores.GetRuntimeStore(stores[i].StoreId, StoreRealm.Client), Is.SameAs(committed[i]));
                     Assert.That(committed[i].Retired, Is.False);
                 }
             }
             finally
             {
-                RuntimeStores.ClientStores.OnValueChange -= failObserver;
+                _replica.Stores.ClientStores.OnValueChange -= failObserver;
             }
         }
 
@@ -432,21 +480,21 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var session = BeginClientSession(coordinator, fixture, sessionId: 37);
             Assert.That(SendBaseline(coordinator, fixture, session.SessionId, store, 1, 1, null).Kind,
                 Is.EqualTo(RuntimeClientReceiveResultKind.BaselineApplied));
-            var previous = RuntimeStores.GetRuntimeStore(store.StoreId, StoreRealm.Client);
+            var previous = _replica.Stores.GetRuntimeStore(store.StoreId, StoreRealm.Client);
             var notifications = 0;
             Action<IReadOnlyDictionary<FixedString32Bytes, RuntimeStore>> failObserver = _ =>
             {
                 notifications++;
                 throw new InvalidOperationException("Expected committed rebaseline observer failure.");
             };
-            RuntimeStores.ClientStores.OnValueChange += failObserver;
+            _replica.Stores.ClientStores.OnValueChange += failObserver;
             try
             {
                 UnityEngine.TestTools.LogAssert.Expect(LogType.Exception,
                     "InvalidOperationException: Expected committed rebaseline observer failure.");
                 Assert.That(SendBaseline(coordinator, fixture, session.SessionId, store, 2, 2, null).Kind,
                     Is.EqualTo(RuntimeClientReceiveResultKind.BaselineApplied));
-                var current = RuntimeStores.GetRuntimeStore(store.StoreId, StoreRealm.Client);
+                var current = _replica.Stores.GetRuntimeStore(store.StoreId, StoreRealm.Client);
                 Assert.That(current, Is.Not.SameAs(previous));
                 Assert.That(current.Retired, Is.False);
                 Assert.That(previous.Retired, Is.True);
@@ -457,11 +505,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(SendBaseline(coordinator, fixture, session.SessionId, store, 2, 2, null).Kind,
                     Is.EqualTo(RuntimeClientReceiveResultKind.Duplicate));
                 Assert.That(notifications, Is.EqualTo(1));
-                Assert.That(RuntimeStores.GetRuntimeStore(store.StoreId, StoreRealm.Client), Is.SameAs(current));
+                Assert.That(_replica.Stores.GetRuntimeStore(store.StoreId, StoreRealm.Client), Is.SameAs(current));
             }
             finally
             {
-                RuntimeStores.ClientStores.OnValueChange -= failObserver;
+                _replica.Stores.ClientStores.OnValueChange -= failObserver;
             }
         }
 
@@ -533,7 +581,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(transaction.IsCommitted, Is.False);
             Assert.That(coordinator.IsReplicaReady, Is.False);
             Assert.That(
-                RuntimeStores.TryGetRuntimeStore(
+                _replica.Stores.TryGetRuntimeStore(
                     store.StoreId,
                     store.StoreGeneration,
                     StoreRealm.Client,
@@ -1004,7 +1052,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Is.EqualTo(
                     RuntimeClientReceiveResultKind.Buffered));
             Assert.That(
-                RuntimeStores.TryGetRuntimeStore(
+                _replica.Stores.TryGetRuntimeStore(
                     stores[0].StoreId,
                     stores[0].StoreGeneration,
                     StoreRealm.Client,
@@ -1026,14 +1074,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Is.EqualTo(
                     RuntimeClientReceiveResultKind.Buffered));
             Assert.That(
-                RuntimeStores.TryGetRuntimeStore(
+                _replica.Stores.TryGetRuntimeStore(
                     stores[0].StoreId,
                     stores[0].StoreGeneration,
                     StoreRealm.Client,
                     out _),
                 Is.True);
             Assert.That(
-                RuntimeStores.TryGetRuntimeStore(
+                _replica.Stores.TryGetRuntimeStore(
                     stores[1].StoreId,
                     stores[1].StoreGeneration,
                     StoreRealm.Client,
@@ -1660,14 +1708,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Is.EqualTo(
                     RuntimeClientReceiveResultKind.Buffered));
             Assert.That(
-                RuntimeStores.TryGetRuntimeStore(
+                _replica.Stores.TryGetRuntimeStore(
                     stores[0].StoreId,
                     stores[0].StoreGeneration,
                     StoreRealm.Client,
                     out _),
                 Is.True);
             Assert.That(
-                RuntimeStores.TryGetRuntimeStore(
+                _replica.Stores.TryGetRuntimeStore(
                     stores[1].StoreId,
                     stores[1].StoreGeneration,
                     StoreRealm.Client,
@@ -1694,16 +1742,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void ReliableProjection_IgnoresObjectInterestForScopedStoreButKeepsItForOrdinaryStore()
         {
-            var stores = new[]
-            {
-                new NetStoreRef(
-                    new FixedString32Bytes("map"),
-                    1),
-                new NetStoreRef(
-                    new FixedString32Bytes("profile"),
-                    1),
-            };
-            var fixture = CreateProtocolFixture(stores);
+            var stores = _scope.Session.Stores;
+            var scopedStore = stores.GetOrAddRuntimeStore(new FixedString32Bytes("map"));
+            var ordinaryStore = stores.GetOrAddRuntimeStore(new FixedString32Bytes("profile"));
+            var fixture = CreateProtocolFixture(
+                new NetStoreRef(scopedStore.Id, scopedStore.StoreGeneration),
+                new NetStoreRef(ordinaryStore.Id, ordinaryStore.StoreGeneration));
             var context = fixture.CreateServerContext(
                 CreateBus(),
                 new RuntimeCommandJournalScope("map"),
@@ -1713,18 +1757,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     0,
                     CHECKPOINT_HASH),
                 (_, _, _) => false);
-            var scopedStore = new RuntimeStore(
-                stores[0].StoreId,
-                StoreRealm.Server,
-                _world);
-            RuntimeStores.SetRuntimeStore(scopedStore);
             scopedStore.Create();
             scopedStore.Create();
-            var ordinaryStore = new RuntimeStore(
-                stores[1].StoreId,
-                StoreRealm.Server,
-                _world);
-            RuntimeStores.SetRuntimeStore(ordinaryStore);
             ordinaryStore.Create();
             ordinaryStore.Create();
 
@@ -1806,7 +1840,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var first = RegisterServerStore("first");
             var second = RegisterServerStore("second");
             var fixture = CreateProtocolFixture(first, second);
-            var before = RuntimeStores.GetRuntimeStore(second.StoreId, StoreRealm.Server).StoreRevision;
+            var before = _scope.Session.Stores.GetRuntimeStore(second.StoreId, StoreRealm.Server).StoreRevision;
             RuntimeSessionManifestSnapshot manifest = null;
             var sent = new Dictionary<NetStoreRef, ulong>();
             using var coordinator = new RuntimeProtocolServerCoordinator(fixture.CreateServerContext(CreateBus(), null, null), new RuntimeProtocolServerOutput((_, value) => manifest = value, (_, _, _) => { }, (_, chunk) => sent[chunk.Store] = chunk.StoreRevision, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES));
@@ -1816,7 +1850,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 if (changed)
                     return;
                 changed = true;
-                var store = RuntimeStores.GetRuntimeStore(second.StoreId, StoreRealm.Server);
+                var store = _scope.Session.Stores.GetRuntimeStore(second.StoreId, StoreRealm.Server);
                 store.TakeRootRW();
                 store.FlushToQuiescence();
             };
@@ -1824,7 +1858,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(coordinator.ReceiveHello(1, fixture.Manifest.Descriptor, 2).Accepted, Is.True);
             Assert.That(coordinator.ReceiveReady(1, manifest.SessionId).Accepted, Is.True);
             Assert.That(sent[second], Is.EqualTo(before));
-            Assert.That(RuntimeStores.GetRuntimeStore(second.StoreId, StoreRealm.Server).StoreRevision, Is.GreaterThan(before));
+            Assert.That(_scope.Session.Stores.GetRuntimeStore(second.StoreId, StoreRealm.Server).StoreRevision, Is.GreaterThan(before));
         }
 
         [Test]
@@ -1861,29 +1895,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private NetStoreRef RegisterServerStore(
             string storeId)
         {
-            var store = new RuntimeStore(
+            var store = _scope.Session.Stores.GetOrAddRuntimeStore(
                 new FixedString32Bytes(storeId),
-                StoreRealm.Server,
-                _world);
-            RuntimeStores.SetRuntimeStore(
-                store,
                 StoreNetDir.S2C);
             return new NetStoreRef(
                 store.Id,
                 store.StoreGeneration);
-        }
-
-        private void EnsureCoroutineParent()
-        {
-            if (CoroutineParent.GetNoCheck() != null)
-            {
-                return;
-            }
-
-            _ownedCoroutineParent = new GameObject(
-                $"{nameof(RuntimeCommandJournalNetworkTests)} CoroutineParent");
-            _ownedCoroutineParent
-                .AddComponent<CoroutineParent>();
         }
 
         private static RuntimeSessionManifestSnapshot
@@ -1948,7 +1965,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             CreateProtocolFixture(
                 params NetStoreRef[] stores)
         {
-            return new ProtocolFixture(_world, stores);
+            return new ProtocolFixture(_scope.Session, _replica, stores);
         }
 
         private static void AssertReceiveFailure(
@@ -2063,6 +2080,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             return new RuntimeSessionDescriptor
             {
+                ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash,
                 ProtocolVersion = version,
                 BuildId = "build",
                 RuntimeSchemaHash = "schema",
@@ -2074,7 +2092,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private class ProtocolFixture
         {
-            private readonly World _world;
+            private readonly RuntimeSessionContext _authority;
+            private readonly RuntimeSessionContext _replica;
 
             public readonly GameAssetLibraryLock AssetLock;
             public readonly RuntimeSessionAssetCatalog AssetCatalog;
@@ -2085,14 +2104,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
             public readonly RuntimeSessionManifestTemplate Manifest;
 
             public ProtocolFixture(
-                World world,
+                RuntimeSessionContext authority,
+                RuntimeSessionContext replica,
                 IReadOnlyList<NetStoreRef> stores)
             {
-                _world = world != null && world.IsCreated
-                    ? world
-                    : throw new ArgumentException(
-                        "A protocol fixture requires a created World.",
-                        nameof(world));
+                _authority = authority;
+                _replica = replica;
                 if (stores == null || stores.Count == 0)
                 {
                     throw new ArgumentException(
@@ -2134,6 +2151,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 var descriptor =
                     new RuntimeSessionDescriptor
                     {
+                        ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash,
                         ProtocolVersion =
                             RuntimeProtocol.VERSION,
                         BuildId =
@@ -2173,14 +2191,15 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     Templates,
                     PatchCodecs,
                     Policies,
-                    _world,
+                    _replica.World,
                     Streams,
                     commandsBus: bus,
                     journalSubscriptionScope: scope,
                     completeJournalCatchup:
                         completeJournalCatchup,
                     restoreCheckpointStage:
-                        restoreCheckpointStage);
+                        restoreCheckpointStage,
+                    life: _replica.CurrentLife);
             }
 
             public RuntimeProtocolContext
@@ -2197,12 +2216,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     Templates,
                     PatchCodecs,
                     Policies,
-                    _world,
+                    _authority.World,
                     Streams,
                     commandsBus: bus,
                     journalSubscriptionScope: scope,
                     recoveryCheckpointProvider:
-                        recoveryCheckpointProvider);
+                        recoveryCheckpointProvider,
+                    life: _authority.CurrentLife);
             }
 
             public RuntimeProtocolContext
@@ -2221,13 +2241,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     Templates,
                     PatchCodecs,
                     Policies,
-                    _world,
+                    _authority.World,
                     Streams,
                     commandsBus: bus,
                     isObjectVisible: isObjectVisible,
                     checkpointBoundaryProvider:
                         checkpointBoundaryProvider,
-                    journalSubscriptionScope: scope);
+                    journalSubscriptionScope: scope,
+                    life: _authority.CurrentLife);
             }
 
             private static GameAssetLibraryLock

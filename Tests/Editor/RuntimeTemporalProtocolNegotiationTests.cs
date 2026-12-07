@@ -1,7 +1,6 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
-using DingoGameObjectsCMS.Mirror.Protocol;
-using Mirror;
+using DingoGameObjectsCMS.Protocol;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -121,19 +120,74 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
-        public void MirrorHelloAndManifestPreserveNewDescriptorFields()
+        public void ContentTypeCatalogRejectsDifferentPeersInBothHandshakeDirections()
+        {
+            var descriptor = Descriptor();
+            var other = descriptor;
+            other.ContentTypeCatalogHash = new string('f', 64);
+            AssertMismatch(descriptor, other, RuntimeProtocolRejectCode.ContentTypeCatalogMismatch);
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase("not-a-hash")]
+        public void ContentTypeCatalogRejectsMissingOrMalformedHashes(string hash)
+        {
+            var descriptor = Descriptor();
+            descriptor.ContentTypeCatalogHash = hash;
+            Assert.That(RuntimeSessionDescriptorValidator.Validate(descriptor, descriptor),
+                Is.EqualTo(RuntimeProtocolRejectCode.ContentTypeCatalogMismatch));
+        }
+
+        [Test]
+        public void VersionNineCannotJoinVersionTen()
+        {
+            var descriptor = Descriptor();
+            Assert.That(descriptor.ProtocolVersion, Is.EqualTo(10));
+            var other = descriptor;
+            other.ProtocolVersion = 9;
+            other.RequiredContentHash = null;
+            AssertMismatch(descriptor, other, RuntimeProtocolRejectCode.ProtocolVersionMismatch);
+        }
+
+        [Test]
+        public void DifferentRequiredContentIsRejectedInBothHandshakeDirections()
+        {
+            var descriptor = Descriptor();
+            var other = descriptor;
+            other.RequiredContentHash = new string('b', 64);
+            AssertMismatch(descriptor, other, RuntimeProtocolRejectCode.RequiredContentMismatch);
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase("invalid")]
+        public void OmittedOrMalformedRequiredContentCannotMatchAPreparedDigest(string digest)
+        {
+            var descriptor = Descriptor();
+            var other = descriptor;
+            other.RequiredContentHash = digest;
+            AssertMismatch(descriptor, other, RuntimeProtocolRejectCode.RequiredContentMismatch);
+        }
+
+        [Test]
+        public void CmsHelloAndManifestPreserveNewDescriptorFields()
         {
             var descriptor = Descriptor();
             descriptor.SupportedFeatures = RuntimeProtocolFeatures.TickInput | RuntimeProtocolFeatures.CoherentSamples;
             descriptor.RequiredFeatures = RuntimeProtocolFeatures.TickInput;
-            using var writer = NetworkWriterPool.Get();
-            writer.Write(new RtSessionHello { Descriptor = descriptor, ClientNonce = 23 });
-            var hello = new NetworkReader(writer.ToArray()).Read<RtSessionHello>();
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(new RtSessionHello { Descriptor = descriptor, ClientNonce = 23 }, writer);
+            var helloReader = new RuntimeWireReader(writer.ToArray());
+            Assert.That(RuntimeWireCodec.UnpackId(helloReader, out _), Is.True);
+            var hello = helloReader.Read<RtSessionHello>();
             AssertDescriptor(descriptor, hello.Descriptor);
             Assert.That(hello.ClientNonce, Is.EqualTo(23));
-            writer.Reset();
-            writer.Write(new RtSessionManifest { Descriptor = descriptor, SessionId = 17, AssignedConnectionId = 3, Assets = Array.Empty<RuntimeAssetCatalogEntry>(), Stores = Array.Empty<RuntimeStoreCatalogEntry>() });
-            var manifest = new NetworkReader(writer.ToArray()).Read<RtSessionManifest>();
+            using var manifestWriter = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(new RtSessionManifest { Descriptor = descriptor, SessionId = 17, AssignedConnectionId = 3, Assets = Array.Empty<RuntimeAssetCatalogEntry>(), Stores = Array.Empty<RuntimeStoreCatalogEntry>() }, manifestWriter);
+            var manifestReader = new RuntimeWireReader(manifestWriter.ToArray());
+            Assert.That(RuntimeWireCodec.UnpackId(manifestReader, out _), Is.True);
+            var manifest = manifestReader.Read<RtSessionManifest>();
             AssertDescriptor(descriptor, manifest.Descriptor);
             Assert.That(manifest.SessionId, Is.EqualTo(17));
         }
@@ -152,6 +206,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private void AssertDescriptor(RuntimeSessionDescriptor expected, RuntimeSessionDescriptor actual)
         {
             Assert.That(actual.ProtocolVersion, Is.EqualTo(RuntimeProtocol.VERSION));
+            Assert.That(actual.ContentTypeCatalogHash, Is.EqualTo(expected.ContentTypeCatalogHash));
+            Assert.That(actual.RequiredContentHash, Is.EqualTo(expected.RequiredContentHash));
             Assert.That(actual.InputConsumptionCatalogHash, Is.EqualTo(expected.InputConsumptionCatalogHash));
             Assert.That(actual.CoherentSampleCatalogHash, Is.EqualTo(expected.CoherentSampleCatalogHash));
             Assert.That(actual.SupportedFeatures, Is.EqualTo(expected.SupportedFeatures));
@@ -159,7 +215,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(RuntimeSessionDescriptorValidator.Validate(expected, actual), Is.EqualTo(RuntimeProtocolRejectCode.None));
         }
 
-        private RuntimeSessionDescriptor Descriptor() => new() { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "temporal-protocol-tests", RuntimeSchemaHash = "schema", AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(Array.Empty<RuntimeAssetCatalogEntry>()), StateStreamCatalogHash = "streams", InputCatalogHash = "commands", InputConsumptionCatalogHash = new string('a', 64), CoherentSampleCatalogHash = new string('b', 64) };
+        private RuntimeSessionDescriptor Descriptor() => new() { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "temporal-protocol-tests", RuntimeSchemaHash = "schema", AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(Array.Empty<RuntimeAssetCatalogEntry>()), StateStreamCatalogHash = "streams", RequiredContentHash = new string('a', 64), InputCatalogHash = "commands", InputConsumptionCatalogHash = new string('a', 64), CoherentSampleCatalogHash = new string('b', 64) };
         private RuntimeSessionManifestTemplate Template(RuntimeSessionDescriptor descriptor) => new(descriptor, Array.Empty<RuntimeAssetCatalogEntry>(), new[] { new RuntimeStoreCatalogEntry { StoreId = "test", StoreGeneration = 1 } });
     }
 }

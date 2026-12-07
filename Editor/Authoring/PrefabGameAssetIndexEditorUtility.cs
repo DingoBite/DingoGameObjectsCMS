@@ -70,10 +70,30 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                         GameAssetAuthoringEditorUtility.TryCollect(authoring, out var collection, out _, preparation);
                         hash = PrefabGameAssetContentHashUtility.Compute(path, collection?.Components, cache);
                     }
-                    entries.Add(new PrefabGameAssetIndexEntry(guid, authoring, hash));
+                    entries.Add(new PrefabGameAssetIndexEntry(guid, authoring, hash, CollectReadablePrefabKey(prefab, authoring)));
                 }
             }
             return entries;
+        }
+
+        private static string CollectReadablePrefabKey(GameObject prefab, GameAssetAuthoring authoring)
+        {
+            const string propertyPath = "_readablePrefabKey";
+            var key = authoring.ReadablePrefabKey;
+            if (string.IsNullOrWhiteSpace(key) || PrefabUtility.GetPrefabAssetType(prefab) != PrefabAssetType.Variant)
+                return key;
+
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(authoring);
+            if (source == null || !string.Equals(source.ReadablePrefabKey, key, StringComparison.Ordinal))
+                return key;
+
+            using var serialized = new SerializedObject(authoring);
+            if (serialized.FindProperty(propertyPath).prefabOverride)
+                return key;
+
+            var original = PrefabUtility.GetCorrespondingObjectFromOriginalSource(authoring);
+            var modifications = PrefabUtility.GetPropertyModifications(prefab);
+            return modifications?.Any(modification => modification.propertyPath == propertyPath && (modification.target == source || modification.target == original)) == true ? key : null;
         }
 
         public static PrefabGameAssetIndex Reconcile()

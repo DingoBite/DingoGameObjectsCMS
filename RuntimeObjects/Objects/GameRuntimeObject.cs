@@ -4,6 +4,7 @@ using System.Runtime.Serialization;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.Serialization;
+using DingoGameObjectsCMS.Sessions;
 using Newtonsoft.Json;
 using Unity.Entities;
 using UnityEngine;
@@ -15,11 +16,6 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
     [Serializable, Preserve]
     public class GameRuntimeObject : RuntimeGUIDObject, ISerializationCallbackReceiver
     {
-        private static long _temporalMembershipVersion;
-
-        public static ulong TemporalMembershipVersion => RuntimeTemporalValidationVersion.Read(ref _temporalMembershipVersion);
-        public static bool CanCacheTemporalMembership => TemporalMembershipVersion != ulong.MaxValue;
-
         public GameAssetKey Key;
         public Hash128 AssetGUID;
         public GameAssetKey SourceAssetKey;
@@ -46,6 +42,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
         [NonSerialized, JsonIgnore] private RuntimeStore _runtimeStore;
         [NonSerialized, JsonIgnore] private World _world;
 
+        [JsonIgnore] internal RuntimeStore LinkedStore => _runtimeStore;
         [JsonIgnore] public IReadOnlyDictionary<uint, ComponentDirty> ComponentsChanges => _componentsChanges;
         [JsonIgnore] public IReadOnlyDictionary<uint, ComponentStructDirty> StructureChanges => _structureChanges;
         [JsonIgnore] public IReadOnlyList<GameRuntimeComponent> Components => _components;
@@ -86,8 +83,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public void LinkRuntimeContext(RuntimeStore runtimeStore, World world)
         {
+            var previousStore = _runtimeStore;
             _runtimeStore = runtimeStore;
             _world = world;
+            if (!ReferenceEquals(previousStore, runtimeStore))
+                previousStore?.InvalidateTemporalMembership();
         }
 
         public void LinkToEntity(Entity entity)
@@ -104,12 +104,14 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
 
         public void ClearRuntimeContext()
         {
+            var previousStore = _runtimeStore;
             _runtimeStore = null;
             _world = null;
             _hasEntityProjection = false;
             _isEntityFactoryProjection = false;
             _entityFactoryMutationRevision = 0;
             ClearEntityLink();
+            previousStore?.InvalidateTemporalMembership();
         }
 
         public GameRuntimeComponent GetById(uint typeId)
@@ -427,12 +429,27 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             _runtimeStore?.RequireObjectWrite(InstanceId);
             _runtimeStore?.RequireTemporalStructureWrite(InstanceId);
             using var mutation = _runtimeStore?.BeginStructuralMutation();
-
-            var shouldSyncEntity = TryTakeEditingEcb(out var ecb);
-            Destroy(ecb, shouldSyncEntity);
+            DestroyForStoreRetirement();
         }
 
-        private void Destroy(EntityCommandBuffer ecb, bool shouldSyncEntity)
+        internal void DestroyForStoreRetirement(List<Exception> failures = null, bool updateEcs = true)
+        {
+            if (_isDestroyed)
+                return;
+            EntityCommandBuffer ecb = default;
+            var shouldSyncEntity = false;
+            try
+            {
+                shouldSyncEntity = updateEcs && TryTakeEditingEcb(out ecb);
+            }
+            catch (Exception exception) when (failures != null)
+            {
+                failures.Add(exception);
+            }
+            Destroy(ecb, shouldSyncEntity, failures);
+        }
+
+        private void Destroy(EntityCommandBuffer ecb, bool shouldSyncEntity, List<Exception> failures)
         {
             _isDestroyed = true;
 
@@ -442,13 +459,24 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             var projectedEntity = shouldSyncEntity ? _entity : Entity.Null;
             foreach (var component in _components)
             {
-                component?.DestroyForRuntime(_runtimeStore, shouldSyncEntity ? ecb : default, this, projectedEntity);
+                try
+                {
+                    component?.DestroyForRuntime(_runtimeStore, shouldSyncEntity ? ecb : default, this, projectedEntity);
+                }
+                catch (Exception exception) when (failures != null)
+                {
+                    failures.Add(exception);
+                }
             }
 
             foreach (var component in _components)
             {
-                if (component is IDisposable disposable)
+                if (component is not IDisposable disposable)
+                    continue;
+                if (failures == null)
                     disposable.Dispose();
+                else
+                    RuntimeSessionCleanup.Run(failures, disposable.Dispose);
             }
         }
 
@@ -574,7 +602,6 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             if (!ReferenceEquals(prepared.Target, this) || _runtimeStore == null || !_runtimeStore.TemporalOwnership.IsPublishing(owner))
                 throw new InvalidOperationException("Temporal component installation requires its exact closed Store owner.");
             InvalidateTemporalMembership();
-            _runtimeStore.TemporalOwnership.InvalidateValidation();
             _components = undo ? prepared.BeforeComponents : prepared.AfterComponents;
             _componentsByType = undo ? prepared.BeforeByType : prepared.AfterByType;
             _componentsById = undo ? prepared.BeforeById : prepared.AfterById;
@@ -674,7 +701,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Objects
             _isDestroyed = false;
         }
 
-        private static void InvalidateTemporalMembership() => RuntimeTemporalValidationVersion.Advance(ref _temporalMembershipVersion);
+        private void InvalidateTemporalMembership() => _runtimeStore?.InvalidateTemporalMembership();
 
         private bool HasEntityFactoryComponent()
         {

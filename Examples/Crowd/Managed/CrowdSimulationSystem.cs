@@ -1,4 +1,5 @@
 using DingoGameObjectsCMS.RuntimeObjects;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -7,17 +8,21 @@ using Unity.Transforms;
 namespace DingoGameObjectsCMS.Examples.Crowd.Managed
 {
     [UpdateInGroup(typeof(FixedStepSimulationSystemGroup))]
+    [DisableAutoCreation]
     public partial class CrowdSimulationSystem : SystemBase
     {
         protected override void OnUpdate()
         {
+            if (!RuntimeSessionWorldBinding.TryGetStores(World, out var stores))
+                return;
+
             var transformLookup = GetComponentLookup<LocalTransform>(true);
             var dt = SystemAPI.Time.DeltaTime;
             var elapsedTime = (float)SystemAPI.Time.ElapsedTime;
 
             foreach (var (agent, transform, runtime, realm) in SystemAPI.Query<CrowdAgent_GRC, RefRW<LocalTransform>, RefRO<RuntimeInstance>, RefRO<RuntimeRealm>>())
             {
-                if (!runtime.ValueRO.TryResolveActiveStore(realm.ValueRO.Realm, out var store))
+                if (!runtime.ValueRO.TryResolveActiveStore(stores, realm.ValueRO.Realm, out var store))
                     continue;
 
                 if (!store.TryTakeParentRO(runtime.ValueRO.Id, out var parent))

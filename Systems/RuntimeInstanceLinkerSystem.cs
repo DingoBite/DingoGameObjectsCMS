@@ -1,5 +1,5 @@
-using DingoGameObjectsCMS;
 using DingoGameObjectsCMS.RuntimeObjects;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using Unity.Entities;
 
@@ -12,6 +12,7 @@ namespace DingoGameObjectsCMS.Systems
         private EntityQuery _runtimeEntityQuery;
         private int _lastEntityOrderVersion;
         private ulong _lastStoreLifecycleRevision;
+        private ulong _lastSessionId;
         private bool _hasReconciled;
 
         protected override void OnCreate()
@@ -23,12 +24,19 @@ namespace DingoGameObjectsCMS.Systems
 
         protected override void OnUpdate()
         {
+            if (!RuntimeSessionWorldBinding.TryGetStores(World, out var stores, out var sessionId))
+            {
+                _hasReconciled = false;
+                return;
+            }
+
             var entityOrderVersion =
                 _runtimeEntityQuery.GetCombinedComponentOrderVersion(
                     includeEntityType: true);
             var storeLifecycleRevision =
-                RuntimeStores.LifecycleRevision;
+                stores.LifecycleRevision;
             if (_hasReconciled
+                && sessionId == _lastSessionId
                 && entityOrderVersion == _lastEntityOrderVersion
                 && storeLifecycleRevision
                 == _lastStoreLifecycleRevision)
@@ -36,8 +44,8 @@ namespace DingoGameObjectsCMS.Systems
                 return;
             }
 
-            BeginLinkPass(StoreRealm.Server);
-            BeginLinkPass(StoreRealm.Client);
+            BeginLinkPass(stores, StoreRealm.Server);
+            BeginLinkPass(stores, StoreRealm.Client);
 
             try
             {
@@ -45,7 +53,7 @@ namespace DingoGameObjectsCMS.Systems
                              .Query<RefRO<RuntimeInstance>, RefRO<RuntimeRealm>>()
                              .WithEntityAccess())
                 {
-                    if (!instance.ValueRO.TryResolveActiveStore(realm.ValueRO.Realm, out var store))
+                    if (!instance.ValueRO.TryResolveActiveStore(stores, realm.ValueRO.Realm, out var store))
                         continue;
 
                     if (store.IsEntityPendingDestroy(entity))
@@ -56,29 +64,30 @@ namespace DingoGameObjectsCMS.Systems
             }
             finally
             {
-                EndLinkPass(StoreRealm.Server);
-                EndLinkPass(StoreRealm.Client);
+                EndLinkPass(stores, StoreRealm.Server);
+                EndLinkPass(stores, StoreRealm.Client);
             }
 
             _lastEntityOrderVersion =
                 _runtimeEntityQuery.GetCombinedComponentOrderVersion(
                     includeEntityType: true);
             _lastStoreLifecycleRevision =
-                RuntimeStores.LifecycleRevision;
+                stores.LifecycleRevision;
+            _lastSessionId = sessionId;
             _hasReconciled = true;
         }
 
-        private static void BeginLinkPass(StoreRealm realm)
+        private static void BeginLinkPass(RuntimeStoreRegistry stores, StoreRealm realm)
         {
-            foreach (var store in RuntimeStores.EnumerateStores(realm))
+            foreach (var store in stores.EnumerateStores(realm))
             {
                 store.BeginEntityLinkPass();
             }
         }
 
-        private static void EndLinkPass(StoreRealm realm)
+        private static void EndLinkPass(RuntimeStoreRegistry stores, StoreRealm realm)
         {
-            foreach (var store in RuntimeStores.EnumerateStores(realm))
+            foreach (var store in stores.EnumerateStores(realm))
             {
                 store.EndEntityLinkPass();
             }

@@ -6,7 +6,7 @@ using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetLibrary.Manifest;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.AssetObjects.Authoring;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.Modding;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.Serialization;

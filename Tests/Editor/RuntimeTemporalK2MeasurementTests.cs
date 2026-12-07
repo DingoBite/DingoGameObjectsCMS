@@ -1,4 +1,4 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -6,11 +6,11 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
+using DingoGameObjectsCMS.Transport;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
-using Mirror;
 using Newtonsoft.Json;
 using NUnit.Framework;
 
@@ -123,7 +123,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 if (faults && dropSample && info.MessageType == typeof(RtCoherentSampleFragment))
                     return new RuntimeTemporalFaultDecision(drop: true);
-                if (faults && info.Channel == Channels.Unreliable && info.MessageType == typeof(RtTickInputPacket) && info.TypeOrdinal == 1)
+                if (faults && info.Channel == RuntimeTransportDelivery.Unreliable && info.MessageType == typeof(RtTickInputPacket) && info.TypeOrdinal == 1)
                     return new RuntimeTemporalFaultDecision(delaySteps: 1, duplicateCount: 1, duplicateSpacingSteps: 1);
                 return default;
             }
@@ -254,7 +254,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                         break;
                     }
                 }
-                run.Traffic.Add(new RuntimeTemporalK2TrafficSample(record.Info.Direction.ToString(), record.Info.MessageType?.Name ?? "unknown", record.Info.Channel, record.Info.OfferedStep, record.DueStep, record.CopyIndex, record.WovenBytes, record.BatchedBytes, record.IsDropped, record.IsCorrupted, record.IsAdversarial, delivered));
+                run.Traffic.Add(new RuntimeTemporalK2TrafficSample(record.Info.Direction.ToString(), record.Info.MessageType?.Name ?? "unknown", (int)record.Info.Channel, record.Info.OfferedStep, record.DueStep, record.CopyIndex, record.WovenBytes, record.BatchedBytes, record.IsDropped, record.IsCorrupted, record.IsAdversarial, delivered));
             }
             run.PeakQueuedPackets = harness.Transport.PeakQueuedPackets;
             run.PeakQueuedBytes = harness.Transport.PeakQueuedBytes;

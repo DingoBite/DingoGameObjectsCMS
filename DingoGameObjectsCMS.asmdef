@@ -1,0 +1,22 @@
+{
+  "name": "DingoGameObjectsCMS",
+  "references": [
+    "AppStructure",
+    "Dingo.UnityExtensions",
+    "DingoProjectAppStructure",
+    "BindAssembly",
+    "DingoECSUtils",
+    "MackySoft.SerializeReferenceExtensions",
+    "NaughtyAttributes.Core",
+    "UniTask",
+    "Unity.Entities",
+    "Unity.Entities.Hybrid",
+    "Unity.Collections",
+    "Unity.Mathematics",
+    "Unity.Burst",
+    "Unity.Transforms",
+    "Unity.Scenes"
+  ],
+  "includePlatforms": [],
+  "autoReferenced": true
+}

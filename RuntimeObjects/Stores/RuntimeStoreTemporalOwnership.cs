@@ -53,11 +53,11 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         private ulong _lastClaimIncarnation;
         private ulong _lastSourceVersion;
         private object _publishingOwner;
-        private RuntimeTemporalValidationVersion _validationVersion;
+        private long _validationVersion;
 
         public bool Retired { get; private set; }
-        public ulong ValidationVersion => _validationVersion.Value;
-        public bool CanCacheValidation => !Retired && _validationVersion.CanCache && !_store.IsStructuralMutationInProgress;
+        public ulong ValidationVersion => RuntimeTemporalValidationVersion.Read(ref _validationVersion);
+        public bool CanCacheValidation => !Retired && ValidationVersion != ulong.MaxValue && !_store.IsStructuralMutationInProgress;
         public bool HasClosedWrites => _closedOwners.Count != 0 || _poisonedClaims.Count != 0 || _poisonedStructures.Count != 0;
         public bool HasStructuralClaims => _structureClaims.Count != 0 || _presenceClaims.Count != 0 || _poisonedStructures.Count != 0 || _structuralRecoveryOwners.Count != 0;
         public bool HasAuthoritativeStructureRequirements => _requiredStructures.Count != 0;
@@ -68,7 +68,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             Retired = store.Retired;
         }
 
-        public void InvalidateValidation() => _validationVersion = _validationVersion.Advance();
+        public void InvalidateValidation() => RuntimeTemporalValidationVersion.Advance(ref _validationVersion);
 
         public void Register(object owner, Action onRetired)
         {

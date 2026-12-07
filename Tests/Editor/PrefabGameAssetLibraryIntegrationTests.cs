@@ -3,11 +3,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetLibrary.Manifest;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.AssetObjects.Authoring;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.Modding;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -16,10 +17,12 @@ using DingoGameObjectsCMS.Serialization;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
 using Newtonsoft.Json.Linq;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using UnityEditor;
 using Unity.Collections;
 using UnityEngine;
+using UnityEngine.TestTools;
 using Hash128 = UnityEngine.Hash128;
 using World = Unity.Entities.World;
 
@@ -62,6 +65,118 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(packageRoot.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase), Is.True);
             if (Directory.Exists(packageRoot))
                 Directory.Delete(packageRoot, true);
+        }
+
+        [Test]
+        public void ReadablePrefabRequestsResolveTheCanonicalAssetAndUseOneCatalogIdentity()
+        {
+            var authoring = _assets.CreatePrefab("readable-root");
+            var guid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(authoring));
+            var canonical = new GameAssetKey("_p_unity", "prefab", guid, "0.0.0");
+            var readable = new GameAssetKey("_p_unity", "prefab", "Training-Crate", "0.0.0");
+            var latest = new GameAssetKey("_p_unity", "prefab", "training-crate", string.Empty);
+            var unknown = new GameAssetKey("_p_unity", "prefab", "training-crate", "9.0.0");
+            _index.ReplaceEntries(new[] { new PrefabGameAssetIndexEntry(guid, authoring, "native-content-hash", " training-crate ") });
+
+            Assert.That(PrefabGameAssetDefinitions.TryPrepare(_index, out _definitions, out var error), Is.True, error);
+            var library = GameAssetLibraryLockBuilder.Build(_templates, Array.Empty<ModPackage>(), _definitions);
+            var blueprint = _templates.ResolveStrict(new GameAssetReference(canonical), library);
+            Assert.That(_definitions.TryResolveRootKey(readable, out var target), Is.True);
+            Assert.That(target, Is.EqualTo(canonical));
+            Assert.That(GameAssetLibraryLockBuilder.TryResolve(readable, library, out var asset), Is.True);
+            Assert.That(asset.Key, Is.EqualTo(canonical));
+            Assert.That(asset.GUID, Is.EqualTo(Hash128.Parse(guid)));
+            Assert.That(_templates.ResolveStrict(new GameAssetReference(readable), library), Is.SameAs(blueprint));
+            Assert.That(_templates.ResolveStrict(new GameAssetReference(latest), library), Is.SameAs(blueprint));
+            Assert.That(library.ResolveAssetIndex(readable), Is.EqualTo(library.ResolveAssetIndex(canonical)));
+            Assert.That(RuntimeSessionAssetCatalog.FromLock(library).ManifestEntries.Count, Is.EqualTo(1));
+            Assert.That(_definitions.TryResolveRootKey(unknown, out _), Is.False);
+            Assert.That(GameAssetLibraryLockBuilder.TryResolve(unknown, library, out _), Is.False);
+
+            var unregistered = new GameAssetLibraryLock();
+            Assert.That(library.TryGet(canonical, out var entry), Is.True);
+            unregistered.Set(readable, entry);
+            Assert.That(GameAssetLibraryLockBuilder.TryResolve(readable, unregistered.Seal(), out _), Is.False);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void CollidingReadablePrefabKeysDoNotShadowCanonicalRoots(bool collidesWithGuid)
+        {
+            var first = _assets.CreatePrefab("first-readable-root");
+            var second = _assets.CreatePrefab("second-readable-root");
+            var firstGuid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(first));
+            var secondGuid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(second));
+            var readable = collidesWithGuid ? secondGuid : "shared-prefab";
+            var firstDeclaration = collidesWithGuid ? $" {secondGuid.ToUpperInvariant()} " : readable;
+            _index.ReplaceEntries(new[]
+            {
+                new PrefabGameAssetIndexEntry(firstGuid, first, "first-content-hash", firstDeclaration),
+                new PrefabGameAssetIndexEntry(secondGuid, second, "second-content-hash", collidesWithGuid ? null : " Shared-Prefab ")
+            });
+            LogAssert.Expect(LogType.Error, new Regex(collidesWithGuid ? "Readable prefab key .* conflicts with a reserved GameAsset address" : "Readable prefab key .* is declared by multiple prefab GUIDs"));
+
+            Assert.That(PrefabGameAssetDefinitions.TryPrepare(_index, out _definitions, out var error), Is.True, error);
+            var library = GameAssetLibraryLockBuilder.Build(_templates, Array.Empty<ModPackage>(), _definitions);
+            var alias = new GameAssetKey("_p_unity", "prefab", readable, "0.0.0");
+            Assert.That(GameAssetLibraryLockBuilder.TryResolve(alias, library, out var resolved), Is.EqualTo(collidesWithGuid));
+            if (collidesWithGuid)
+            {
+                Assert.That(resolved.GUID, Is.EqualTo(Hash128.Parse(secondGuid)));
+                Assert.That(_definitions.TryResolveRootKey(alias, out var canonical), Is.True);
+                Assert.That(canonical, Is.EqualTo(alias));
+            }
+            var firstCanonical = new GameAssetKey("_p_unity", "prefab", firstGuid, "0.0.0");
+            Assert.That(GameAssetLibraryLockBuilder.TryResolve(firstCanonical, library, out _), Is.True);
+            Assert.That(GameAssetLibraryLockBuilder.TryResolve(new GameAssetKey("_p_unity", "prefab", secondGuid, "0.0.0"), library, out _), Is.True);
+            Assert.That(_definitions.TryReadPreparedNativePrefab(firstCanonical, null, null, null, out var rejectedAlias), Is.True);
+            Assert.That(rejectedAlias.ReadableKey, Is.Null);
+        }
+
+        [Test]
+        public void PreparedReadsShareProfileAndKeepEarlierAliasWhenTheIndexRenamesIt()
+        {
+            using var componentTypes = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry>() });
+            var authoring = _assets.CreatePrefab("prepared-readable-root");
+            var guid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(authoring));
+            var canonical = new GameAssetKey("_p_unity", "prefab", guid, "0.0.0");
+            var original = new GameAssetKey("_p_unity", "prefab", "reading-original", "0.0.0");
+            var renamed = new GameAssetKey("_p_unity", "prefab", "reading-renamed", string.Empty);
+            var codecs = new RuntimePatchCodecRegistry("prepared-readable-root");
+            _index.ReplaceEntries(new[] { new PrefabGameAssetIndexEntry(guid, authoring, "same-native-content-hash", original.Key) });
+
+            using var earlier = new GameAssetRuntimeEnvironment(codecs, RuntimeTemplatePatchCodecContext.Instance, Array.Empty<ModPackage>(), _index);
+            using var repeated = new GameAssetRuntimeEnvironment(codecs, RuntimeTemplatePatchCodecContext.Instance, Array.Empty<ModPackage>(), _index);
+            Assert.That(earlier.TryReadPreparedNativePrefab(canonical, null, null, out var canonicalRead), Is.True);
+            Assert.That(earlier.TryReadPreparedNativePrefab(original, null, null, out var aliasRead), Is.True);
+            Assert.That(aliasRead.SourceKey, Is.EqualTo(canonical));
+            Assert.That(canonicalRead.ReadableKey, Is.EqualTo(original));
+            Assert.That(aliasRead.ReadableKey, Is.EqualTo(original));
+            Assert.That(aliasRead.Source, Is.SameAs(canonicalRead.Source));
+            Assert.That(aliasRead.Effective, Is.SameAs(canonicalRead.Effective));
+            Assert.That(aliasRead.ProfileFingerprint, Has.Length.EqualTo(64));
+            Assert.That(aliasRead.ProfileFingerprint, Is.EqualTo(canonicalRead.ProfileFingerprint).And.EqualTo(repeated.ContentProfileFingerprint));
+
+            Assert.That(_index.ReplaceEntries(new[] { new PrefabGameAssetIndexEntry(guid, authoring, "same-native-content-hash", renamed.Key) }), Is.True);
+            using var successor = new GameAssetRuntimeEnvironment(codecs, RuntimeTemplatePatchCodecContext.Instance, Array.Empty<ModPackage>(), _index);
+            Assert.That(successor.TryReadPreparedNativePrefab(renamed, null, null, out var renamedRead), Is.True);
+            Assert.That(renamedRead.SourceKey, Is.EqualTo(canonical));
+            Assert.That(renamedRead.ReadableKey, Is.EqualTo(new GameAssetKey(renamed.Mod, renamed.Type, renamed.Key, "0.0.0")));
+            Assert.That(renamedRead.Source.GUID, Is.EqualTo(aliasRead.Source.GUID));
+            Assert.That(renamedRead.ProfileFingerprint, Is.Not.EqualTo(aliasRead.ProfileFingerprint));
+            Assert.That(earlier.LibraryLock.TryGet(canonical, out var earlierEntry), Is.True);
+            Assert.That(successor.LibraryLock.TryGet(canonical, out var successorEntry), Is.True);
+            Assert.That(successorEntry.MaterializedContentHash, Is.EqualTo(earlierEntry.MaterializedContentHash));
+            Assert.That(earlier.LibraryLock.TryGetMod("_p_unity", out var earlierModule), Is.True);
+            Assert.That(successor.LibraryLock.TryGetMod("_p_unity", out var successorModule), Is.True);
+            Assert.That(successorModule.ContentHash, Is.Not.EqualTo(earlierModule.ContentHash));
+            Assert.That(successor.TryReadPreparedNativePrefab(original, null, null, out var missing), Is.False);
+            Assert.That(missing.FallbackReason, Is.Not.Empty);
+            Assert.That(earlier.TryReadPreparedNativePrefab(renamed, null, null, out _), Is.False);
+            Assert.That(earlier.TryReadPreparedNativePrefab(original, null, null, out var captured), Is.True);
+            Assert.That(captured.ProfileFingerprint, Is.EqualTo(aliasRead.ProfileFingerprint));
+            Assert.That(captured.ReadableKey, Is.EqualTo(original));
+            Assert.That(captured.Effective, Is.SameAs(aliasRead.Effective));
         }
 
         [Test]
@@ -268,21 +383,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var clientTemplates = CreateTemplates();
             var clientLibrary = GameAssetLibraryLockBuilder.Build(clientTemplates, Array.Empty<ModPackage>(), clientDefinitions);
             var clientCatalog = RuntimeSessionAssetCatalog.FromLock(clientLibrary);
-            GameObject ownedCoroutineParent = null;
-            World world = null;
             try
             {
-                if (CoroutineParent.GetNoCheck() == null)
-                {
-                    ownedCoroutineParent = new GameObject(nameof(PrefabGameAssetLibraryIntegrationTests));
-                    ownedCoroutineParent.AddComponent<CoroutineParent>();
-                }
-                RuntimeStores.ResetState();
-                world = new World(nameof(PrefabGameAssetLibraryIntegrationTests));
-                RuntimeStores.SetupWorld(world);
-                world.GetOrCreateSystemManaged<Unity.Entities.EndSimulationEntityCommandBufferSystem>();
+                using var scope = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, preserveInstalledRuntimeTypes: true);
+                var client = scope.AddPeer(RuntimeExecutionRole.ClientReplica);
+                var world = client.World;
                 var storeId = new FixedString32Bytes("native-prefab-replica");
-                var server = RuntimeStores.GetOrAddRuntimeStore(storeId, realm: StoreRealm.Server);
+                var server = scope.Session.Stores.GetOrAddRuntimeStore(storeId);
                 var instanceGuid = Hash128.Compute("native-prefab-replica-instance");
                 var original = server.Spawn(GameAssetInstanceFactory.Create(reference, instanceGuid), serverLibrary, _templates);
                 server.FlushToQuiescence();
@@ -292,8 +399,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 var codec = new RuntimeStoreBaselineCodec(_templates.CodecRegistry);
                 var bytes = codec.Encode(baseline);
                 var spawnFactory = new RuntimeReplicaBaselineSpawnFactory(clientCatalog, clientLibrary, clientTemplates, policies);
-                var staging = new RuntimeReplicaStagingRealms();
-                var stager = new RuntimeReplicaBaselineStager(world, codec, spawnFactory, staging);
+                var staging = new RuntimeReplicaStagingRealms(client);
+                var stager = RuntimeReplicaBaselineStager.ForSession(client, codec, spawnFactory, staging);
                 var stage = stager.Prepare(bytes);
                 stage.Build();
                 var replica = stage.Publish();
@@ -313,13 +420,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
             finally
             {
-                RuntimeStores.ResetState();
-                if (world != null && world.IsCreated)
-                    world.Dispose();
                 clientTemplates.Clear();
                 clientDefinitions.Dispose();
-                if (ownedCoroutineParent != null)
-                    UnityEngine.Object.DestroyImmediate(ownedCoroutineParent);
             }
         }
 

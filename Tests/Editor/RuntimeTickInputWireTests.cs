@@ -1,9 +1,8 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
-using Mirror;
 using NUnit.Framework;
 using Unity.Collections;
 
@@ -154,27 +153,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
-        public void ExplicitTransportBudgetIncludesWovenMessageHeaderLengthPrefixAndBatchOverheadWithoutActiveTransport()
+        public void ExplicitTransportBudgetIncludesDatagramHeaderAndLengthPrefix()
         {
-            var previous = Transport.active;
-            try
-            {
-                Transport.active = null;
-                var packet = Packet();
-                using var writer = NetworkWriterPool.Get();
-                NetworkMessages.Pack(new RtTickInputPacket { Value = packet }, writer);
-                Assert.That(writer.Position, Is.GreaterThan(packet.EncodedBytes + NetworkMessages.IdSize), "The SDK frame is also length-prefixed by its custom Mirror writer.");
-                var exact = writer.Position + Batcher.MaxMessageOverhead(writer.Position);
-                Assert.That(RuntimeTickInputTransportBudget.Fits(packet, exact), Is.True);
-                Assert.That(RuntimeTickInputTransportBudget.Fits(packet, exact - 1), Is.False);
-                Assert.That(RuntimeTickInputTransportBudget.Fits(packet, 0), Is.False);
-                Assert.That(RuntimeTickInputTransportBudget.Fits(null, exact), Is.False);
-                Assert.That(RuntimeTickInputTransportBudget.Fits(packet), Is.False);
-            }
-            finally
-            {
-                Transport.active = previous;
-            }
+            var packet = Packet();
+            var size = RuntimeWireCodec.Measure(new RtTickInputPacket { Value = packet });
+            Assert.That(size, Is.EqualTo(packet.EncodedBytes + RuntimeWireCodec.HEADER_BYTES + sizeof(int)));
+            Assert.That(RuntimeTickInputTransportBudget.Fits(packet, size), Is.True);
+            Assert.That(RuntimeTickInputTransportBudget.Fits(packet, size + 1), Is.True);
+            Assert.That(RuntimeTickInputTransportBudget.Fits(packet, size - 1), Is.False);
+            Assert.That(RuntimeTickInputTransportBudget.Fits(packet, 0), Is.False);
+            Assert.That(RuntimeTickInputTransportBudget.Fits(null, size), Is.False);
         }
 
         private static RuntimeTickInputBindingIdentity Binding(ulong registrationEpoch = 4) => new(1, 2, 3, registrationEpoch, new NetObjectRef(new NetStoreRef(new FixedString32Bytes("d"), 1), 1), 5);
@@ -203,25 +191,29 @@ namespace DingoGameObjectsCMS.Tests.Editor
             return frame.ToArray();
         }
 
-        private static T RoundTrip<T>(T message) where T : struct, NetworkMessage
+        private static T RoundTrip<T>(T message) where T : struct
         {
-            using var writer = NetworkWriterPool.Get();
-            NetworkMessages.Pack(message, writer);
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(message, writer);
             return Read<T>(writer.ToArray());
         }
 
-        private static byte[] PackedFrame<T>(byte[] frame) where T : struct, NetworkMessage
+        private static byte[] PackedFrame<T>(byte[] frame) where T : struct
         {
-            using var writer = NetworkWriterPool.Get();
-            writer.WriteUShort(NetworkMessageId<T>.Id);
+            using var writer = new RuntimeWireWriter();
+            writer.WriteUShort(RuntimeWireCodec.VERSION);
+            writer.WriteUShort(RuntimeWireCodec.GetMessageId<T>());
+            writer.WriteGuid(Guid.Empty);
+            writer.WriteULong(0);
             writer.WriteBytesAndSize(frame);
             return writer.ToArray();
         }
 
-        private static T Read<T>(byte[] bytes) where T : struct, NetworkMessage
+        private static T Read<T>(byte[] bytes) where T : struct
         {
-            var reader = new NetworkReader(bytes);
-            Assert.That(reader.ReadUShort(), Is.EqualTo(NetworkMessageId<T>.Id));
+            var reader = new RuntimeWireReader(bytes);
+            Assert.That(RuntimeWireCodec.UnpackId(reader, out var id), Is.True);
+            Assert.That(id, Is.EqualTo(RuntimeWireCodec.GetMessageId<T>()));
             var value = reader.Read<T>();
             Assert.That(reader.Remaining, Is.Zero);
             return value;

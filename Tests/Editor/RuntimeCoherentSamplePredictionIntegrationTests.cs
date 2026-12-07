@@ -2,7 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -10,12 +10,9 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
-using Unity.Entities;
 using Unity.Mathematics;
-using UnityEngine;
-using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -42,8 +39,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeTickInputSubmission _submitted;
         private RuntimeStore _store;
         private GameRuntimeObject _live;
-        private World _world;
-        private GameObject _coroutineParent;
+        private RuntimeSessionTestScope _scope;
         private bool _protocolAlive;
         private Func<RuntimeCoherentSampleManifest, RuntimeTemporalHistoryResult> _decodeDependencies;
         private Action _onDecode;
@@ -69,15 +65,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _onDecode = null;
             _onCanonicalWrite = null;
             _onOwnerCheck = null;
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _coroutineParent = new GameObject(nameof(RuntimeCoherentSamplePredictionIntegrationTests));
-                _coroutineParent.AddComponent<CoroutineParent>();
-            }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeCoherentSamplePredictionIntegrationTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
+            _scope = new RuntimeSessionTestScope(label: nameof(RuntimeCoherentSamplePredictionIntegrationTests), preserveInstalledRuntimeTypes: true);
             _budget = new RuntimeTemporalHistoryBudget(64_000_000, 256);
             _codecs = new RuntimePatchCodecRegistry(RuntimeInputConsumptionAtomFixtureGenerated.CATALOG_HASH);
             _codecs.Register(new RuntimeCoherentPredictionReadProbe { OnRead = () => _onDecode?.Invoke(), OnWrite = () => _onCanonicalWrite?.Invoke() });
@@ -85,7 +73,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var profiles = new RuntimeCoherentSampleProfileRegistry();
             profiles.Register(_profile);
             profiles.Seal();
-            _store = RuntimeStores.GetOrAddRuntimeStore("coherent-input-integration");
+            _store = _scope.Session.Stores.GetOrAddRuntimeStore("coherent-input-integration");
             _live = _store.Create();
             _live.AddOrReplaceById(1, Value(1));
             _store.SetDirty(_live.InstanceId, 1);
@@ -117,17 +105,19 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [TearDown]
         public void TearDown()
         {
-            for (var i = _owned.Count - 1; i >= 0; i--)
+            try
             {
-                _owned[i].Dispose();
+                for (var i = _owned.Count - 1; i >= 0; i--)
+                {
+                    _owned[i].Dispose();
+                }
             }
-            _owned.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            if (_coroutineParent != null)
-                Object.DestroyImmediate(_coroutineParent);
-            _coroutineParent = null;
+            finally
+            {
+                _owned.Clear();
+                _scope?.Dispose();
+                _scope = null;
+            }
             Assert.That(_budget.ActiveReadLeases, Is.Zero);
             Assert.That(_budget.RetainedBytes, Is.Zero);
         }

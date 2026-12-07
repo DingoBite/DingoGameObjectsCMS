@@ -32,6 +32,7 @@ namespace DingoGameObjectsCMS.Examples.Crowd.HybridFactory
 
     [BurstCompile]
     [UpdateInGroup(typeof(FixedStepSimulationSystemGroup))]
+    [DisableAutoCreation]
     public partial struct CrowdSimulationSystem : ISystem
     {
         [BurstCompile]

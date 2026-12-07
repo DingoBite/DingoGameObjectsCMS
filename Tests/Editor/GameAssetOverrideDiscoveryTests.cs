@@ -9,6 +9,7 @@ using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -21,6 +22,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class DiscoveryFixture_GAC : GameAssetComponent
     {
         public GameAssetInstance Direct;
@@ -132,7 +134,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private static GameAssetInstance Instance(GameAssetOverrides overrides)
         {
             return new GameAssetInstance(
-                    RuntimeInstanceIdentity.Next(),
+                    IdUtils.NewHash128FromGuid(),
                     new GameAssetReference(TARGET),
                     (RuntimeObjectPatch)null)
                 .WithOverrides(overrides);

@@ -1,4 +1,4 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -22,8 +22,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
     [InitializeOnLoad]
     public static class RuntimeTickInputPlayerBenchmarkMenu
     {
-        public const string RELEASE_MENU = "DingoCMS/Technical Tests/Build Tick Input Benchmark/Mono Release";
-        public const string DEVELOPMENT_MENU = "DingoCMS/Technical Tests/Build Tick Input Benchmark/Mono Development";
+        public const string RELEASE_MENU = "Technical Tests/Dingo CMS/Benchmarks/Tick Input/Build Mono Release Player";
+        public const string DEVELOPMENT_MENU = "Technical Tests/Dingo CMS/Benchmarks/Tick Input/Build Mono Development Player";
         public const string RESULT_ROOT = "Temp/K2Performance257Phase4";
         public const string LATEST_STATUS = RESULT_ROOT + "/player-build-status.json";
         public const string SCENE_PATH = "Assets/AppSDK/DingoGameObjectsCMS/Tests/Runtime/Scenes/TickInputBenchmark.unity";
@@ -129,7 +129,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var options = BuildOptions.DetailedBuildReport;
             if (request.Development)
                 options |= BuildOptions.Development;
-            var buildOptions = new BuildPlayerOptions { scenes = new[] { SCENE_PATH }, locationPathName = executable, target = BuildTarget.StandaloneWindows64, targetGroup = BuildTargetGroup.Standalone, subtarget = (int)StandaloneBuildSubtarget.Player, options = options, extraScriptingDefines = new[] { "UNITY_DISABLE_AUTOMATIC_SYSTEM_BOOTSTRAP_RUNTIME_WORLD" } };
+            var buildOptions = new BuildPlayerOptions { scenes = new[] { SCENE_PATH }, locationPathName = executable, target = BuildTarget.StandaloneWindows64, targetGroup = BuildTargetGroup.Standalone, subtarget = (int)StandaloneBuildSubtarget.Player, options = options, extraScriptingDefines = new[] { "UNITY_DISABLE_AUTOMATIC_SYSTEM_BOOTSTRAP_RUNTIME_WORLD", "DINGOCMS_BENCHMARKS" } };
             WriteStatus(request, "Building", "Normal build hooks run; no script debugging, profiler connection or deep profiling requested");
             BuildReport report = null;
             RuntimeTickInputPlayerFileRecord[] after = null;

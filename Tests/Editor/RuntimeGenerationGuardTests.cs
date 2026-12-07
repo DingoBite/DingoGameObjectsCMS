@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using DingoGameObjectsCMS.Editor;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.DotsState;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using NUnit.Framework;
@@ -44,6 +44,28 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 Directory.Delete(_tempRoot, recursive: true);
             }
+        }
+
+        [Test]
+        public void MovedNetworkOwnerRetainsHistoricalRegistryHashAndResolvesItsCompiledType()
+        {
+            const string stage4Hash = "77d859ce5f5c49737d967e5738d42ff9746b0e325628edefb65861c89ab654d7";
+            var movedType = typeof(NetworkOwner_GRC);
+            var manifest = new Manifest
+            {
+                Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION,
+                RegistryHash = stage4Hash,
+                Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(0, movedType) },
+                ReservedIds = new List<int> { 4 },
+            };
+
+            Assert.That(movedType.FullName, Is.EqualTo("DingoGameObjectsCMS.Protocol.NetworkOwner_GRC"));
+            Assert.That(movedType.Assembly.GetName().Name, Is.EqualTo("DingoGameObjectsCMS"));
+            Assert.That(RuntimeComponentTypeRegistry.CalculateRegistryHash(manifest.Types, manifest.ReservedIds), Is.EqualTo(stage4Hash));
+            using var scope = RuntimeComponentTypeRegistry.InitializeScoped(manifest);
+            Assert.That(RuntimeComponentTypeRegistry.RegistryHash, Is.EqualTo(stage4Hash));
+            Assert.That(movedType.GetId(), Is.Zero);
+            Assert.That(0u.GetRegisteredType(), Is.SameAs(movedType));
         }
 
         [Test]

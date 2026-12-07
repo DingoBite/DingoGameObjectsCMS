@@ -1,9 +1,8 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
-using Mirror;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -156,8 +155,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 var reason = (RuntimeCoherentSampleRetirementReason)raw;
                 var expected = ControlBytes((byte)raw, false);
-                using var writer = NetworkWriterPool.Get();
-                using var reader = NetworkReaderPool.Get(expected);
+                using var writer = new RuntimeWireWriter();
+                var reader = new RuntimeWireReader(expected);
                 if (Enum.IsDefined(typeof(RuntimeCoherentSampleRetirementReason), reason))
                 {
                     writer.WriteRtCoherentSampleRetired(new RtCoherentSampleRetired { Stream = stream, Reason = reason });
@@ -185,8 +184,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 var reason = (RuntimeCoherentSampleRecoveryReason)raw;
                 var expected = ControlBytes((byte)raw, true);
-                using var writer = NetworkWriterPool.Get();
-                using var reader = NetworkReaderPool.Get(expected);
+                using var writer = new RuntimeWireWriter();
+                var reader = new RuntimeWireReader(expected);
                 if (Enum.IsDefined(typeof(RuntimeCoherentSampleRecoveryReason), reason))
                 {
                     writer.WriteRtCoherentSampleRecovery(new RtCoherentSampleRecovery { Value = new RuntimeCoherentSampleRecoveryRequest(stream, 5, reason) });
@@ -210,13 +209,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             var retired = ControlBytes(255, false);
             Array.Resize(ref retired, retired.Length + 1);
-            using var retiredReader = NetworkReaderPool.Get(retired);
+            var retiredReader = new RuntimeWireReader(retired);
             Assert.That(Assert.Throws<FormatException>(() => retiredReader.ReadRtCoherentSampleRetired()).Message, Is.EqualTo("A coherent retirement has an unknown reason."));
             var recovery = ControlBytes(255, true);
             Array.Resize(ref recovery, recovery.Length + 1);
-            using var recoveryReader = NetworkReaderPool.Get(recovery);
+            var recoveryReader = new RuntimeWireReader(recovery);
             Assert.Throws<ArgumentException>(() => recoveryReader.ReadRtCoherentSampleRecovery());
-            using var writer = NetworkWriterPool.Get();
+            using var writer = new RuntimeWireWriter();
             Assert.Throws<ArgumentException>(() => writer.WriteRtCoherentSampleRecovery(default));
             Assert.Throws<ArgumentException>(() => writer.WriteRtCoherentSampleRetired(default));
             Assert.That(writer.Position, Is.Zero);

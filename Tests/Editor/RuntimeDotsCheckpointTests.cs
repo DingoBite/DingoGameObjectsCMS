@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetObjects;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -10,9 +10,10 @@ using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Sessions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
-using Unity.Entities;
 using UnityEngine;
 using Hash128 = UnityEngine.Hash128;
 
@@ -94,28 +95,22 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
     public class RuntimeDotsCheckpointTests
     {
-        private World _world;
+        private RuntimeSessionTestScope _scope;
+        private RuntimeSessionContext Session => (_scope ??= new RuntimeSessionTestScope(
+            label: nameof(RuntimeDotsCheckpointTests), preserveInstalledRuntimeTypes: true)).Session;
         private GameObject _ownedCoroutineParent;
 
         [SetUp]
         public void SetUp()
         {
             EnsureCoroutineParent();
-            RuntimeStores.ResetState();
-            _world = new World("RuntimeDotsCheckpointTests");
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<
-                EndSimulationEntityCommandBufferSystem>();
         }
 
         [TearDown]
         public void TearDown()
         {
-            if (_world != null && _world.IsCreated)
-            {
-                _world.Dispose();
-            }
-            RuntimeStores.ResetState();
+            _scope?.Dispose();
+            _scope = null;
             if (_ownedCoroutineParent != null)
             {
                 UnityEngine.Object.DestroyImmediate(
@@ -211,7 +206,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             var storeId = new FixedString32Bytes("map");
             var activeBefore =
-                RuntimeStores.GetOrAddRuntimeStore(storeId);
+                Session.Stores.GetOrAddRuntimeStore(storeId);
             Assert.That(activeBefore.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out _), Is.False);
             var participant = new RuntimeDotsCheckpointTestParticipant
             {
@@ -229,11 +224,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 new RuntimeReplayStoreScope("map"),
                 new RuntimeCommandJournalScope("map"));
             var coordinator = new RuntimeDotsCheckpointCoordinator(
+                Session,
                 group,
                 bus,
                 journal,
                 registry,
-                _world,
                 StoreRealm.Server);
 
             var epoch = activeBefore.Epoch;
@@ -242,7 +237,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             bus.Drain(applyBeforeTick: 10);
             coordinator.CaptureAtCompletedTick(10);
 
-            var activeAfter = RuntimeStores.GetRuntimeStore(
+            var activeAfter = Session.Stores.GetRuntimeStore(
                 storeId,
                 StoreRealm.Server);
             Assert.That(activeAfter, Is.SameAs(activeBefore));
@@ -269,13 +264,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
             try
             {
                 var storeId = new FixedString32Bytes("map");
-                var store = RuntimeStores.GetOrAddRuntimeStore(storeId);
+                var store = Session.Stores.GetOrAddRuntimeStore(storeId);
                 store.TakeRootRW().AddOrReplace(new NetworkOwner_GRC { ConnectionId = 73 });
                 store.FlushToQuiescence();
 
                 var codecs = new RuntimePatchCodecRegistry("root-checkpoint-test");
                 codecs.Register(new RuntimeCheckpointNetworkOwnerCodec(componentTypeId));
-                var participant = new RuntimeStoresReplayCheckpointParticipant(_world, StoreRealm.Server, new GameAssetLibraryLock().Seal(), new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance), new RuntimeReplayStoreScope("map"));
+                var participant = RuntimeStoresReplayCheckpointParticipant.ForSession(Session, StoreRealm.Server, new GameAssetLibraryLock().Seal(), new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance), new RuntimeReplayStoreScope("map"));
                 var registry = CreateRegistry(participant);
                 var checkpoint = registry.Capture(12L, 0UL);
                 var before = registry.CaptureFingerprint(12L);
@@ -287,13 +282,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
                 registry.Restore(checkpoint);
 
-                var restored = RuntimeStores.GetRuntimeStore(storeId, StoreRealm.Server);
+                var restored = Session.Stores.GetRuntimeStore(storeId, StoreRealm.Server);
                 Assert.That(restored.TakeRootRO().TakeRO<NetworkOwner_GRC>().ConnectionId, Is.EqualTo(73));
                 Assert.That(restored.TakeRootRO().Origin.InstanceGuid.isValid, Is.False);
             }
             finally
             {
-                RuntimeStores.ResetState();
+                _scope?.Dispose();
+                _scope = null;
             }
         }
 
@@ -301,7 +297,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void EmptyExistingStoreRoot_RoundTripsAndChangesFingerprint()
         {
             var storeId = new FixedString32Bytes("map");
-            var store = RuntimeStores.GetOrAddRuntimeStore(storeId);
+            var store = Session.Stores.GetOrAddRuntimeStore(storeId);
             var registry = CreateRegistry(CreateStoreParticipant("map"));
             var withoutRoot = registry.CaptureFingerprint(12L);
 
@@ -313,7 +309,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
             registry.Restore(checkpoint);
 
-            var restored = RuntimeStores.GetRuntimeStore(storeId, StoreRealm.Server);
+            var restored = Session.Stores.GetRuntimeStore(storeId, StoreRealm.Server);
             Assert.That(restored.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out var root), Is.True);
             Assert.That(root.Components, Is.Empty);
             Assert.That(root.Origin.InstanceGuid.isValid, Is.False);
@@ -335,17 +331,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 assetLock.Seal();
 
                 var storeId = new FixedString32Bytes("map");
-                var store = RuntimeStores.GetOrAddRuntimeStore(storeId);
+                var store = Session.Stores.GetOrAddRuntimeStore(storeId);
                 store.TakeRootRW();
                 var child = store.Spawn(new GameAssetInstance(Hash128.Compute("checkpoint-root-child"), new GameAssetReference(assetKey), null), assetLock, templates, parentId: RuntimeStore.STORE_ROOT_OBJECT_ID);
                 var parentless = store.Spawn(new GameAssetInstance(Hash128.Compute("checkpoint-parentless"), new GameAssetReference(assetKey), null), assetLock, templates);
                 store.FlushToQuiescence();
 
-                var participant = new RuntimeStoresReplayCheckpointParticipant(_world, StoreRealm.Server, assetLock, templates, new RuntimeReplayStoreScope("map"));
+                var participant = RuntimeStoresReplayCheckpointParticipant.ForSession(Session, StoreRealm.Server, assetLock, templates, new RuntimeReplayStoreScope("map"));
                 var registry = CreateRegistry(participant);
                 registry.Restore(registry.Capture(12L, 0UL));
 
-                var restored = RuntimeStores.GetRuntimeStore(storeId, StoreRealm.Server);
+                var restored = Session.Stores.GetRuntimeStore(storeId, StoreRealm.Server);
                 Assert.That(restored.TryTakeParentRO(child.InstanceId, out var root), Is.True);
                 Assert.That(root.InstanceId, Is.EqualTo(RuntimeStore.STORE_ROOT_OBJECT_ID));
                 Assert.That(restored.TryTakeParentRO(parentless.InstanceId, out _), Is.False);
@@ -360,7 +356,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void PrepareRestoreStage_DoesNotPublishUntilExplicitCommit()
         {
             var storeId = new FixedString32Bytes("map");
-            var active = RuntimeStores.GetOrAddRuntimeStore(storeId);
+            var active = Session.Stores.GetOrAddRuntimeStore(storeId);
             var participant = CreateStoreParticipant("map");
             var registry = CreateRegistry(participant);
             var checkpoint = registry.Capture(12L, 0UL);
@@ -381,7 +377,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(staged, Is.Not.SameAs(active));
                 Assert.That(staged.TryTakeRO(RuntimeStore.STORE_ROOT_OBJECT_ID, out _), Is.False);
                 Assert.That(
-                    RuntimeStores.GetRuntimeStore(
+                    Session.Stores.GetRuntimeStore(
                         storeId,
                         StoreRealm.Server),
                     Is.SameAs(active));
@@ -390,7 +386,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
                 Assert.That(stage.IsPublished, Is.True);
                 Assert.That(
-                    RuntimeStores.GetRuntimeStore(
+                    Session.Stores.GetRuntimeStore(
                         storeId,
                         StoreRealm.Server),
                     Is.SameAs(staged));
@@ -403,11 +399,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             var mapId = new FixedString32Bytes("map");
             var unitsId = new FixedString32Bytes("units");
-            var previousMap = RuntimeStores.GetOrAddRuntimeStore(mapId, realm: realm);
-            var previousUnits = RuntimeStores.GetOrAddRuntimeStore(unitsId, realm: realm);
+            var previousMap = Session.Stores.GetOrAddRuntimeStore(mapId, realm: realm);
+            var previousUnits = Session.Stores.GetOrAddRuntimeStore(unitsId, realm: realm);
             var otherRealm = realm == StoreRealm.Server ? StoreRealm.Client : StoreRealm.Server;
-            var otherMap = RuntimeStores.GetOrAddRuntimeStore(mapId, realm: otherRealm);
-            var otherUnits = RuntimeStores.GetOrAddRuntimeStore(unitsId, realm: otherRealm);
+            var otherMap = Session.Stores.GetOrAddRuntimeStore(mapId, realm: otherRealm);
+            var otherUnits = Session.Stores.GetOrAddRuntimeStore(unitsId, realm: otherRealm);
             var participant = CreateStoreParticipant(realm, "map", "units");
             var checkpoint = CreateRegistry(participant).Capture(12L, 7UL);
             var section = checkpoint.Sections[0];
@@ -419,7 +415,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
             var restoredMap = stage.TakeStore(mapId);
             var restoredUnits = stage.TakeStore(unitsId);
-            var binding = realm == StoreRealm.Server ? RuntimeStores.ServerStores : RuntimeStores.ClientStores;
+            var binding = realm == StoreRealm.Server ? Session.Stores.ServerStores : Session.Stores.ClientStores;
             var injected = new InvalidOperationException("Intentional checkpoint publication observer failure.");
             var callbacks = 0;
             var observerSawCompleteSwap = false;
@@ -429,8 +425,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var completionSawPublishedCohort = true;
             bool PublishedCohortIsValid() => previousMap.Retired && previousUnits.Retired
                 && !restoredMap.Retired && !restoredUnits.Retired
-                && ReferenceEquals(RuntimeStores.GetRuntimeStore(mapId, realm), restoredMap)
-                && ReferenceEquals(RuntimeStores.GetRuntimeStore(unitsId, realm), restoredUnits);
+                && ReferenceEquals(Session.Stores.GetRuntimeStore(mapId, realm), restoredMap)
+                && ReferenceEquals(Session.Stores.GetRuntimeStore(unitsId, realm), restoredUnits);
             Action<RuntimeStoreLifecycleChange> observeLifecycle = change =>
             {
                 lifecycleChanges.Add(change);
@@ -449,12 +445,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 throw injected;
             };
             binding.OnValueChange += failPublication;
-            RuntimeStores.StoreLifecycleChanged += observeLifecycle;
-            RuntimeStores.RestoreCompleted += observeCompletion;
+            Session.Stores.StoreLifecycleChanged += observeLifecycle;
+            Session.Stores.RestoreCompleted += observeCompletion;
             try
             {
-                Assert.That(RuntimeStores.GetRuntimeStore(mapId, realm), Is.SameAs(previousMap));
-                Assert.That(RuntimeStores.GetRuntimeStore(unitsId, realm), Is.SameAs(previousUnits));
+                Assert.That(Session.Stores.GetRuntimeStore(mapId, realm), Is.SameAs(previousMap));
+                Assert.That(Session.Stores.GetRuntimeStore(unitsId, realm), Is.SameAs(previousUnits));
                 var failure = Assert.Throws<InvalidOperationException>(() => stage.Publish());
                 Assert.That(failure, Is.SameAs(injected));
                 Assert.That(callbacks, Is.EqualTo(1));
@@ -481,8 +477,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                     "The stage must report registry publication even when a later observer throws.");
                 Assert.That(previousMap.Retired, Is.True);
                 Assert.That(previousUnits.Retired, Is.True);
-                Assert.That(RuntimeStores.GetRuntimeStore(mapId, realm), Is.SameAs(restoredMap));
-                Assert.That(RuntimeStores.GetRuntimeStore(unitsId, realm), Is.SameAs(restoredUnits));
+                Assert.That(Session.Stores.GetRuntimeStore(mapId, realm), Is.SameAs(restoredMap));
+                Assert.That(Session.Stores.GetRuntimeStore(unitsId, realm), Is.SameAs(restoredUnits));
                 Assert.That(restoredMap.Retired, Is.False);
                 Assert.That(restoredUnits.Retired, Is.False);
                 Assert.That(restoredMap.Epoch, Is.EqualTo(previousMap.Epoch + 1u));
@@ -495,18 +491,18 @@ namespace DingoGameObjectsCMS.Tests.Editor
             finally
             {
                 binding.OnValueChange -= failPublication;
-                RuntimeStores.StoreLifecycleChanged -= observeLifecycle;
-                RuntimeStores.RestoreCompleted -= observeCompletion;
+                Session.Stores.StoreLifecycleChanged -= observeLifecycle;
+                Session.Stores.RestoreCompleted -= observeCompletion;
                 stage.Dispose();
             }
             Assert.That(stage.IsDisposed, Is.True);
             Assert.That(stage.IsPublished, Is.True);
-            Assert.That(RuntimeStores.GetRuntimeStore(mapId, realm), Is.SameAs(restoredMap));
-            Assert.That(RuntimeStores.GetRuntimeStore(unitsId, realm), Is.SameAs(restoredUnits));
+            Assert.That(Session.Stores.GetRuntimeStore(mapId, realm), Is.SameAs(restoredMap));
+            Assert.That(Session.Stores.GetRuntimeStore(unitsId, realm), Is.SameAs(restoredUnits));
             Assert.That(restoredMap.Retired, Is.False, "Disposal cannot abort an already published stage.");
             Assert.That(restoredUnits.Retired, Is.False);
-            Assert.That(RuntimeStores.GetRuntimeStore(mapId, otherRealm), Is.SameAs(otherMap));
-            Assert.That(RuntimeStores.GetRuntimeStore(unitsId, otherRealm), Is.SameAs(otherUnits));
+            Assert.That(Session.Stores.GetRuntimeStore(mapId, otherRealm), Is.SameAs(otherMap));
+            Assert.That(Session.Stores.GetRuntimeStore(unitsId, otherRealm), Is.SameAs(otherUnits));
             Assert.That(otherMap.Retired, Is.False);
             Assert.That(otherUnits.Retired, Is.False);
         }
@@ -596,7 +592,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void StoreRevisionDrift_DisablesRetainedRecoveryBoundary()
         {
             var storeId = new FixedString32Bytes("map");
-            var store = RuntimeStores.GetOrAddRuntimeStore(storeId);
+            var store = Session.Stores.GetOrAddRuntimeStore(storeId);
             var participant = new RuntimeDotsCheckpointTestParticipant();
             var registry = CreateRegistry(
                 participant,
@@ -606,6 +602,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 RuntimeCommandsBusMode.ExternalTickBarrier,
                 journal: journal);
             var coordinator = new RuntimeDotsCheckpointCoordinator(
+                Session,
                 CreateGroup(
                     "test.store-drift",
                     new RuntimeReplayStoreScope("map"),
@@ -613,7 +610,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 bus,
                 journal,
                 registry,
-                _world,
                 StoreRealm.Server);
 
             bus.Drain(applyBeforeTick: 40);
@@ -651,7 +647,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 coordinator.TryTakeRecoveryBoundary(out _),
                 Is.True);
 
-            RuntimeStores.GetOrAddRuntimeStore(
+            Session.Stores.GetOrAddRuntimeStore(
                 new FixedString32Bytes("late-store"));
             Assert.That(
                 coordinator.TryTakeRecoveryBoundary(out _),
@@ -662,26 +658,26 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void AuthoritativeSnapshot_CanExplicitlyRestoreIntoClientRealm()
         {
             var id = new FixedString32Bytes("map");
-            var authoritative = RuntimeStores.GetOrAddRuntimeStore(id);
+            var authoritative = Session.Stores.GetOrAddRuntimeStore(id);
             authoritative.TakeRootRW();
             authoritative.FlushToQuiescence();
             using var writer = new RuntimeReplayCheckpointWriter();
             CreateStoreParticipant("map").Capture(writer);
             var codecs = new RuntimePatchCodecRegistry("dots-checkpoint-read-only-tests");
-            var target = new RuntimeStoresReplayCheckpointParticipant(_world, StoreRealm.Client, new GameAssetLibraryLock().Seal(), new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance), new RuntimeReplayStoreScope("map"), snapshotRealm: StoreRealm.Server);
+            var target = RuntimeStoresReplayCheckpointParticipant.ForSession(Session, StoreRealm.Client, new GameAssetLibraryLock().Seal(), new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance), new RuntimeReplayStoreScope("map"), snapshotRealm: StoreRealm.Server);
             using var reader = new RuntimeReplayCheckpointReader(writer.ToArray());
             using var stage = target.PrepareRestoreStage(reader);
             Assert.That(stage.Stores[0].Realm, Is.EqualTo(StoreRealm.Client));
             stage.Publish();
-            Assert.That(RuntimeStores.GetRuntimeStore(id, StoreRealm.Server), Is.SameAs(authoritative));
-            Assert.That(RuntimeStores.GetRuntimeStore(id, StoreRealm.Client).TryTakeRO(0, out _), Is.True);
+            Assert.That(Session.Stores.GetRuntimeStore(id, StoreRealm.Server), Is.SameAs(authoritative));
+            Assert.That(Session.Stores.GetRuntimeStore(id, StoreRealm.Client).TryTakeRO(0, out _), Is.True);
         }
 
         [Test]
         public void StoreCheckpoint_PreservesAllocatorAfterHighestObjectsWereRemoved()
         {
             var id = new FixedString32Bytes("map");
-            var authoritative = RuntimeStores.GetOrAddRuntimeStore(id);
+            var authoritative = Session.Stores.GetOrAddRuntimeStore(id);
             authoritative.TakeRootRW();
             var first = authoritative.Create();
             var last = authoritative.Create();
@@ -696,7 +692,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             using var stage = participant.PrepareRestoreStage(reader);
             Assert.That(stage.Stores[0].NextObjectId, Is.EqualTo(expectedNextId));
             stage.Publish();
-            var restored = RuntimeStores.GetRuntimeStore(id, StoreRealm.Server);
+            var restored = Session.Stores.GetRuntimeStore(id, StoreRealm.Server);
             Assert.That(restored.Create().InstanceId, Is.EqualTo(expectedNextId));
         }
 
@@ -706,6 +702,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             RuntimeCommandsBus bus)
         {
             return new RuntimeDotsCheckpointCoordinator(
+                Session,
                 CreateGroup(
                     "test.hybrid",
                     null,
@@ -713,7 +710,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 bus,
                 journal,
                 registry,
-                _world,
                 StoreRealm.Server);
         }
 
@@ -751,8 +747,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var templates = new GameAssetTemplateCache(
                 patchCodecs,
                 RuntimeTemplatePatchCodecContext.Instance);
-            return new RuntimeStoresReplayCheckpointParticipant(
-                _world,
+            return RuntimeStoresReplayCheckpointParticipant.ForSession(
+                Session,
                 realm,
                 assetLock,
                 templates,

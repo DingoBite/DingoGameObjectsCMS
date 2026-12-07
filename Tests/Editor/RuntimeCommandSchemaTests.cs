@@ -16,11 +16,13 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using NUnit.Framework;
 using Unity.Collections;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using UnityEngine.TestTools;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeInstance Target;
@@ -31,9 +33,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaDerivedTestCommand : RuntimeCommandSchemaTestCommand { }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaOtherTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public int Value;
@@ -42,6 +46,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaFloatTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public float Value;
@@ -50,6 +55,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaUnsupportedTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public Action Unsupported;
@@ -58,6 +64,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaVariableTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public string Text;
@@ -92,6 +99,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaReadonlyResultCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeCommandSchemaReadonlyResult Result;
@@ -99,6 +107,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaReadonlyRowsCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeCommandSchemaReadonlyRows Result;
@@ -106,6 +115,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaReadonlyComponentCommand : GameRuntimeComponent, ICommandLogic
     {
         public readonly int Value;
@@ -250,6 +260,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaReverseConstructorCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeCommandSchemaReverseConstructor Value;
@@ -257,6 +268,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaConstructorCasesCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeCommandSchemaReverseConstructor Reverse;
@@ -283,6 +295,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaValidConstructorCasesCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeCommandSchemaReverseConstructor Reverse;
@@ -296,34 +309,49 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
     // Closed concrete wrappers isolate each rejected value's generation diagnostic.
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaNormalizingCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaNormalizingConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaThrowingCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaThrowingConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaStaticCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaStaticConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaHiddenCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaHiddenConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaByRefCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaByRefConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaDuplicateCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaDuplicateConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaSharedArgumentCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaSharedArgumentConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaMissingCoverageCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaMissingCoverageConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaNoConstructorCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaNoConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaObsoleteCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaObsoleteConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaOverlappingCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaOverlappingConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaSideEffectCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaSideEffectConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaPrivateCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaPrivateConstructor Value; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaInvalidArrayCommand : GameRuntimeComponent, ICommandLogic { public RuntimeCommandSchemaNoConstructor[] Values; public void Execute(GameRuntimeCommand command) { } }
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaInvalidListCommand : GameRuntimeComponent, ICommandLogic { public List<RuntimeCommandSchemaNormalizingConstructor> Values; public void Execute(GameRuntimeCommand command) { } }
 
     [Serializable, Preserve]
@@ -342,6 +370,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandSchemaOwnedConstructorCommand : GameRuntimeComponent, ICommandLogic
     {
         public RuntimeCommandSchemaOwnedConstructorValue Value;
@@ -906,7 +935,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private readonly RuntimeGeneratedCodecCompilation _compilation = new();
         private RuntimeComponentPatchCodec _codec;
 
-        [UnitySetUp]
+        [UnityOneTimeSetUp]
         public IEnumerator CompileReadonlyCommandCodec()
         {
             if (_codec != null)

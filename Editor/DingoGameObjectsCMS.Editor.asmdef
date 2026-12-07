@@ -1,0 +1,19 @@
+{
+  "name": "DingoGameObjectsCMS.Editor",
+  "references": [
+    "DingoGameObjectsCMS",
+    "DingoProjectAppStructure",
+    "BindAssembly",
+    "Dingo.UnityExtensions",
+    "MackySoft.SerializeReferenceExtensions",
+    "MackySoft.SerializeReferenceExtensions.Editor",
+    "Unity.Collections",
+    "Unity.Entities",
+    "Unity.Mathematics",
+    "Unity.Scenes.Editor"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": true
+}

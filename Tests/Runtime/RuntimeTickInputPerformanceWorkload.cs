@@ -1,4 +1,3 @@
-#if MIRROR
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -8,12 +7,17 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.AssetLibrary.Manifest;
+using DingoGameObjectsCMS.AssetObjects;
+using DingoGameObjectsCMS.Protocol;
+using DingoGameObjectsCMS.Modding;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
+using DingoGameObjectsCMS.Serialization;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
@@ -65,6 +69,9 @@ namespace DingoGameObjectsCMS.Tests.Runtime
             }
             try
             {
+                using var registryScope = InitializeRuntimeTypes();
+                using var catalogScope = InitializeContentCatalog();
+                using var content = CreateContent(out var assetDocument);
                 var source = new RuntimeTickInputPerformanceSource();
                 using var allocations = new RuntimeTickInputPerformanceAllocations();
                 using var observations = new RuntimeTickInputPerformanceObservations();
@@ -74,13 +81,13 @@ namespace DingoGameObjectsCMS.Tests.Runtime
                     foreach (var family in new[] { "window", "prepared-replay", "server-gap-drain" })
                     {
                         environment.Progress?.Invoke($"{DateTime.UtcNow:O} {runId} {family}/{size}");
-                        results.Add(Run(source, allocations, observations, family, family == "prepared-replay" ? 1024 : size, size));
+                        results.Add(Run(source, content, allocations, observations, family, family == "prepared-replay" ? 1024 : size, size));
                     }
                 }
                 foreach (var size in new[] { 1, 32, 256, 1024 })
                 {
                     environment.Progress?.Invoke($"{DateTime.UtcNow:O} {runId} server-steady-stream/{size}");
-                    results.Add(Run(source, allocations, observations, "server-steady-stream", size, size));
+                    results.Add(Run(source, content, allocations, observations, "server-steady-stream", size, size));
                 }
                 var report = new
                 {
@@ -107,7 +114,7 @@ namespace DingoGameObjectsCMS.Tests.Runtime
                     MeasuredIterations = MEASURED_ITERATIONS,
                     Configuration = "Sixteen deterministic configurations: the original twelve retain the same protocol workloads; four steady-stream configurations deliver one mixed origin per carrier and flush completions after each receive. Original configurations: window origins1/32/256/1024 with two units per mixed origin; prepared replay depths1/32/256/1024 against1024 retained origins; server mixed-origin required backlog1/32/256/1024 behind a missing first origin. Window retention64MiB,2048units,1024origins; packet64units/1200B. Window applies only the contiguous sent prefix from its two measured packets. Replay setup sends/ACKs each origin immediately so repairqueue<=2 while all1024 origins remain retained. Server preload carriers at most8origins/1200B, final gap carrier one origin; server limits4096units/2048origins/16MiB/4096sequence-ahead,100s repair, rate1000000. K1 one Atom/Store, history2captures/1binding,64MiB/32pins. Test configuration does not select production limits or cadence.",
                     Timing = "Stopwatch elapsed synchronous CPU-cost proxy in the explicitly recorded Editor or Player environment. Timing pass has the allocation recorder stopped. Separate equivalent allocation pass repeats all state setup and operations; allocation samples are not associated with individual timing samples. Source/prototype/proof/carrier construction, Store setup, verification, hashing and output are outside stamps. K1 mutation results are stored in a preallocated status array and verified after the mutate interval; Submit and BuildPacket statuses are also checked after their intervals. Submit includes the public typed overload. Prepared typed read scans all1024 origins and decodes only the surviving tail; K1 open, mutate and seal are separate stamps. Server gap receive includes production validation/admission/fingerprinting/dispatch and the fixture Executor closure, a preallocated ordered-context append/counter, preallocated decoded-component/context reference capture and Processed(). Full ordered and continuous command payload checks and their combined detailed payload digest are outside the intervals. Completion flush includes protocol finalization, real journal listeners and receipt counters, with no Store supplied to Processed(), so it does not measure Store quiescence. Steady receive and completion flush are summed separate elapsed brackets over the carrier sequence; each receive is followed by its completion flush. Proof capture is a separate stamp. Verification, packet serialization/hash evidence and outcome digest construction stay outside every elapsed bracket. Do not sum these as independent costs of the existing joined harness.",
-                    RegistrySetup = "Outside all measured intervals, Editor workspaces install the one-Atom manifest through InitializeScoped and restore the previous registry on disposal. The isolated technical Player has no product world; it installs the same manifest through InitializeFromManifest and owns it until the next workspace setup or process exit. Both paths retire/reset stores before initialization and before releasing world/registry ownership. No registry setup or restoration time is included in K1 stages.",
+                    RegistrySetup = "Before calibration and all measured intervals, the workload installs the one-Atom manifest and builds one explicit content environment. Editor scopes restore the previous type registry and any supplemental content catalog after the workload. The isolated technical Player installs the manifest and, when needed, the minimal content type catalog before any workspace session starts. Each K1 workspace opens and closes its own session and World outside the K1 stages.",
                     Memory = "Outbox bytes are its public declared retained model, observed at stage boundaries including prepared-release charges; no lifetime highwater API is implied. K1 and journal use lifetime charged-byte/read-lease highwaters. Neither measures GC heap, recorder native storage, fixture evidence or arbitrary custom/native allocations. Server transport private retained-byte counters are unavailable and are not invented. Final disposal checks outbox bytes/units/origins, coordinator bindings and all exposed budget bytes/pins at zero.",
                     Wire = "Canonical RuntimeTickInputPacketCodec encoded bytes, SHA256 and exact unit descriptors/required predecessors; no Mirror/UDP framing. All setup ACKs attest retention only, not physical consumption. Prepared prefix represents an already applied sample; replay counts are queried through TryReadReplay, not retained metadata counts.",
                     Percentiles = "Nearest rank over15 samples per configuration/stage; p95=max. Raw Stopwatch ticks and nullable independently calibrated allocation samples are included. No statistical or wall-time pass/fail gate.",
@@ -123,11 +130,13 @@ namespace DingoGameObjectsCMS.Tests.Runtime
                     ProfilerSampleCountSource = "https://docs.unity3d.com/6000.5/Documentation/ScriptReference/Unity.Profiling.ProfilerRecorderSample.Count.html",
                     Scenarios = results
                 };
+                // The public in-memory file API owns a managed storage lease with a finalizer.
+                // Keep the source document alive until the timed work is over.
+                GC.KeepAlive(assetDocument);
                 return report;
             }
             finally
             {
-                RuntimeStores.ResetState();
                 if (coroutineParent != null)
                 {
                     if (Application.isPlaying)
@@ -138,7 +147,80 @@ namespace DingoGameObjectsCMS.Tests.Runtime
             }
         }
 
-        private static RuntimeTickInputPerformanceResult Run(RuntimeTickInputPerformanceSource source, RuntimeTickInputPerformanceAllocations allocations, RuntimeTickInputPerformanceObservations observations, string family, int window, int depth)
+        private static IDisposable InitializeRuntimeTypes()
+        {
+            var manifest = new Manifest
+            {
+                Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION,
+                Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(1, typeof(RuntimeInputConsumptionAtomTestCommand)) },
+                ReservedIds = new List<int>(),
+            };
+#if UNITY_EDITOR
+            return RuntimeComponentTypeRegistry.InitializeScoped(manifest);
+#else
+            RuntimeComponentTypeRegistry.InitializeFromManifest(manifest);
+            return null;
+#endif
+        }
+
+        private static IDisposable InitializeContentCatalog()
+        {
+            if (ContentTypeCatalog.IsInstalled && ContentTypeCatalog.TryGetEntry(typeof(GameAsset), out _))
+                return null;
+
+            var root = new ContentTypeCatalogEntry("cms.game-asset", ContentTypeKind.Root, typeof(GameAsset), "GameAsset");
+            var entries = ContentTypeCatalog.IsInstalled
+                ? ContentTypeCatalog.Entries.Append(root).ToArray()
+                : new[] { root };
+#if UNITY_EDITOR
+            return ContentTypeCatalog.PushForTests(entries);
+#else
+            ContentTypeCatalog.Install(entries, ContentTypeCatalog.CalculateHash(entries));
+            return null;
+#endif
+        }
+
+        private static GameAssetRuntimeEnvironment CreateContent(out GameAssetModuleContentFile document)
+        {
+            const string moduleId = "tick-input-performance-fixture";
+            const string documentPath = "static/empty/empty@1.0.0.json";
+            var key = new GameAssetKey(moduleId, "static", "empty", "1.0.0");
+            var guid = UnityEngine.Hash128.Compute(moduleId);
+            var asset = ScriptableObject.CreateInstance<GameAsset>();
+            try
+            {
+                asset.ResetToDefault(key, guid);
+                document = new GameAssetModuleContentFile(documentPath, "json", Encoding.UTF8.GetBytes(asset.ToJson()));
+            }
+            finally
+            {
+                if (Application.isPlaying)
+                    Object.Destroy(asset);
+                else
+                    Object.DestroyImmediate(asset);
+            }
+
+            var manifest = new ModManifest
+            {
+                Mod = moduleId,
+                GeneratedUtc = "2000-01-01T00:00:00Z",
+                Assets = new List<ModManifestEntry> { new() { Key = key, GUID = guid, RelativeJsonPath = documentPath } },
+            };
+            using var snapshot = new GameAssetModuleContentSnapshot(moduleId, moduleId, manifest, new[] { document });
+            var package = new ModPackage(snapshot);
+            try
+            {
+                var codecs = new RuntimePatchCodecRegistry(RuntimeInputConsumptionAtomFixtureGenerated.CATALOG_HASH);
+                codecs.Register(new RuntimeInputConsumptionAtomFixtureGenerated_CommandCodec_1());
+                return new GameAssetRuntimeEnvironment(codecs, RuntimeTemplatePatchCodecContext.Instance, new[] { package }, null);
+            }
+            finally
+            {
+                package.ReleaseRuntimeAssets();
+            }
+        }
+
+        private static RuntimeTickInputPerformanceResult Run(RuntimeTickInputPerformanceSource source, GameAssetRuntimeEnvironment content, RuntimeTickInputPerformanceAllocations allocations, RuntimeTickInputPerformanceObservations observations, string family, int window, int depth)
         {
             var result = new RuntimeTickInputPerformanceResult(family, window, depth, source.SourceDigest);
             for (var pass = 0; pass < 2; pass++)
@@ -149,7 +231,7 @@ namespace DingoGameObjectsCMS.Tests.Runtime
                     if (family == "window")
                         RunWindow(source, result, measure);
                     else if (family == "prepared-replay")
-                        RunReplay(source, result, measure);
+                        RunReplay(source, content, result, measure);
                     else
                         RunServer(source, result, measure, family == "server-steady-stream");
                 }
@@ -211,7 +293,7 @@ namespace DingoGameObjectsCMS.Tests.Runtime
             }
         }
 
-        private static void RunReplay(RuntimeTickInputPerformanceSource source, RuntimeTickInputPerformanceResult result, RuntimeTickInputPerformanceMeasurement measure)
+        private static void RunReplay(RuntimeTickInputPerformanceSource source, GameAssetRuntimeEnvironment content, RuntimeTickInputPerformanceResult result, RuntimeTickInputPerformanceMeasurement measure)
         {
             using var box = source.Box(result.WindowOrigins);
             var submissions = new RuntimeTickInputSubmission[result.WindowOrigins];
@@ -232,7 +314,7 @@ namespace DingoGameObjectsCMS.Tests.Runtime
             var actualDigest = source.ReplayDigest(replays);
             RuntimeTickInputPerformanceEvidence.Equal(actualDigest, source.ExpectedReplayDigest(start, result.ReplayDepth), "actualDigest");
             RuntimeTickInputPerformanceEvidence.Equal(replays.Count(value => value != null), result.ReplayDepth, "replays.Count(value => value != null)");
-            using var k1 = new RuntimeTickInputPerformanceWorkspace();
+            using var k1 = new RuntimeTickInputPerformanceWorkspace(content);
             RuntimeTemporalWorkspace workspace = null;
             RuntimeTemporalCandidate candidate = null;
             try
@@ -573,8 +655,8 @@ namespace DingoGameObjectsCMS.Tests.Runtime
 
     public class RuntimeTickInputPerformanceWorkspace : IDisposable
     {
-        private readonly IDisposable _registryScope;
         private readonly World _world;
+        private readonly RuntimeSessionContext _session;
         private readonly RuntimeTemporalHistory _history;
         private readonly Action<RuntimeInputConsumptionAtomTestCommand> _motion;
         private readonly Action<RuntimeInputConsumptionAtomTestCommand> _transition;
@@ -585,47 +667,41 @@ namespace DingoGameObjectsCMS.Tests.Runtime
         public readonly RuntimeTemporalState State;
         public readonly RuntimeTemporalComponentHandle Component;
 
-        public RuntimeTickInputPerformanceWorkspace()
+        public RuntimeTickInputPerformanceWorkspace(GameAssetRuntimeEnvironment content)
         {
-            RuntimeStores.ResetState();
-            _registryScope = InitializeRegistry(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(1, typeof(RuntimeInputConsumptionAtomTestCommand)) }, ReservedIds = new List<int>() });
             _world = new World(nameof(RuntimeTickInputPerformanceWorkspace));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            var store = RuntimeStores.GetOrAddRuntimeStore("input-perf-k1");
-            var body = store.Create();
-            body.AddOrReplaceById(1, new RuntimeInputConsumptionAtomTestCommand());
-            store.FlushToQuiescence();
-            var codecs = new RuntimePatchCodecRegistry(RuntimeInputConsumptionAtomFixtureGenerated.CATALOG_HASH);
-            codecs.Register(new RuntimeInputConsumptionAtomFixtureGenerated_CommandCodec_1());
-            Budget = new RuntimeTemporalHistoryBudget(64 * 1024 * 1024, 32);
-            _history = new RuntimeTemporalHistory(codecs, Budget, 2, 1, new RuntimeTemporalStoreSelection(store, typeof(RuntimeInputConsumptionAtomTestCommand)));
-            RuntimeTickInputPerformanceEvidence.Require(_history.TryEnrol<RuntimeInputConsumptionAtomTestCommand>(store, body.InstanceId, out Component));
-            RuntimeTickInputPerformanceEvidence.Require(_history.CaptureCompleted(100, out var capture));
-            RuntimeTickInputPerformanceEvidence.Require(_history.TryCreateState(capture, out State));
-            RuntimeTickInputPerformanceEvidence.Require(State.TryReadHead(State.Head, out var initial));
-            using (initial)
+            try
             {
-                RuntimeTickInputPerformanceEvidence.Require(State.BeginConfirmed(default, 101, new[] { new RuntimeTemporalStoreRevision(store, store.StoreRevision) }, out var seed));
-                using (seed)
+                _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
+                _session = new RuntimeSessionContext(new RuntimeSessionOptions(RuntimeExecutionRole.OfflineAuthoritative, _world, content, deterministicIdentity: null));
+                _session.BeginLife();
+                var store = _session.Stores.GetOrAddRuntimeStore("input-perf-k1");
+                var body = store.Create();
+                body.AddOrReplaceById(1, new RuntimeInputConsumptionAtomTestCommand());
+                store.FlushToQuiescence();
+                Budget = new RuntimeTemporalHistoryBudget(64 * 1024 * 1024, 32);
+                _history = new RuntimeTemporalHistory(content.PatchCodecs, Budget, 2, 1, new RuntimeTemporalStoreSelection(store, typeof(RuntimeInputConsumptionAtomTestCommand)));
+                RuntimeTickInputPerformanceEvidence.Require(_history.TryEnrol<RuntimeInputConsumptionAtomTestCommand>(store, body.InstanceId, out Component));
+                RuntimeTickInputPerformanceEvidence.Require(_history.CaptureCompleted(100, out var capture));
+                RuntimeTickInputPerformanceEvidence.Require(_history.TryCreateState(capture, out State));
+                RuntimeTickInputPerformanceEvidence.Require(State.TryReadHead(State.Head, out var initial));
+                using (initial)
                 {
-                    RuntimeTickInputPerformanceEvidence.Require(seed.RestoreStructure(initial));
-                    RuntimeTickInputPerformanceEvidence.Require(seed.CommitConfirmed(out _));
+                    RuntimeTickInputPerformanceEvidence.Require(State.BeginConfirmed(default, 101, new[] { new RuntimeTemporalStoreRevision(store, store.StoreRevision) }, out var seed));
+                    using (seed)
+                    {
+                        RuntimeTickInputPerformanceEvidence.Require(seed.RestoreStructure(initial));
+                        RuntimeTickInputPerformanceEvidence.Require(seed.CommitConfirmed(out _));
+                    }
                 }
+                _motion = value => value.Motion = new float2(_currentMotion.Axes, _currentMotion.Look);
+                _transition = value => { value.Grid.x++; value.Grid.y += _currentAim; };
             }
-            _motion = value => value.Motion = new float2(_currentMotion.Axes, _currentMotion.Look);
-            _transition = value => { value.Grid.x++; value.Grid.y += _currentAim; };
-        }
-
-        private static IDisposable InitializeRegistry(Manifest manifest)
-        {
-#if UNITY_EDITOR
-            return RuntimeComponentTypeRegistry.InitializeScoped(manifest);
-#else
-            // The technical Player has no product world. It owns this registry until the next isolated workspace setup or process exit.
-            RuntimeComponentTypeRegistry.InitializeFromManifest(manifest);
-            return null;
-#endif
+            catch
+            {
+                ReleaseResources();
+                throw;
+            }
         }
 
         public void Replay(RuntimeTemporalWorkspace workspace, RuntimeTickInputReplayOrigin<RuntimeInputConsumptionTestCommand>[] replays, uint continuousGroup, RuntimeTemporalHistoryResult[] results)
@@ -659,13 +735,29 @@ namespace DingoGameObjectsCMS.Tests.Runtime
             if (_disposed)
                 return;
             _disposed = true;
-            State.Dispose();
-            _history.Dispose();
-            RuntimeStores.ResetState();
-            _world.Dispose();
-            _registryScope?.Dispose();
+            ReleaseResources();
             RuntimeTickInputPerformanceEvidence.Equal(Budget.RetainedBytes, 0, "Budget.RetainedBytes");
             RuntimeTickInputPerformanceEvidence.Equal(Budget.ActiveReadLeases, 0, "Budget.ActiveReadLeases");
+        }
+
+        private void ReleaseResources()
+        {
+            try
+            {
+                State?.Dispose();
+                _history?.Dispose();
+            }
+            finally
+            {
+                try
+                {
+                    _session?.Dispose();
+                }
+                finally
+                {
+                    _world.Dispose();
+                }
+            }
         }
     }
 
@@ -921,4 +1013,3 @@ namespace DingoGameObjectsCMS.Tests.Runtime
         }
     }
 }
-#endif

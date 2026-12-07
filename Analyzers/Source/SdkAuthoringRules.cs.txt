@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Immutable;
+using System.Linq;
+using System.Text.RegularExpressions;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Diagnostics;
+
+namespace DingoGameObjectsCMS.Analyzers
+{
+    [DiagnosticAnalyzer(LanguageNames.CSharp)]
+    public class SdkAuthoringRules : DiagnosticAnalyzer
+    {
+        private static readonly DiagnosticDescriptor StableContentName = new(
+            "DCMS1201", "Declare a stable content name",
+            "Concrete content type '{0}' needs a valid [ContentTypeName]",
+            "DingoCMS", DiagnosticSeverity.Error, isEnabledByDefault: true,
+            description: "Declare a stable lowercase domain.name of at most 64 characters and preserve former serialized names on migrations.");
+
+        private static readonly DiagnosticDescriptor StateFieldPolicy = new(
+            "DCMS1202", "Declare the state field policy",
+            "Authoritative field '{0}' on declared state component '{1}' needs [RuntimeStateField]",
+            "DingoCMS", DiagnosticSeverity.Error, isEnabledByDefault: true,
+            description: "Choose a stable field key and its Fact, Derived, or Lifetime policy on the authoritative field.");
+
+        private static readonly DiagnosticDescriptor GlobalStore = new(
+            "DCMS1203", "Keep Store access scoped to its owner",
+            "Static member '{0}' exposes process-global Store state",
+            "DingoCMS", DiagnosticSeverity.Error, isEnabledByDefault: true,
+            description: "Keep the Store in its context or life. Pass the owning context, Store, or bound object to static helpers.");
+
+        private static readonly Regex StableName = new(@"\A[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*\z", RegexOptions.CultureInvariant);
+
+        public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(StableContentName, StateFieldPolicy, GlobalStore);
+
+        public override void Initialize(AnalysisContext context)
+        {
+            context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.None);
+            context.EnableConcurrentExecution();
+            context.RegisterCompilationStartAction(start =>
+            {
+                if (ExcludedScope(start.Compilation.AssemblyName))
+                    return;
+
+                var symbols = new SdkAuthoringSymbols(start.Compilation);
+                start.RegisterSymbolAction(symbol => AnalyzeContentAndState(symbol, symbols), SymbolKind.NamedType);
+                start.RegisterSymbolAction(symbol => AnalyzeGlobalStore(symbol, symbols), SymbolKind.Field, SymbolKind.Property, SymbolKind.Method);
+            });
+        }
+
+        private static void AnalyzeContentAndState(SymbolAnalysisContext context, SdkAuthoringSymbols symbols)
+        {
+            var type = (INamedTypeSymbol)context.Symbol;
+            if (type.TypeKind != TypeKind.Class || type.IsAbstract || type.IsGenericType || ExcludedScope(type.ContainingNamespace.ToDisplayString()))
+                return;
+
+            if (symbols.ContentName != null && symbols.ContentRoots.Any(root => DerivesFrom(type.BaseType, root)))
+            {
+                var declaredName = type.GetAttributes().FirstOrDefault(attribute => Same(attribute.AttributeClass, symbols.ContentName));
+                if (declaredName == null || declaredName.ConstructorArguments.Length == 0 || declaredName.ConstructorArguments[0].Value is not string name || name.Length > 64 || !StableName.IsMatch(name))
+                    context.ReportDiagnostic(Diagnostic.Create(StableContentName, SourceLocation(type), type.ToDisplayString()));
+            }
+
+            if (symbols.StateField == null || !HasAttribute(type, symbols.StateComponent) || !DerivesFrom(type.BaseType, symbols.RuntimeComponent))
+                return;
+
+            for (var declaring = type; declaring != null && !Same(declaring, symbols.RuntimeComponent); declaring = declaring.BaseType)
+            {
+                foreach (var field in declaring.GetMembers().OfType<IFieldSymbol>())
+                {
+                    if (!field.IsStatic && IsAuthoritative(field, symbols) && !HasAttribute(field, symbols.StateField))
+                        context.ReportDiagnostic(Diagnostic.Create(StateFieldPolicy, SourceLocation(field) ?? SourceLocation(type), field.Name, type.ToDisplayString()));
+                }
+            }
+        }
+
+        private static void AnalyzeGlobalStore(SymbolAnalysisContext context, SdkAuthoringSymbols symbols)
+        {
+            var symbol = context.Symbol;
+            if (!symbol.IsStatic || symbol.IsImplicitlyDeclared || symbols.StoreTypes.Length == 0 || ExcludedScope(symbol.ContainingNamespace.ToDisplayString()))
+                return;
+
+            // The SDK has one explicitly documented diagnostic directory. It never resolves the current Store.
+            if (Same(symbol.ContainingType, symbols.DiagnosticDirectory))
+                return;
+            // Stage 2 C5.2 category 4: this field arbitrates Mirror's shared handlers.
+            if (symbol is IFieldSymbol transportGuard && transportGuard.Name == "_explicitMirrorOwner"
+                && transportGuard.DeclaredAccessibility == Accessibility.Private
+                && Same(transportGuard.ContainingType, symbols.MirrorTransportOwner)
+                && Same(transportGuard.Type, symbols.MirrorTransportOwner))
+                return;
+
+            var exposesGlobal = symbol switch
+            {
+                IFieldSymbol field => CarriesStore(field.Type, symbols),
+                IPropertySymbol property when CarriesStore(property.Type, symbols) =>
+                    property.SetMethod != null || IsAutomatic(property, context) || ReadsProcessStore(property, context, symbols),
+                IMethodSymbol method when method.MethodKind == MethodKind.Ordinary && HasStoreResult(method, symbols) =>
+                    !HasExplicitScope(method, symbols) && ReadsProcessStore(method, context, symbols),
+                _ => false,
+            };
+            if (exposesGlobal)
+                context.ReportDiagnostic(Diagnostic.Create(GlobalStore, SourceLocation(symbol), symbol.ToDisplayString()));
+        }
+
+        private static bool IsAuthoritative(IFieldSymbol field, SdkAuthoringSymbols symbols) =>
+            field.DeclaredAccessibility == Accessibility.Public
+            || (!HasAttribute(field, symbols.NonSerialized)
+                && !DerivesFrom(field.Type as INamedTypeSymbol, symbols.AuthoredOverrides)
+                && (HasAttribute(field, symbols.SerializeField) || HasAttribute(field, symbols.SerializeReference)));
+
+        private static bool HasStoreResult(IMethodSymbol method, SdkAuthoringSymbols symbols) =>
+            CarriesStore(method.ReturnType, symbols)
+            || method.Parameters.Any(parameter => parameter.RefKind != RefKind.None && CarriesStore(parameter.Type, symbols));
+
+        private static bool HasExplicitScope(IMethodSymbol method, SdkAuthoringSymbols symbols) =>
+            method.Parameters.Any(parameter => parameter.RefKind != RefKind.Out
+                && (symbols.ScopeTypes.Any(type => Same(parameter.Type, type)) || CarriesStore(parameter.Type, symbols, inspectFacade: false, inspectDelegate: false)));
+
+        private static bool CarriesStore(ITypeSymbol type, SdkAuthoringSymbols symbols, bool inspectFacade = true, bool inspectDelegate = true)
+        {
+            if (symbols.StoreTypes.Any(candidate => Same(type, candidate)))
+                return true;
+            if (type is IArrayTypeSymbol array)
+                return CarriesStore(array.ElementType, symbols, inspectFacade, inspectDelegate);
+            if (type is not INamedTypeSymbol named)
+                return false;
+            if (named.DelegateInvokeMethod is { } invoke)
+                return inspectDelegate && !HasExplicitScope(invoke, symbols)
+                    && (CarriesStore(invoke.ReturnType, symbols, inspectFacade: false, inspectDelegate: false)
+                        || invoke.Parameters.Any(parameter => parameter.RefKind != RefKind.None && CarriesStore(parameter.Type, symbols, inspectFacade: false, inspectDelegate: false)));
+            if (named.TypeArguments.Any(argument => CarriesStore(argument, symbols, inspectFacade, inspectDelegate)))
+                return true;
+            if (!inspectFacade || !Same(named.ContainingAssembly, symbols.Compilation.Assembly))
+                return false;
+
+            return named.GetMembers().Any(member => !member.IsStatic && member.DeclaredAccessibility is (Accessibility.Public or Accessibility.Internal)
+                && (member is IPropertySymbol property && CarriesStore(property.Type, symbols, inspectFacade: false)
+                    || member is IFieldSymbol field && CarriesStore(field.Type, symbols, inspectFacade: false)
+                    || member is IMethodSymbol method && method.MethodKind == MethodKind.Ordinary
+                        && !HasExplicitScope(method, symbols) && CarriesStore(method.ReturnType, symbols, inspectFacade: false)));
+        }
+
+        private static bool IsAutomatic(IPropertySymbol property, SymbolAnalysisContext context) =>
+            property.DeclaringSyntaxReferences.Any(reference =>
+                reference.GetSyntax(context.CancellationToken) is PropertyDeclarationSyntax declaration && declaration.AccessorList?.Accessors.Any(accessor => accessor.Body == null && accessor.ExpressionBody == null) == true);
+
+        private static bool ReadsProcessStore(ISymbol member, SymbolAnalysisContext context, SdkAuthoringSymbols symbols)
+        {
+            // Limit errors to typed static reads. Instance creation and unconstrained factory calls are not proof of process ownership.
+            foreach (var reference in member.DeclaringSyntaxReferences)
+            {
+                var syntax = reference.GetSyntax(context.CancellationToken);
+                var model = symbols.Compilation.GetSemanticModel(syntax.SyntaxTree);
+                foreach (var name in syntax.DescendantNodes().OfType<SimpleNameSyntax>())
+                {
+                    var resolved = model.GetSymbolInfo(name, context.CancellationToken).Symbol;
+                    var readType = resolved switch
+                    {
+                        IFieldSymbol field when field.IsStatic => field.Type,
+                        IPropertySymbol property when property.IsStatic => property.Type,
+                        _ => null,
+                    };
+                    if (readType != null && (CarriesStore(readType, symbols) || symbols.ScopeTypes.Any(candidate => Same(readType, candidate))))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasAttribute(ISymbol symbol, INamedTypeSymbol attribute) =>
+            attribute != null && symbol.GetAttributes().Any(candidate => Same(candidate.AttributeClass, attribute));
+
+        private static bool DerivesFrom(INamedTypeSymbol type, INamedTypeSymbol expected)
+        {
+            for (var current = type; current != null; current = current.BaseType)
+            {
+                if (Same(current.OriginalDefinition, expected))
+                    return true;
+            }
+            return false;
+        }
+
+        private static Location SourceLocation(ISymbol symbol) => symbol.Locations.FirstOrDefault(location => location.IsInSource);
+
+        private static bool Same(ISymbol left, ISymbol right) => right != null && SymbolEqualityComparer.Default.Equals(left, right);
+
+        private static bool ExcludedScope(string name) =>
+            name != null && name.Split('.', '-').Any(segment => segment.Equals("Editor", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("Test", StringComparison.OrdinalIgnoreCase) || segment.Equals("Tests", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("Examples", StringComparison.OrdinalIgnoreCase) || segment.Equals("Samples", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("Benchmarks", StringComparison.OrdinalIgnoreCase));
+    }
+
+    public class SdkAuthoringSymbols
+    {
+        public readonly Compilation Compilation;
+        public readonly INamedTypeSymbol ContentName;
+        public readonly INamedTypeSymbol[] ContentRoots;
+        public readonly INamedTypeSymbol RuntimeComponent;
+        public readonly INamedTypeSymbol StateComponent;
+        public readonly INamedTypeSymbol StateField;
+        public readonly INamedTypeSymbol SerializeField;
+        public readonly INamedTypeSymbol SerializeReference;
+        public readonly INamedTypeSymbol NonSerialized;
+        public readonly INamedTypeSymbol AuthoredOverrides;
+        public readonly INamedTypeSymbol DiagnosticDirectory;
+        public readonly INamedTypeSymbol MirrorTransportOwner;
+        public readonly INamedTypeSymbol[] StoreTypes;
+        public readonly INamedTypeSymbol[] ScopeTypes;
+
+        public SdkAuthoringSymbols(Compilation compilation)
+        {
+            Compilation = compilation;
+            ContentName = Find("DingoGameObjectsCMS.Serialization.ContentTypeNameAttribute");
+            ContentRoots = FindAll(
+                "DingoGameObjectsCMS.AssetObjects.GameAssetScriptableObject",
+                "DingoGameObjectsCMS.AssetObjects.GameAssetComponent",
+                "DingoGameObjectsCMS.AssetObjects.Authoring.GameAssetAuthoringConverter");
+            RuntimeComponent = Find("DingoGameObjectsCMS.RuntimeObjects.Objects.GameRuntimeComponent");
+            StateComponent = Find("DingoGameObjectsCMS.RuntimeObjects.StateSchema.RuntimeStateComponentAttribute");
+            StateField = Find("DingoGameObjectsCMS.RuntimeObjects.StateSchema.RuntimeStateFieldAttribute");
+            SerializeField = Find("UnityEngine.SerializeField");
+            SerializeReference = Find("UnityEngine.SerializeReference");
+            NonSerialized = Find("System.NonSerializedAttribute");
+            AuthoredOverrides = Find("DingoGameObjectsCMS.AssetObjects.GameAssetOverrides");
+            DiagnosticDirectory = Find("DingoGameObjectsCMS.Sessions.RuntimeSessionDirectory");
+            MirrorTransportOwner = Find("DingoGameObjectsCMS.Mirror.DingoNetworkManager");
+            StoreTypes = FindAll(
+                "DingoGameObjectsCMS.RuntimeObjects.Stores.RuntimeStore",
+                "DingoGameObjectsCMS.Stores.RuntimeStoreRegistry",
+                "DingoGameObjectsCMS.Sessions.RuntimeStoreChannel",
+                "DingoGameObjectsCMS.Sessions.RuntimeStoreHandle",
+                "DingoGameObjectsCMS.Sessions.RuntimeSessionContext",
+                "DingoGameObjectsCMS.Sessions.RuntimeSessionLife");
+            ScopeTypes = FindAll("DingoGameObjectsCMS.RuntimeObjects.Objects.GameRuntimeObject", "Unity.Entities.World", "Unity.Entities.WorldUnmanaged");
+        }
+
+        private INamedTypeSymbol Find(string name) => Compilation.GetTypeByMetadataName(name);
+
+        private INamedTypeSymbol[] FindAll(params string[] names) => names.Select(Find).OfType<INamedTypeSymbol>().ToArray();
+    }
+}

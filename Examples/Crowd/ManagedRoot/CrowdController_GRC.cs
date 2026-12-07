@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using Unity.Mathematics;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Examples.Crowd.ManagedRoot
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp")]
     public sealed class CrowdController_GRC : GameRuntimeComponent<CrowdController_GRC>
     {
         [Serializable]

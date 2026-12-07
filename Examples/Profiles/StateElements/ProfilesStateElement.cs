@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Bind;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
@@ -18,8 +19,11 @@ namespace DingoGameObjectsCMS.Examples.Profiles.StateElements
         [SerializeField] private EventContainer _newProfile;
 
         private RuntimeStore _store;
+        private ProfilesModel _model;
 
-        private ProfilesModel Model => new ProfilesModel();
+        internal ProfilesModel Model => _model ?? throw new InvalidOperationException("Initialize the profiles view with its session's model before subscribing.");
+
+        public void Initialize(ProfilesModel model) => _model = model ?? throw new ArgumentNullException(nameof(model));
 
         private void OnStoreChanged(RuntimeStore store)
         {

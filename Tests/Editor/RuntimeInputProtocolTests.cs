@@ -1,4 +1,4 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -6,25 +6,28 @@ using System.Reflection;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetObjects;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using DingoUnityExtensions;
-using Mirror;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Entities;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using Hash128 = UnityEngine.Hash128;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeInputProtocolTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public int Value;
@@ -84,8 +87,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
     public class RuntimeInputProtocolTests
     {
-        private World _world;
-        private GameObject _ownedCoroutineParent;
+        private RuntimeSessionTestScope _scope;
+        private RuntimeSessionContext _replica;
         private IDisposable _registryScope;
         private RuntimeStore _store;
         private GameAssetTemplateCache _templates;
@@ -99,6 +102,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeTickInputServerCoordinator _tickInputs;
         private GameAsset _tickAsset;
         private RuntimeTypedCommandCoordinator _typedCommands;
+        private RuntimeTypedCommandCoordinator _clientCommands;
         private RuntimeServerCommandCoordinator _serverCommands;
         private RuntimeProtocolServerCoordinator _server;
         private RuntimeProtocolClientCoordinator _client;
@@ -115,20 +119,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _receipts.Clear();
             _executed = 0;
             _typedCommands = null;
+            _clientCommands = null;
             _serverCommands = null;
             _tickInputs = null;
             _tickAsset = null;
-            RuntimeStores.ResetState();
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _ownedCoroutineParent = new GameObject(nameof(RuntimeInputProtocolTests));
-                _ownedCoroutineParent.AddComponent<CoroutineParent>();
-            }
             _registryScope = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(1, typeof(RuntimeInputProtocolTestCommand)) }, ReservedIds = new List<int>() });
-            _world = new World(nameof(RuntimeInputProtocolTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _store = RuntimeStores.GetOrAddRuntimeStore(new FixedString32Bytes("input-protocol"));
+            _scope = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, preserveInstalledRuntimeTypes: true);
+            _replica = _scope.AddPeer(RuntimeExecutionRole.ClientReplica);
+            _store = _scope.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes("input-protocol"));
             _assets = new GameAssetLibraryLock().Seal();
             _catalog = RuntimeSessionAssetCatalog.FromLock(_assets);
             _patches = new RuntimePatchCodecRegistry("input-protocol-tests");
@@ -139,8 +137,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _schema = new RuntimeCommandSchemaRegistry();
             _schema.Register(new RuntimeInputProtocolTestCodec(), 1, new string('a', 64));
             _schema.Seal();
-            _inputs = new RuntimeInputCoordinator(_schema);
-            var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "input-protocol-tests", RuntimeSchemaHash = _patches.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(_catalog.ManifestEntries), StateStreamCatalogHash = _streams.CatalogHash, InputCatalogHash = _schema.CatalogHash };
+            _inputs = new RuntimeInputCoordinator(_schema, _scope.Life);
+            var descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "input-protocol-tests", RuntimeSchemaHash = _patches.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(_catalog.ManifestEntries), StateStreamCatalogHash = _streams.CatalogHash, InputCatalogHash = _schema.CatalogHash };
             _manifest = new RuntimeSessionManifestTemplate(descriptor, _catalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = _store.Id, StoreGeneration = _store.StoreGeneration } });
         }
 
@@ -154,22 +152,25 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _inputs?.Dispose();
                 _tickInputs?.Dispose();
                 _typedCommands?.Dispose();
+                _clientCommands?.Dispose();
                 _serverCommands?.Dispose();
-                RuntimeStores.ResetState();
-                _templates?.Clear();
-                if (_tickAsset != null)
-                    UnityEngine.Object.DestroyImmediate(_tickAsset);
-                if (_world != null && _world.IsCreated)
-                    _world.Dispose();
-                if (_ownedCoroutineParent != null)
-                    UnityEngine.Object.DestroyImmediate(_ownedCoroutineParent);
             }
             finally
             {
-                _client = null;
-                _server = null;
-                _registryScope?.Dispose();
-                _registryScope = null;
+                try
+                {
+                    _scope?.Dispose();
+                }
+                finally
+                {
+                    _templates?.Clear();
+                    if (_tickAsset != null)
+                        UnityEngine.Object.DestroyImmediate(_tickAsset);
+                    _client = null;
+                    _server = null;
+                    _registryScope?.Dispose();
+                    _registryScope = null;
+                }
             }
         }
 
@@ -191,7 +192,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void ContextRejectsMismatchedInputSchema()
         {
             var empty = RuntimeCommandSchemaRegistry.CreateEmptySealed();
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: empty));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: empty));
         }
 
         [Test]
@@ -200,20 +201,20 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var descriptor = _manifest.Descriptor;
             descriptor.InputConsumptionCatalogHash = new string('b', 64);
             var manifest = new RuntimeSessionManifestTemplate(descriptor, _manifest.Assets, _manifest.Stores);
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: _schema));
             descriptor = _manifest.Descriptor;
             descriptor.CoherentSampleCatalogHash = new string('c', 64);
             manifest = new RuntimeSessionManifestTemplate(descriptor, _manifest.Assets, _manifest.Stores);
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: _schema));
         }
 
         [Test]
         public void EmptyCoherentCatalogIsMetadataOnlyAndRequiresSealing()
         {
             var profiles = new RuntimeCoherentSampleProfileRegistry();
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema, coherentSampleProfiles: profiles));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: _schema, coherentSampleProfiles: profiles));
             profiles.Seal();
-            var context = new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema, coherentSampleProfiles: profiles);
+            var context = new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: _schema, coherentSampleProfiles: profiles);
             Assert.That(context.CoherentSampleProfiles, Is.SameAs(profiles));
             Assert.That(context.ManifestTemplate.Descriptor.SupportedFeatures, Is.EqualTo(RuntimeProtocolFeatures.None));
         }
@@ -235,12 +236,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
             descriptor.InputCatalogHash = schema.CatalogHash;
             descriptor.InputConsumptionCatalogHash = schema.ConsumptionCatalogHash;
             var manifest = new RuntimeSessionManifestTemplate(descriptor, _manifest.Assets, _manifest.Stores);
-            var context = new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: schema);
+            var context = new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: schema);
             Assert.That(context.InputSchema, Is.SameAs(schema));
             Assert.That(context.ManifestTemplate.Descriptor.SupportedFeatures, Is.EqualTo(RuntimeProtocolFeatures.None));
-            using var inputs = new RuntimeInputCoordinator(changed);
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: changed));
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputs: inputs, inputSchema: schema));
+            using var inputs = new RuntimeInputCoordinator(changed, _scope.Life);
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: changed));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputs: inputs, inputSchema: schema));
         }
 
         [Test]
@@ -289,7 +290,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _server.AddConnection(1);
             Assert.That(_server.ReceiveHello(1, _manifest.Descriptor, 11).Accepted, Is.True);
             Assert.That(_server.ReceiveReady(1, _session.SessionId).Accepted, Is.True);
-            var payload = _schema.Encode(Command(1), RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Server), out var type);
+            var payload = _schema.Encode(Command(1), RuntimeNetworkPatchCodecContext.ForLife(_scope.Life, StoreRealm.Server), out var type);
             var envelope = new RuntimeCommandEnvelope { CommandTypeId = type, ClientSequence = 1, ExpectedStoreGeneration = _store.StoreGeneration, Payload = payload };
             _server.ReceiveInput(1, _session.SessionId + 1, envelope, 0);
             Assert.That(_executed, Is.Zero);
@@ -310,19 +311,19 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void ReliableWireRoundTripsInputAndImmutableReceipt()
         {
             var envelope = new RtInputEnvelope { SessionId = 71, Value = new RuntimeCommandEnvelope { ClientSequence = 9, CommandTypeId = 1, ExpectedStoreGeneration = _store.StoreGeneration, Payload = new byte[] { 1, 2, 3 } } };
-            using var writer = NetworkWriterPool.Get();
-            NetworkMessages.Pack(envelope, writer);
-            using var reader = NetworkReaderPool.Get(writer.ToArraySegment());
-            Assert.That(NetworkMessages.UnpackId(reader, out _), Is.True);
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(envelope, writer);
+            var reader = new RuntimeWireReader(writer.ToArraySegment());
+            Assert.That(RuntimeWireCodec.UnpackId(reader, out _), Is.True);
             var received = reader.Read<RtInputEnvelope>();
             Assert.That(received.SessionId, Is.EqualTo(71));
             Assert.That(received.Value.ClientSequence, Is.EqualTo(9));
             Assert.That(received.Value.Payload, Is.EqualTo(envelope.Value.Payload));
             var receipt = new RtInputReceipt { SessionId = 71, Value = new RuntimeInputReceipt(9, 10, RuntimeCommandRejectCode.None, new[] { new RuntimeInputStoreRevision(new NetStoreRef(_store.Id, _store.StoreGeneration), 55) }) };
-            using var receiptWriter = NetworkWriterPool.Get();
-            NetworkMessages.Pack(receipt, receiptWriter);
-            using var receiptReader = NetworkReaderPool.Get(receiptWriter.ToArraySegment());
-            Assert.That(NetworkMessages.UnpackId(receiptReader, out _), Is.True);
+            using var receiptWriter = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(receipt, receiptWriter);
+            var receiptReader = new RuntimeWireReader(receiptWriter.ToArraySegment());
+            Assert.That(RuntimeWireCodec.UnpackId(receiptReader, out _), Is.True);
             var restored = receiptReader.Read<RtInputReceipt>();
             Assert.That(restored.SessionId, Is.EqualTo(71));
             Assert.That(restored.Value.InputSequence, Is.EqualTo(9));
@@ -343,7 +344,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             incompatible.ServerCommandCatalogHash = "wrong-server";
             Assert.That(RuntimeSessionDescriptorValidator.Validate(descriptor, incompatible), Is.EqualTo(RuntimeProtocolRejectCode.CommandCatalogMismatch));
             var empty = RuntimeCommandSchemaRegistry.CreateEmptySealed();
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandSchema: empty, serverCommandSchema: _schema));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, commandSchema: empty, serverCommandSchema: _schema));
         }
 
         [Test]
@@ -443,7 +444,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void OrdinaryServerDispatchRejectsOldSessionWithoutConsumingCurrentSequence()
         {
             ConfigureTypedCatalogs();
-            using var registration = _typedCommands.Register<RuntimeInputProtocolTestCommand>((_, _) => RuntimeCommandRejectCode.None, (command, _) => command.Executor = () => _executed += command.Value, 64, new RuntimeCommandRatePolicy(10, 10));
+            using var registration = _typedCommands.Register<RuntimeInputProtocolTestCommand>((_, _) => RuntimeCommandRejectCode.None, (command, _) => command.Executor = () => _executed += command.Value, 64, new RuntimeCommandRatePolicy(100, 100));
             var receipts = new List<(ulong Session, RuntimeCommandResult Result)>();
             _server = new RuntimeProtocolServerCoordinator(TypedContext(true), new RuntimeProtocolServerOutput((_, manifest) => _session = manifest, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => Assert.Fail("Wire receipts must carry their session."), (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, sessionCommandResult: (_, session, result) => receipts.Add((session, result))));
             _server.AddConnection(1);
@@ -456,28 +457,43 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_executed, Is.EqualTo(3));
             Assert.That(receipts.Count, Is.EqualTo(2));
             Assert.That(receipts[1].Session, Is.EqualTo(_session.SessionId));
+
+            Assert.That(_server.ReceiveCommand(1, _session.SessionId, envelope, 0).Accepted, Is.True);
+            Assert.That(_executed, Is.EqualTo(3), "The matching retransmission returns the confirmed result without calling Model again.");
+            Assert.That(receipts[2], Is.EqualTo(receipts[1]));
+            var changed = _typedCommands.Encode(Command(4), _store.StoreGeneration, 1, StoreRealm.Server);
+            Assert.That(_server.ReceiveCommand(1, _session.SessionId, changed, 0).RejectCode, Is.EqualTo(RuntimeCommandRejectCode.InvalidSequence));
+            Assert.That(_executed, Is.EqualTo(3));
+
+            for (ulong sequence = 2; sequence <= RuntimeCommandReplayWindow.CAPACITY + 1; sequence++)
+            {
+                var subsequent = _typedCommands.Encode(Command(0), _store.StoreGeneration, sequence, StoreRealm.Server);
+                Assert.That(_server.ReceiveCommand(1, _session.SessionId, subsequent, 0).Accepted, Is.True);
+            }
+            Assert.That(_server.ReceiveCommand(1, _session.SessionId, envelope, 0).RejectCode, Is.EqualTo(RuntimeCommandRejectCode.InvalidSequence));
+            Assert.That(_executed, Is.EqualTo(3));
         }
 
         [Test]
         public void ReliableOrdinaryAndServerCommandWireCarrySessionIdentity()
         {
             var value = new RuntimeCommandEnvelope { ClientSequence = 3, CommandTypeId = 1, ExpectedStoreGeneration = _store.StoreGeneration, Payload = new byte[] { 1, 2 } };
-            using var writer = NetworkWriterPool.Get();
-            NetworkMessages.Pack(new RtCommandEnvelope { SessionId = 31, Value = value }, writer);
-            using var reader = NetworkReaderPool.Get(writer.ToArraySegment());
-            Assert.That(NetworkMessages.UnpackId(reader, out _), Is.True);
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(new RtCommandEnvelope { SessionId = 31, Value = value }, writer);
+            var reader = new RuntimeWireReader(writer.ToArraySegment());
+            Assert.That(RuntimeWireCodec.UnpackId(reader, out _), Is.True);
             Assert.That(reader.Read<RtCommandEnvelope>().SessionId, Is.EqualTo(31));
-            using var serverWriter = NetworkWriterPool.Get();
-            NetworkMessages.Pack(new RtServerCommandEnvelope { SessionId = 32, Value = value }, serverWriter);
-            using var serverReader = NetworkReaderPool.Get(serverWriter.ToArraySegment());
-            Assert.That(NetworkMessages.UnpackId(serverReader, out _), Is.True);
+            using var serverWriter = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(new RtServerCommandEnvelope { SessionId = 32, Value = value }, serverWriter);
+            var serverReader = new RuntimeWireReader(serverWriter.ToArraySegment());
+            Assert.That(RuntimeWireCodec.UnpackId(serverReader, out _), Is.True);
             var restored = serverReader.Read<RtServerCommandEnvelope>();
             Assert.That(restored.SessionId, Is.EqualTo(32));
             Assert.That(restored.Value.Payload, Is.EqualTo(value.Payload));
-            using var resultWriter = NetworkWriterPool.Get();
-            NetworkMessages.Pack(new RtCommandResult { SessionId = 33, ClientSequence = 3, RejectCode = RuntimeCommandRejectCode.ValidationFailed }, resultWriter);
-            using var resultReader = NetworkReaderPool.Get(resultWriter.ToArraySegment());
-            Assert.That(NetworkMessages.UnpackId(resultReader, out _), Is.True);
+            using var resultWriter = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(new RtCommandResult { SessionId = 33, ClientSequence = 3, RejectCode = RuntimeCommandRejectCode.ValidationFailed }, resultWriter);
+            var resultReader = new RuntimeWireReader(resultWriter.ToArraySegment());
+            Assert.That(RuntimeWireCodec.UnpackId(resultReader, out _), Is.True);
             Assert.That(resultReader.Read<RtCommandResult>().SessionId, Is.EqualTo(33));
         }
 
@@ -560,12 +576,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 encoderCalls++;
                 if (!typedOuter)
                     Reenter();
-                envelope = _typedCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
+                envelope = _clientCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
                 return true;
             };
             if (typedOuter)
                 codec.BeforeWrite = Reenter;
-            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _replica.World, _streams, life: _replica.CurrentLife, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
             _client = new RuntimeProtocolClientCoordinator(context, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, sent.Add), 2);
             MakeTypedClientReady();
             if (typedOuter)
@@ -591,10 +607,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var sent = new List<RuntimeCommandEnvelope>();
             RuntimeCommandEnvelopeEncoder encoder = (GameRuntimeCommand command, in RuntimeExecutionState _, ulong sequence, out RuntimeCommandEnvelope envelope) =>
             {
-                envelope = _typedCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
+                envelope = _clientCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
                 return true;
             };
-            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _replica.World, _streams, life: _replica.CurrentLife, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
             _client = new RuntimeProtocolClientCoordinator(context, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, sent.Add, commandFitsTransport: (ulong session, in RuntimeCommandEnvelope envelope) => RuntimeCommandTransportBudget.Fits(session, envelope, maxPackedBytes)), 2);
             MakeTypedClientReady();
             var authority = new RuntimeExecutionState(RuntimeExecutionPhase.ClientReplicaReady, RuntimeExecutionRole.ClientReplica, StoreRealm.Client, StoreRealm.Client, false, true);
@@ -620,10 +636,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var chained = 0UL;
             RuntimeCommandEnvelopeEncoder encoder = (GameRuntimeCommand command, in RuntimeExecutionState _, ulong sequence, out RuntimeCommandEnvelope envelope) =>
             {
-                envelope = _typedCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
+                envelope = _clientCommands.Encode(command, _store.StoreGeneration, sequence, StoreRealm.Client);
                 return true;
             };
-            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _replica.World, _streams, life: _replica.CurrentLife, commandsBus: bus, commandEncoder: encoder, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
             _client = new RuntimeProtocolClientCoordinator(context, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, envelope =>
             {
                 sent.Add(envelope);
@@ -655,7 +671,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void TickSessionRequiresInstalledCapabilitiesAndAuthoritativeCoordinator()
         {
             ConfigureTickCatalog(out _);
-            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema));
+            Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: _schema));
             Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolServerCoordinator(TickContext(true), new RuntimeProtocolServerOutput((_, _) => { }, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => 1024)));
             Assert.Throws<InvalidOperationException>(() => new RuntimeProtocolClientCoordinator(TickContext(false), new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => { }), 2));
         }
@@ -770,7 +786,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _schema.Register(new RuntimeTickInputProtocolTestCodec(), 1, new string('a', 64), 4);
             _schema.RegisterConsumption(new RuntimeInputConsumptionSchema(1, 1, new string('a', 64), Array.Empty<RuntimeInputFieldPath>(), new RuntimeInputUnitSchema(1, RuntimeInputConsumptionKind.Continuous, new RuntimeInputFieldPath(0))));
             _schema.Seal();
-            _tickInputs = new RuntimeTickInputServerCoordinator(_schema);
+            _tickInputs = new RuntimeTickInputServerCoordinator(_schema, life: _scope.Life);
             var key = new GameAssetKey("test", "runtime", "tick_actor", "1.0.0");
             _tickAsset = ScriptableObject.CreateInstance<GameAsset>();
             _tickAsset.ResetToDefault(key, Hash128.Compute("tick-actor-asset"));
@@ -790,7 +806,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _manifest = new RuntimeSessionManifestTemplate(descriptor, _catalog.ManifestEntries, _manifest.Stores);
         }
 
-        private RuntimeProtocolContext TickContext(bool authoritative) => authoritative ? new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema, tickInputs: _tickInputs) : new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema);
+        private RuntimeProtocolContext TickContext(bool authoritative) => authoritative ? new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputSchema: _schema, tickInputs: _tickInputs) : new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _replica.World, _streams, life: _replica.CurrentLife, inputSchema: _schema);
 
         private void CreateTickSession(List<RuntimeTickInputPacket> packets, bool peerSupportsTick)
         {
@@ -798,7 +814,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var expectation = _manifest.Descriptor;
             if (!peerSupportsTick)
                 expectation.SupportedFeatures = RuntimeProtocolFeatures.None;
-            var clientContext = new RuntimeProtocolContext(new RuntimeSessionClientExpectation(expectation, _manifest.Assets, new[] { _store.Id.ToString() }), _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema);
+            var clientContext = new RuntimeProtocolContext(new RuntimeSessionClientExpectation(expectation, _manifest.Assets, new[] { _store.Id.ToString() }), _catalog, _assets, _templates, _patches, _policies, _replica.World, _streams, life: _replica.CurrentLife, inputSchema: _schema);
             _client = new RuntimeProtocolClientCoordinator(clientContext, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, ack => _server.ReceiveAck(1, ack), _ => { }, _ => { }, tickInput: packets.Add, tickInputFitsTransport: _ => true, tickInputRetired: (binding, reason) => _server.ReceiveTickInputRetired(1, binding, reason)), 2);
             _server.AddConnection(1);
             Assert.That(_server.ReceiveHello(1, expectation, 11).Accepted, Is.True);
@@ -810,8 +826,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private void ConfigureTypedCatalogs()
         {
-            _typedCommands = new RuntimeTypedCommandCoordinator(_schema);
-            _serverCommands = new RuntimeServerCommandCoordinator(_schema);
+            _typedCommands = new RuntimeTypedCommandCoordinator(_schema, life: _scope.Life);
+            _clientCommands = new RuntimeTypedCommandCoordinator(_schema, life: _replica.CurrentLife);
+            _serverCommands = new RuntimeServerCommandCoordinator(_schema, life: _replica.CurrentLife);
             var descriptor = _manifest.Descriptor;
             descriptor.InputCatalogHash = null;
             descriptor.CommandCatalogHash = _schema.CatalogHash;
@@ -821,7 +838,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private RuntimeProtocolContext TypedContext(bool server)
         {
-            return server ? new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, typedCommands: _typedCommands, commandSchema: _schema, serverCommandSchema: _schema) : new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
+            return server ? new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, typedCommands: _typedCommands, commandSchema: _schema, serverCommandSchema: _schema) : new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _replica.World, _streams, life: _replica.CurrentLife, commandSchema: _schema, serverCommands: _serverCommands, serverCommandSchema: _schema);
         }
 
         private void MakeTypedClientReady()
@@ -845,7 +862,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private void CreateClient()
         {
-            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputSchema: _schema);
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(_manifest), _catalog, _assets, _templates, _patches, _policies, _replica.World, _streams, life: _replica.CurrentLife, inputSchema: _schema);
             _client = new RuntimeProtocolClientCoordinator(context, new RuntimeProtocolClientOutput((_, _) => { }, _ => { }, (_, _) => { }, _ => { }, _ => { }, _ => { }, input: (session, envelope) => _sentInputs.Add((session, envelope))), 2);
         }
 
@@ -853,7 +870,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             _client.BeginHandshake();
             Assert.That(_client.ReceiveManifest(7, _manifest.Descriptor, _manifest.Assets, _manifest.Stores).Accepted, Is.True);
-            var projection = new RuntimeServerStoreProjection(new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputs: _inputs, inputSchema: _schema));
+            var projection = new RuntimeServerStoreProjection(new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputs: _inputs, inputSchema: _schema));
             var baseline = projection.BuildBaseline(_store, 1, 1, new RuntimeConnectionStoreShadow(), out _);
             var payload = new RuntimeStoreBaselineCodec(_patches).Encode(baseline);
             foreach (var chunk in RuntimeBaselineChunker.Split(7, baseline.Store, 1, 1, baseline.StoreRevision, payload))
@@ -865,7 +882,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private void CreateServer()
         {
-            var context = new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _world, _streams, inputs: _inputs, inputSchema: _schema);
+            var context = new RuntimeProtocolContext(_manifest, _catalog, _assets, _templates, _patches, _policies, _scope.World, _streams, life: _scope.Life, inputs: _inputs, inputSchema: _schema);
             _server = new RuntimeProtocolServerCoordinator(context, new RuntimeProtocolServerOutput((_, manifest) => _session = manifest, (_, _, _) => { }, (_, _) => { }, (_, _) => { }, (_, _) => { }, (in RuntimeReliableDeltaTransportEnvelope _) => true, (in RuntimeBaselineChunk _) => RuntimeProtocol.BASELINE_CHUNK_BYTES, inputReceipt: (_, session, receipt) => _receipts.Add((session, receipt))));
         }
 

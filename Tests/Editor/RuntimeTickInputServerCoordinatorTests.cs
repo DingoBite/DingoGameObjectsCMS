@@ -1,9 +1,9 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -12,6 +12,7 @@ using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Entities;
 using UnityEngine;
@@ -33,8 +34,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
     public class RuntimeTickInputServerCoordinatorTests
     {
-        private World _world;
-        private GameObject _coroutineParent;
+        private RuntimeSessionTestScope _scope;
         private IDisposable _registryScope;
         private RuntimeStore _first, _second;
         private RuntimeCommandSchemaRegistry _schema;
@@ -53,21 +53,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             _executed.Clear(); _contexts.Clear(); _pending.Clear(); _acks.Clear(); _receipts.Clear(); _facts.Clear(); _retirements.Clear();
             _serverTick = 106;
-            RuntimeStores.ResetState();
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _coroutineParent = new GameObject(nameof(RuntimeTickInputServerCoordinatorTests));
-                _coroutineParent.AddComponent<CoroutineParent>();
-            }
             _registryScope = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(1, typeof(RuntimeInputCoordinatorTestState)) }, ReservedIds = new List<int>() });
-            _world = new World(nameof(RuntimeTickInputServerCoordinatorTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _first = RuntimeStores.GetOrAddRuntimeStore("tick-server-first");
-            _second = RuntimeStores.GetOrAddRuntimeStore("tick-server-second");
+            _scope = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, preserveInstalledRuntimeTypes: true);
+            _first = _scope.Session.Stores.GetOrAddRuntimeStore("tick-server-first");
+            _second = _scope.Session.Stores.GetOrAddRuntimeStore("tick-server-second");
             Initialize(_first); Initialize(_second);
             _schema = RuntimeInputConsumptionFixtureGenerated.CreateRegistry();
-            _server = new RuntimeTickInputServerCoordinator(_schema);
+            _server = new RuntimeTickInputServerCoordinator(_schema, life: _scope.Life);
             _server.UnitFinalized += (_, fact) => _facts.Add(fact);
             _server.BindingRetired += (_, reason) => _retirements.Add(reason);
         }
@@ -78,13 +70,19 @@ namespace DingoGameObjectsCMS.Tests.Editor
             try
             {
                 _server?.Dispose();
-                RuntimeStores.ResetState();
-                if (_world != null && _world.IsCreated)
-                    _world.Dispose();
-                if (_coroutineParent != null)
-                    UnityEngine.Object.DestroyImmediate(_coroutineParent);
             }
-            finally { _registryScope?.Dispose(); _coroutineParent = null; }
+            finally
+            {
+                try
+                {
+                    _scope?.Dispose();
+                }
+                finally
+                {
+                    _registryScope?.Dispose();
+                    _registryScope = null;
+                }
+            }
         }
 
         [Test]
@@ -588,7 +586,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _schema.Register(new RuntimeInputConsumptionFixtureGenerated_CommandCodec_1(), original.CommandVersion, original.CommandLayoutHash);
             _schema.RegisterConsumption(new RuntimeInputConsumptionSchema(original.TypeId, original.CommandVersion, original.CommandLayoutHash, original.SharedFields.ToArray(), new RuntimeInputUnitSchema(30, ordered.Kind, ordered.Fields.ToArray()), new RuntimeInputUnitSchema(10, continuous.Kind, continuous.Fields.ToArray())));
             _schema.Seal();
-            _server = new RuntimeTickInputServerCoordinator(_schema);
+            _server = new RuntimeTickInputServerCoordinator(_schema, life: _scope.Life);
             using var registration = Register();
             var group = unchecked((uint)suppliedGroup);
             var result = Receive(Packet(1, 1, 1, 1, group, 0, 17, requiredFrontier: group == 30 ? 1UL : 0UL));
@@ -617,7 +615,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _schema.Register(codec, source.CommandVersion, source.CommandLayoutHash);
             _schema.RegisterConsumption(source);
             _schema.Seal();
-            _server = new RuntimeTickInputServerCoordinator(_schema);
+            _server = new RuntimeTickInputServerCoordinator(_schema, life: _scope.Life);
             var validations = 0;
             var assignments = 0;
             var bindings = 0;
@@ -764,7 +762,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void JournalFreshnessRejectsForeignRegistrationButAnUnauthorizedPacketDoesNotConsumeIt()
         {
             using var registration = Register();
-            using var foreign = new RuntimeTickInputServerCoordinator(_schema);
+            using var foreign = new RuntimeTickInputServerCoordinator(_schema, life: _scope.Life);
             using var other = foreign.Register<RuntimeInputConsumptionTestCommand>(Binding(), 37, (component, context, completion) => component.Executor = () => { }, Accept, unit => new RuntimeTickInputServerAssignment(unit.Unit, 7, 8, 9, 106), new RuntimeTickInputServerPolicy(64, 64, 1024 * 1024, 256, 5), new RuntimeCommandRatePolicy(10000, 10000), () => true);
             Assert.That(_server.CanAttachConsumptionJournal(other), Is.False);
             Assert.That(_server.Receive(Packet(1, 1, 1, 1, 1, 0, 1), Authority(38), 0, _acks.Add, _receipts.Add, () => true), Is.EqualTo(RuntimeTickInputReceiveResult.InvalidAuthority));

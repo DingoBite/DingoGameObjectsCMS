@@ -1,25 +1,28 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using DingoUnityExtensions;
 using NUnit.Framework;
-using Unity.Entities;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using UnityEngine.TestTools;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeInputCoordinatorTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public int Value;
@@ -29,6 +32,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeInputCoordinatorTestState : GameRuntimeComponent, IStoreDataDirty
     {
         public int Value;
@@ -48,8 +52,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
     public class RuntimeInputCoordinatorTests
     {
-        private World _world;
-        private GameObject _ownedCoroutineParent;
+        private RuntimeSessionTestScope _session;
+        private RuntimeStoreRegistry Stores => _session.Session.Stores;
         private IDisposable _registryScope;
         private RuntimeStore _first;
         private RuntimeStore _second;
@@ -67,24 +71,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _contexts.Clear();
             _pending.Clear();
             _receipts.Clear();
-            RuntimeStores.ResetState();
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _ownedCoroutineParent = new GameObject(nameof(RuntimeInputCoordinatorTests));
-                _ownedCoroutineParent.AddComponent<CoroutineParent>();
-            }
             _registryScope = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(1, typeof(RuntimeInputCoordinatorTestState)) }, ReservedIds = new List<int>() });
-            _world = new World(nameof(RuntimeInputCoordinatorTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _first = RuntimeStores.GetOrAddRuntimeStore("input-coordinator-first");
-            _second = RuntimeStores.GetOrAddRuntimeStore("input-coordinator-second");
+            _session = new RuntimeSessionTestScope(preserveInstalledRuntimeTypes: true);
+            _first = Stores.GetOrAddRuntimeStore("input-coordinator-first");
+            _second = Stores.GetOrAddRuntimeStore("input-coordinator-second");
             Initialize(_first);
             Initialize(_second);
             _schema = new RuntimeCommandSchemaRegistry();
             _schema.Register(new RuntimeInputCoordinatorTestCodec(), 1, new string('a', 64));
             _schema.Seal();
-            _inputs = new RuntimeInputCoordinator(_schema);
+            _inputs = new RuntimeInputCoordinator(_schema, _session.Life);
         }
 
         [TearDown]
@@ -93,17 +89,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
             try
             {
                 _inputs?.Dispose();
-                RuntimeStores.ResetState();
-                if (_world != null && _world.IsCreated)
-                    _world.Dispose();
-                if (_ownedCoroutineParent != null)
-                    UnityEngine.Object.DestroyImmediate(_ownedCoroutineParent);
             }
             finally
             {
-                _registryScope?.Dispose();
-                _registryScope = null;
-                _ownedCoroutineParent = null;
+                try
+                {
+                    _session?.Dispose();
+                }
+                finally
+                {
+                    _registryScope?.Dispose();
+                }
             }
         }
 
@@ -114,7 +110,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _schema = new RuntimeCommandSchemaRegistry();
             _schema.Register(new RuntimeInputCoordinatorTestCodec(), 1, new string('a', 64), 4);
             _schema.Seal();
-            _inputs = new RuntimeInputCoordinator(_schema);
+            _inputs = new RuntimeInputCoordinator(_schema, _session.Life);
             using var registration = _inputs.Register<RuntimeInputCoordinatorTestCommand>((command, _, _) => command.Executor = () => _executed.Add(command.Value), (in RuntimeInputCoordinatorTestCommand _, in RuntimeCommandAuthority _) => RuntimeCommandRejectCode.None, new RuntimeCommandRatePolicy(100, 100));
             var oversized = Envelope(1, Command(1));
             oversized.Payload = new byte[5];
@@ -402,8 +398,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Receive(1, 1);
             var oldStore = _first;
             _pending[0].Processed(oldStore);
-            Assert.That(RuntimeStores.RemoveRuntimeStore(oldStore.Id, oldStore.StoreGeneration, StoreRealm.Server), Is.True);
-            _first = RuntimeStores.GetOrAddRuntimeStore(oldStore.Id);
+            Assert.That(Stores.RemoveRuntimeStore(oldStore.Id, oldStore.StoreGeneration, StoreRealm.Server), Is.True);
+            _first = Stores.GetOrAddRuntimeStore(oldStore.Id);
             Initialize(_first);
             Assert.That(_first.StoreGeneration, Is.Not.EqualTo(oldStore.StoreGeneration));
             _inputs.FlushCompletions();
@@ -431,8 +427,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_pending[1].State, Is.EqualTo(RuntimeInputCompletionState.Committed));
             Assert.That(_receipts, Is.Empty);
             var previous = _second;
-            Assert.That(RuntimeStores.RemoveRuntimeStore(previous.Id, previous.StoreGeneration, StoreRealm.Server), Is.True);
-            _second = RuntimeStores.GetOrAddRuntimeStore(previous.Id);
+            Assert.That(Stores.RemoveRuntimeStore(previous.Id, previous.StoreGeneration, StoreRealm.Server), Is.True);
+            _second = Stores.GetOrAddRuntimeStore(previous.Id);
             Initialize(_second);
             _pending[0].Reject(RuntimeCommandRejectCode.ValidationFailed);
             _inputs.FlushCompletions();
@@ -580,7 +576,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private RuntimeCommandEnvelope Envelope(ulong sequence, GameRuntimeCommand command, uint generation = 0)
         {
-            var payload = _schema.Encode(command, RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Server), out var type);
+            var payload = _schema.Encode(command, RuntimeNetworkPatchCodecContext.ForLife(_session.Life, StoreRealm.Server), out var type);
             return new RuntimeCommandEnvelope { CommandTypeId = type, ClientSequence = sequence, ExpectedStoreGeneration = generation == 0 ? _first.StoreGeneration : generation, Payload = payload };
         }
 

@@ -528,6 +528,11 @@ namespace DingoGameObjectsCMS.Editor
             WriteValueLayout(writer, valueType);
         }
 
+        public static void WriteCanonicalValueLayout(CanonicalPatchBinaryWriter writer, RuntimePatchGeneratedTypeDescriptor valueType)
+        {
+            WriteValueLayout(writer, valueType);
+        }
+
         private static void WriteValueLayout(CanonicalPatchBinaryWriter writer, RuntimePatchGeneratedTypeDescriptor valueType)
         {
             writer.WriteInt32((int)valueType.Kind);

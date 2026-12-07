@@ -31,7 +31,6 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         private RuntimeTemporalHandleIndex _componentIndex;
         private RuntimeTemporalHandleIndex _objectIndex;
         private ulong[] _validationStoreVersions;
-        private ulong _validationMembershipVersion;
         private ulong _validationRegistryVersion;
         private bool _validationCached;
         private ulong _validationScanCount;
@@ -631,10 +630,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
         {
             if (_disposed || !Registration.ValidateState(this))
                 return RuntimeTemporalHistoryResult.StaleOwner;
-            var membershipVersion = GameRuntimeObject.TemporalMembershipVersion;
             var registryVersion = RuntimeComponentTypeRegistry.InitializationVersion;
-            var cacheable = GameRuntimeObject.CanCacheTemporalMembership;
-            var cacheHit = _validationCached && _validationMembershipVersion == membershipVersion && _validationRegistryVersion == registryVersion;
+            var cacheable = true;
+            var cacheHit = _validationCached && _validationRegistryVersion == registryVersion;
             for (var i = 0; i < _stores.Length; i++)
             {
                 var ownership = _stores[i].Ownership;
@@ -654,6 +652,9 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
             {
                 if (!binding.IsCurrent)
                     return RuntimeTemporalHistoryResult.StaleBinding;
+                // A Store-indexed object can temporarily lack a runtime link for reporting component edits.
+                if (binding.RuntimeObject is { } value && !ReferenceEquals(value.LinkedStore, binding.Selection.Store))
+                    cacheable = false;
             }
             foreach (var binding in _objects)
             {
@@ -666,7 +667,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 if (_writeVersions != null && _writeVersions[i] != binding.Selection.Ownership.GetWriteVersion(binding.Handle.ObjectId, binding.Handle.ComponentTypeId))
                     return RuntimeTemporalHistoryResult.StaleBinding;
             }
-            if (cacheable && membershipVersion == GameRuntimeObject.TemporalMembershipVersion && registryVersion == RuntimeComponentTypeRegistry.InitializationVersion)
+            if (cacheable && registryVersion == RuntimeComponentTypeRegistry.InitializationVersion)
             {
                 for (var i = 0; i < _stores.Length; i++)
                 {
@@ -676,7 +677,6 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Temporal
                 }
                 if (cacheable)
                 {
-                    _validationMembershipVersion = membershipVersion;
                     _validationRegistryVersion = registryVersion;
                     _validationCached = true;
                 }

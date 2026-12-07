@@ -14,7 +14,7 @@ namespace DingoGameObjectsCMS.AssetLibrary
 {
     public sealed class GameAssetLibraryManifest
     {
-        private const string BASE_MOD = "base";
+        internal const string BASE_MOD = "base";
         private const string MANIFEST_FILE_NAME = ModManifest.FILE_NAME;
 
         private static readonly GameAssetLibraryManifest Instance = new();
@@ -28,13 +28,14 @@ namespace DingoGameObjectsCMS.AssetLibrary
         private readonly List<ModPackage> _immutablePackages = new();
 
         private bool _runtimeCacheBuilt;
-        private string _sessionBasePackageRootOverride;
-        private string _sessionAssetsRootOverride;
+        private readonly HashSet<string> _warnedFormerContentTypeNames = new(StringComparer.Ordinal);
+        private readonly string _basePackageRoot;
+        private readonly string _assetsRoot;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetOnSubsystemRegistration()
+        private GameAssetLibraryManifest(string basePackageRoot = null, string assetsRoot = null)
         {
-            Instance.ResetSessionConfiguration();
+            _basePackageRoot = basePackageRoot;
+            _assetsRoot = assetsRoot;
         }
 
         public static GameAssetLibraryManifest GetNoCheck()
@@ -46,53 +47,6 @@ namespace DingoGameObjectsCMS.AssetLibrary
         {
             Instance.EnsureRuntimeCacheSync();
         }
-
-        public static void ConfigureSessionBasePackage(string modRootAbs)
-        {
-            if (string.IsNullOrWhiteSpace(modRootAbs))
-            {
-                throw new ArgumentException("A session base package root is required.", nameof(modRootAbs));
-            }
-
-            Instance.SetSessionBasePackageRoot(Path.GetFullPath(modRootAbs));
-        }
-
-        public static void UseDefaultSessionBasePackage()
-        {
-            Instance.SetSessionBasePackageRoot(null);
-        }
-
-        public static string GetSessionBasePackageRoot()
-        {
-            return Instance.TakeSessionBasePackageRoot();
-        }
-
-        public static bool HasConfiguredSessionBasePackage => Instance.HasSessionBasePackageRoot();
-
-        public static void ConfigureSessionAssetsRoot(string assetsRootAbs)
-        {
-            if (string.IsNullOrWhiteSpace(assetsRootAbs))
-            {
-                throw new ArgumentException(
-                    "A session GameAsset package root is required.",
-                    nameof(assetsRootAbs));
-            }
-
-            Instance.SetSessionAssetsRoot(Path.GetFullPath(assetsRootAbs));
-        }
-
-        public static void UseDefaultSessionAssetsRoot()
-        {
-            Instance.SetSessionAssetsRoot(null);
-        }
-
-        public static string GetSessionAssetsRootPath()
-        {
-            return Instance.TakeSessionAssetsRootPath();
-        }
-
-        public static bool HasConfiguredSessionAssetsRoot =>
-            Instance.HasSessionAssetsRoot();
 
         public static void ClearRuntimeCaches(bool clearExternalPackages = true, bool unloadUnusedAssets = false)
         {
@@ -157,12 +111,59 @@ namespace DingoGameObjectsCMS.AssetLibrary
             return Instance.CollectImmutableModPackagesInternal();
         }
 
+        public static GameAssetInstalledRevision CaptureInstalledRevision(string basePackageRoot, string assetsRoot) =>
+            CaptureInstalledRevision(basePackageRoot, assetsRoot, null);
+
+        internal static GameAssetInstalledRevision CaptureInstalledRevision(string basePackageRoot, string assetsRoot, GameAssetPackageProvisioningResult? installation)
+        {
+            if (string.IsNullOrWhiteSpace(basePackageRoot))
+                throw new ArgumentException("A session base package root is required.", nameof(basePackageRoot));
+            if (string.IsNullOrWhiteSpace(assetsRoot))
+                throw new ArgumentException("A session assets root is required.", nameof(assetsRoot));
+
+            var baseRoot = Path.GetFullPath(basePackageRoot);
+            var manifestPath = Path.Combine(baseRoot, MANIFEST_FILE_NAME);
+            if (!File.Exists(manifestPath))
+                throw new FileNotFoundException($"No manifest in the requested base GameAsset package at '{baseRoot}'.", manifestPath);
+
+            var manifest = new GameAssetLibraryManifest(baseRoot, Path.GetFullPath(assetsRoot));
+            var revisions = new List<GameAssetModuleContentSnapshot>();
+            var copiedFiles = 0;
+            long copiedBytes = 0;
+            try
+            {
+                foreach (var mount in manifest.BuildModRootSnapshot())
+                {
+                    if (!File.Exists(Path.Combine(mount.ModRootAbs, MANIFEST_FILE_NAME)))
+                        continue;
+                    using var captured = GameAssetPackageProvisioner.CaptureRuntimeRevision(mount.ModRootAbs, mount.Mod, out var files, out var bytes);
+                    revisions.Add(captured.PrepareDocuments());
+                    copiedFiles += files;
+                    copiedBytes += bytes;
+                }
+
+                if (revisions.Count == 0 || !string.Equals(revisions[0].ModuleId, BASE_MOD, StringComparison.Ordinal))
+                    throw new InvalidDataException($"The requested base GameAsset package at '{baseRoot}' was not mounted.");
+                if (installation.HasValue && !string.Equals(installation.Value.ContentHash, revisions[0].ContentHash, StringComparison.Ordinal))
+                    throw new InvalidDataException($"The installed GameAsset base at '{baseRoot}' changed before its revision could be captured.");
+                return new GameAssetInstalledRevision(baseRoot, installation, revisions.ToArray(), copiedFiles, copiedBytes);
+            }
+            catch
+            {
+                foreach (var revision in revisions)
+                {
+                    revision.Dispose();
+                }
+                throw;
+            }
+        }
+
         // Bind only this owner's selected packages. This never mutates the global manifest.
         public static void BindSelectedPackageResolvers(IReadOnlyList<ModPackage> packages)
         {
             if (packages == null)
                 throw new ArgumentNullException(nameof(packages));
-            BindMountedDocumentResolvers(new List<ModPackage>(packages));
+            BindMountedDocumentResolvers(packages, new HashSet<string>(StringComparer.Ordinal));
         }
 
         public void RebuildRuntimeCache()
@@ -322,10 +323,9 @@ namespace DingoGameObjectsCMS.AssetLibrary
                     immutableByGuid);
             }
 
-            BindMountedDocumentResolvers(packages);
-
             lock (_cacheLock)
             {
+                BindMountedDocumentResolvers(packages, _warnedFormerContentTypeNames);
                 _packages.Clear();
                 _packages.AddRange(packages);
                 _byKey.Clear();
@@ -360,105 +360,19 @@ namespace DingoGameObjectsCMS.AssetLibrary
             }
         }
 
-        private void ResetSessionConfiguration()
-        {
-            lock (_cacheLock)
-            {
-                _sessionBasePackageRootOverride = null;
-                _sessionAssetsRootOverride = null;
-            }
-            ClearRuntimeCache();
-        }
-
-        private void SetSessionBasePackageRoot(string modRootAbs)
-        {
-            lock (_cacheLock)
-            {
-                if (string.Equals(_sessionBasePackageRootOverride, modRootAbs, StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-                _sessionBasePackageRootOverride = modRootAbs;
-            }
-            ClearRuntimeCache();
-        }
-
-        private string TakeSessionBasePackageRoot()
-        {
-            lock (_cacheLock)
-            {
-                if (!string.IsNullOrWhiteSpace(_sessionBasePackageRootOverride))
-                {
-                    return _sessionBasePackageRootOverride;
-                }
-            }
-
-            return Path.Combine(
-                TakeSessionAssetsRootPath(),
-                BASE_MOD);
-        }
-
-        private bool HasSessionBasePackageRoot()
-        {
-            lock (_cacheLock)
-            {
-                return !string.IsNullOrWhiteSpace(_sessionBasePackageRootOverride);
-            }
-        }
-
-        private void SetSessionAssetsRoot(string assetsRootAbs)
-        {
-            lock (_cacheLock)
-            {
-                if (string.Equals(
-                        _sessionAssetsRootOverride,
-                        assetsRootAbs,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-                _sessionAssetsRootOverride = assetsRootAbs;
-            }
-            ClearRuntimeCache();
-        }
-
-        private string TakeSessionAssetsRootPath()
-        {
-            lock (_cacheLock)
-            {
-                if (!string.IsNullOrWhiteSpace(_sessionAssetsRootOverride))
-                {
-                    return _sessionAssetsRootOverride;
-                }
-            }
-
-            return GameAssetModPathPolicy.GetAssetsRootPath();
-        }
-
-        private bool HasSessionAssetsRoot()
-        {
-            lock (_cacheLock)
-            {
-                return !string.IsNullOrWhiteSpace(_sessionAssetsRootOverride);
-            }
-        }
+        private string TakeSessionAssetsRootPath() => _assetsRoot ?? GameAssetModPathPolicy.GetAssetsRootPath();
 
         private List<MountInfo> BuildModRootSnapshot()
         {
             var result = new List<MountInfo>();
             var order = 0;
-            string sessionBasePackageRootOverride;
-            lock (_cacheLock)
-            {
-                sessionBasePackageRootOverride = _sessionBasePackageRootOverride;
-            }
 
             var assetsRoot = TakeSessionAssetsRootPath();
             Directory.CreateDirectory(assetsRoot);
 
             var baseRoot = !string.IsNullOrWhiteSpace(
-                    sessionBasePackageRootOverride)
-                ? sessionBasePackageRootOverride
+                    _basePackageRoot)
+                ? _basePackageRoot
                 : Path.Combine(assetsRoot, BASE_MOD);
             result.Add(new MountInfo(
                 baseRoot,
@@ -490,13 +404,17 @@ namespace DingoGameObjectsCMS.AssetLibrary
             return result;
         }
 
-        private static void BindMountedDocumentResolvers(List<ModPackage> packages)
+        private static void BindMountedDocumentResolvers(
+            IReadOnlyList<ModPackage> packages,
+            HashSet<string> warnedFormerContentTypeNames)
         {
             var mounted = packages.ToArray();
             for (var index = 0; index < mounted.Length; index++)
             {
                 var owner = mounted[index];
-                owner.BindMountedDocumentResolver(key => ResolveMountedDocument(mounted, owner, key));
+                owner.BindMountedDocumentResolver(
+                    key => ResolveMountedDocument(mounted, owner, key),
+                    warnedFormerContentTypeNames);
             }
         }
 
@@ -509,7 +427,7 @@ namespace DingoGameObjectsCMS.AssetLibrary
 
             for (var index = 0; index < packages.Length; index++)
             {
-                if (packages[index].TryGetDocument(key, out var document))
+                if (packages[index].TryGetTypedDocument(key, out var document))
                     return document;
             }
 

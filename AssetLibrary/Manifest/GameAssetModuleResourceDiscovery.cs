@@ -90,8 +90,11 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                         $"Module manifest asset '{assetResource}' is not classified as a GameAsset.");
                 }
 
-                if (!package.TryGetComposedDocument(entry.Key, out var document))
+                if (!package.TryGetComposedDocument(entry.Key, out var document, out var skippedUnknownType))
                 {
+                    if (skippedUnknownType)
+                        continue;
+
                     throw new InvalidDataException(
                         $"Module GameAsset '{assetResource}' cannot be composed.");
                 }

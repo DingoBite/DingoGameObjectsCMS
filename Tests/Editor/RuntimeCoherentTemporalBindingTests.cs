@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -11,6 +11,7 @@ using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Entities;
 using Unity.Mathematics;
@@ -38,8 +39,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeTemporalObjectHandle _firstObject, _secondObject;
         private readonly RuntimeCoherentStreamIdentity _stream = new(11, 12, 13, 14);
         private Func<RuntimeCoherentSampleFrame, RuntimeTemporalObjectHandle, RuntimeTemporalCapturedObject?> _resolve;
-        private World _world;
-        private GameObject _coroutineParent;
+        private RuntimeSessionTestScope _scope;
 
         [SetUp]
         public void SetUp()
@@ -49,17 +49,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _profile = new RuntimeCoherentSampleProfile("test/temporal-binding", 1, _codecs.SchemaHash, "cms/canonical", 1, Hash(), 1);
             _budget = new RuntimeTemporalHistoryBudget(64_000_000, 256);
             _lifecycle = new RuntimeTemporalStructureOwnerProbe();
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _coroutineParent = new GameObject(nameof(RuntimeCoherentTemporalBindingTests));
-                _coroutineParent.AddComponent<CoroutineParent>();
-            }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeCoherentTemporalBindingTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _firstStore = RuntimeStores.GetOrAddRuntimeStore("ingest-first");
-            _secondStore = RuntimeStores.GetOrAddRuntimeStore("ingest-second");
+            _scope = new RuntimeSessionTestScope(preserveInstalledRuntimeTypes: true);
+            _firstStore = _scope.Session.Stores.GetOrAddRuntimeStore("ingest-first");
+            _secondStore = _scope.Session.Stores.GetOrAddRuntimeStore("ingest-second");
             _first = Create(_firstStore, 1);
             _second = Create(_secondStore, 2);
             _history = Own(new RuntimeTemporalHistory(_codecs, _budget, 8, 16, new RuntimeTemporalStoreSelection(_firstStore, typeof(RuntimeInputConsumptionAtomTestCommand)), new RuntimeTemporalStoreSelection(_secondStore, typeof(RuntimeInputConsumptionAtomTestCommand))));
@@ -85,11 +77,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _owned[i].Dispose();
             }
             _owned.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            if (_coroutineParent != null)
-                Object.DestroyImmediate(_coroutineParent);
+            _scope?.Dispose();
             Assert.That(_budget.RetainedBytes, Is.Zero);
             Assert.That(_budget.ActiveReadLeases, Is.Zero);
             Assert.That(_lifecycle.ActiveLeases, Is.Zero);

@@ -226,6 +226,10 @@ reliable ordered journal.
 
 ## Checkpoints
 
+The composition root assigns one RuntimeSessionContext to each World. CMS ECS
+systems resolve stores from that World. Record the originating life when a
+checkpoint is staged and validate it before publishing the completed group.
+
 A project explicitly requests a checkpoint. DingoGameObjectsCMS does not impose
 a checkpoint interval or a mandatory state-root schema.
 
@@ -234,8 +238,8 @@ completed-tick barrier:
 
 1. Verify the `ExternalTickBarrier` and completed tick.
 2. Complete the relevant DOTS jobs.
-3. Bring the selected immutable Factory RuntimeStores to quiescence without
-   cloning, replacing, or publishing them.
+3. Bring the selected immutable Factory Stores from the owning session to
+   quiescence without cloning, replacing, or publishing them.
 4. Capture their ordinary RuntimeStore baseline section.
 5. Capture generated fixed-order DOTS entity rows into bounded pages and
    validate that the journal cursor did not move.
@@ -251,8 +255,8 @@ unchanged. There is no Snapshot GRO mirror and no
 immutable factory stores are not republished merely to checkpoint their ECS
 products.
 
-A checkpoint group that contains RuntimeStores registers one
-`RuntimeStoresReplayCheckpointParticipant` with the exact same store scope and
+A checkpoint group with Store data registers one
+`RuntimeStoresReplayCheckpointParticipant` with the exact session Store scope and
 the generated DOTS-state participant for its ECS products. The RuntimeStore
 section recreates persistent factories; the generated section then resolves
 `store + factory + product` addresses, prevalidates the fixed-order rows, and

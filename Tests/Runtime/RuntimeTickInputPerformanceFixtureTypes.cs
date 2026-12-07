@@ -8,6 +8,7 @@ using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 
 // Full names stay stable for the existing generated schema and Editor correctness fixtures.
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -32,6 +33,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp")]
     public class RuntimeInputConsumptionTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public int Actor;
@@ -43,6 +45,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp")]
     public class RuntimeInputConsumptionAtomTestCommand : GameRuntimeComponent, ICommandLogic
     {
         public Vector2Int Cell;

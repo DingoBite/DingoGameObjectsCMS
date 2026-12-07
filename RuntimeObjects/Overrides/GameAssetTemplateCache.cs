@@ -180,7 +180,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
                 || resolvedAsset is not GameAsset gameAsset)
                 throw new InvalidOperationException($"Asset lock entry '{request.RequestedKey}' cannot be resolved exactly.");
 
-            var blueprint = GetOrCreate(request, gameAsset);
+            var blueprint = GetOrCreate(assetLock.IsAliasFor(request.RequestedKey, entry.ResolvedKey) ? new GameAssetReference(entry.ResolvedKey) : request, gameAsset);
             if (!string.Equals(blueprint.Asset.MaterializedContentHash, entry.MaterializedContentHash, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(

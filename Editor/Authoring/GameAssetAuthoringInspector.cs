@@ -10,6 +10,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
     [CustomEditor(typeof(GameAssetAuthoring))]
     public class GameAssetAuthoringInspector : UnityEditor.Editor
     {
+        private readonly EntityInspectorGUI _entity = new();
         private GameAsset _preview;
         private bool _showPreview;
         private bool _needsRefresh = true;
@@ -32,21 +33,53 @@ namespace DingoGameObjectsCMS.Editor.Authoring
         public override void OnInspectorGUI()
         {
             var authoring = (GameAssetAuthoring)target;
+            if (Application.IsPlaying(authoring.gameObject))
+            {
+                _entity.DrawForScene(authoring.gameObject, authoringRoot: true);
+                return;
+            }
+            _entity.DrawAuthoringToolbar(authoring, () => DrawBindingActions(authoring));
+            DrawAuthoring(authoring);
+        }
+
+        public override bool RequiresConstantRepaint() => target is GameAssetAuthoring authoring && Application.IsPlaying(authoring.gameObject);
+
+        private void DrawBindingActions(GameAssetAuthoring authoring)
+        {
+            using (new EditorGUI.DisabledScope(!GameAssetAuthoringEditorUtility.IsDefinitionAuthoring(authoring)))
+            {
+                if (GUILayout.Button(new GUIContent("S", "Find sources with a single matching component in this prefab"), EditorStyles.toolbarButton, GUILayout.Width(23f)) &&
+                    GameAssetAuthoringEditorUtility.FillSources(authoring))
+                    InvalidatePreview();
+                if (GUILayout.Button(new GUIContent("C", "Assign the first compatible converter to each selected source with an empty converter"), EditorStyles.toolbarButton, GUILayout.Width(23f)) &&
+                    GameAssetAuthoringEditorUtility.FillConverters(authoring))
+                    InvalidatePreview();
+            }
+        }
+
+        private void DrawAuthoring(GameAssetAuthoring authoring)
+        {
             RefreshPreview(authoring);
             serializedObject.Update();
-            using (new EditorGUI.DisabledScope(true))
+            if (InspectorHiddenFields.Show)
             {
-                EditorGUILayout.ObjectField("Script", MonoScript.FromMonoBehaviour(authoring), typeof(MonoScript), false);
-                if (_hasDefinition)
+                using (new EditorGUI.DisabledScope(true))
                 {
-                    EditorGUILayout.TextField("Prefab GUID", _guid);
-                    EditorGUILayout.ObjectField("Source definition", _definition.gameObject, typeof(GameObject), false);
+                    EditorGUILayout.ObjectField("Script", MonoScript.FromMonoBehaviour(authoring), typeof(MonoScript), false);
+                    if (_hasDefinition)
+                    {
+                        EditorGUILayout.TextField("Prefab GUID", _guid);
+                        EditorGUILayout.ObjectField("Source definition", _definition.gameObject, typeof(GameObject), false);
+                    }
                 }
             }
             if (!_hasDefinition)
                 EditorGUILayout.HelpBox(_ownershipError, MessageType.Error);
             else if (!_isDefinition)
                 EditorGUILayout.HelpBox("This instance may override values. Component types, converter sources and binding composition belong to its prefab. Saved instance values become generated derived definitions during runtime preparation.", MessageType.Info);
+
+            if (InspectorHiddenFields.Show && _hasDefinition && _isDefinition)
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("_readablePrefabKey"), new GUIContent("Readable prefab key"));
 
             var components = serializedObject.FindProperty("_components");
             var converters = serializedObject.FindProperty("_converters");
@@ -63,13 +96,18 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 RefreshPreview(authoring);
             }
 
+            DrawConverterSourceFields(authoring);
+
             if (_collection == null)
             {
-                EditorGUILayout.HelpBox(_collectionError, MessageType.Error);
+                if (_hasDefinition)
+                    EditorGUILayout.HelpBox(_collectionError, MessageType.Error);
                 return;
             }
+            if (!InspectorHiddenFields.Show)
+                return;
             EditorGUILayout.HelpBox($"Valid definition: {_collection.Components.Count} GAC components. Preview creates definition data only.", MessageType.Info);
-            _showPreview = EditorGUILayout.Foldout(_showPreview, "Effective GAC components", true);
+            _showPreview = EditorGUILayout.Foldout(_showPreview, "Authored GAC Preview", true);
             if (!_showPreview)
                 return;
             if (_preview == null)
@@ -85,10 +123,35 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 {
                     for (var i = 0; i < _collection.Components.Count; i++)
                     {
-                        EditorGUILayout.LabelField(_collection.Components[i].GetType().Name, EditorStyles.boldLabel);
+                        var type = _collection.Components[i].GetType();
+                        var header = EditorGUILayout.GetControlRect();
+                        ComponentScriptMenu.Handle(header, type);
+                        EditorGUI.LabelField(header, type.Name, EditorStyles.boldLabel);
                         EditorGUILayout.LabelField("Source", _collection.Sources[i].Description);
                         GameAssetAuthoringInspectorGUI.DrawFields(values.GetArrayElementAtIndex(i));
                     }
+                }
+            }
+        }
+
+        private void DrawConverterSourceFields(GameAssetAuthoring authoring)
+        {
+            foreach (var binding in authoring.Converters)
+            {
+                if (binding.Source == null || binding.Converter?.InspectorFields.Count is not > 0)
+                    continue;
+                using var source = new SerializedObject(binding.Source);
+                foreach (var definition in binding.Converter.InspectorFields)
+                {
+                    var field = source.FindProperty(definition.PropertyPath);
+                    if (field != null)
+                        EditorGUILayout.PropertyField(field, new GUIContent(definition.Label));
+                }
+                if (source.ApplyModifiedProperties())
+                {
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(binding.Source);
+                    _needsRefresh = true;
+                    RefreshPreview(authoring);
                 }
             }
         }
@@ -122,7 +185,9 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             {
                 var value = components.GetArrayElementAtIndex(i);
                 var type = ManagedReferenceUtility.GetType(value.managedReferenceFullTypename);
-                value.isExpanded = EditorGUILayout.Foldout(value.isExpanded, type?.Name ?? "Missing GAC", true);
+                var header = EditorGUILayout.GetControlRect();
+                ComponentScriptMenu.Handle(header, type);
+                value.isExpanded = EditorGUI.Foldout(header, value.isExpanded, type?.Name ?? "Missing GAC", true);
                 if (value.isExpanded && value.managedReferenceValue != null)
                 {
                     EditorGUI.indentLevel++;

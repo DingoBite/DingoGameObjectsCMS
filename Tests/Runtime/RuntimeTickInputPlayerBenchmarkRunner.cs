@@ -1,4 +1,3 @@
-#if MIRROR
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -167,4 +166,3 @@ namespace DingoGameObjectsCMS.Tests.Runtime
         }
     }
 }
-#endif

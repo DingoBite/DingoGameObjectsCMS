@@ -58,6 +58,7 @@ namespace DingoGameObjectsCMS.AssetLibrary
         private readonly Dictionary<string, GameAssetLibraryLockMod> _mods = new(StringComparer.Ordinal);
         private readonly Dictionary<string, GameAssetLibraryLockEntry> _entries = new(StringComparer.Ordinal);
         private readonly Dictionary<string, GameAssetKey> _requestsByNormalizedKey = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _aliases = new(StringComparer.Ordinal);
         private readonly ReadOnlyDictionary<string, GameAssetLibraryLockMod> _readOnlyMods;
         private readonly ReadOnlyDictionary<string, GameAssetLibraryLockEntry> _readOnlyEntries;
         private GameAssetSessionCatalog _assetCatalog;
@@ -91,9 +92,25 @@ namespace DingoGameObjectsCMS.AssetLibrary
             if (entry == null)
                 throw new ArgumentNullException(nameof(entry));
             var normalized = GameAssetRequestKey.Normalize(key);
+            if (_aliases.ContainsKey(normalized))
+                throw new InvalidOperationException($"GameAsset request '{key}' is already a registered alias.");
             _entries[normalized] = entry;
             _requestsByNormalizedKey[normalized] = key;
         }
+
+        internal void RegisterAlias(GameAssetKey alias, GameAssetKey canonical)
+        {
+            RequireMutable();
+            var aliasRequest = GameAssetRequestKey.Normalize(alias);
+            var canonicalRequest = GameAssetRequestKey.Normalize(canonical);
+            if (!_entries.TryGetValue(canonicalRequest, out var entry) || GameAssetRequestKey.Normalize(entry.ResolvedKey) != canonicalRequest || _entries.ContainsKey(aliasRequest))
+                throw new InvalidOperationException($"GameAsset alias '{alias}' cannot be registered for '{canonical}'.");
+
+            Set(alias, entry);
+            _aliases.Add(aliasRequest, canonicalRequest);
+        }
+
+        internal bool IsAliasFor(GameAssetKey request, GameAssetKey canonical) => _aliases.TryGetValue(GameAssetRequestKey.Normalize(request), out var resolved) && resolved == GameAssetRequestKey.Normalize(canonical);
 
         public bool TryGetMod(string mod, out GameAssetLibraryLockMod entry)
         {

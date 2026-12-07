@@ -1,4 +1,5 @@
 using DingoGameObjectsCMS.RuntimeObjects;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using Unity.Collections;
 using Unity.Entities;
@@ -11,6 +12,7 @@ namespace DingoGameObjectsCMS.Systems
         private EntityQuery _runtimeEntityQuery;
         private int _lastEntityOrderVersion;
         private ulong _lastStoreLifecycleRevision;
+        private ulong _lastSessionId;
         private bool _hasReconciled;
 
         protected override void OnCreate()
@@ -22,12 +24,19 @@ namespace DingoGameObjectsCMS.Systems
 
         protected override void OnUpdate()
         {
+            if (!RuntimeSessionWorldBinding.TryGetStores(World, out var stores, out var sessionId))
+            {
+                _hasReconciled = false;
+                return;
+            }
+
             var entityOrderVersion =
                 _runtimeEntityQuery.GetCombinedComponentOrderVersion(
                     includeEntityType: true);
             var storeLifecycleRevision =
-                RuntimeStores.LifecycleRevision;
+                stores.LifecycleRevision;
             if (_hasReconciled
+                && sessionId == _lastSessionId
                 && entityOrderVersion == _lastEntityOrderVersion
                 && storeLifecycleRevision
                 == _lastStoreLifecycleRevision)
@@ -46,14 +55,12 @@ namespace DingoGameObjectsCMS.Systems
                 if (destroyStateLookup.HasComponent(entity) && destroyStateLookup[entity].Pending != 0)
                     continue;
 
-                if (instance.ValueRO.TryResolveActiveStore(realm.ValueRO.Realm, out var store)
-                    && store.IsEntityPendingDestroy(entity))
-                    continue;
-
-                if (instance.ValueRO.TryResolveActiveStore(realm.ValueRO.Realm, out store)
-                    && store.TryTakeRO(instance.ValueRO.Id, out _))
+                if (instance.ValueRO.TryResolveActiveStore(stores, realm.ValueRO.Realm, out var store))
                 {
-                    if (!store.TryGetEntity(instance.ValueRO.Id, out var linkedEntity) || linkedEntity == entity)
+                    if (store.IsEntityPendingDestroy(entity))
+                        continue;
+                    if (store.TryTakeRO(instance.ValueRO.Id, out _)
+                        && (!store.TryGetEntity(instance.ValueRO.Id, out var linkedEntity) || linkedEntity == entity))
                         continue;
                 }
 
@@ -70,7 +77,8 @@ namespace DingoGameObjectsCMS.Systems
                 _runtimeEntityQuery.GetCombinedComponentOrderVersion(
                     includeEntityType: true);
             _lastStoreLifecycleRevision =
-                RuntimeStores.LifecycleRevision;
+                stores.LifecycleRevision;
+            _lastSessionId = sessionId;
             _hasReconciled = true;
         }
     }

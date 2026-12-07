@@ -1,7 +1,7 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -9,12 +9,9 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.Tests.Editor.Generated;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
-using Unity.Entities;
 using Unity.Mathematics;
-using UnityEngine;
-using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -35,8 +32,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimeCoherentSampleCache _client;
         private RuntimeCoherentSampleCodec _sender;
         private RuntimeCoherentSampleCodec _receiver;
-        private World _world;
-        private GameObject _coroutineParent;
+        private RuntimeSessionTestScope _scope;
 
         [SetUp]
         public void SetUp()
@@ -48,17 +44,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _profiles.Register(_profile);
             _profiles.Seal();
             _stream = new RuntimeCoherentStreamIdentity(10, 20, 30, 40);
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _coroutineParent = new GameObject(nameof(RuntimeCoherentSampleIntegrationTests));
-                _coroutineParent.AddComponent<CoroutineParent>();
-            }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeCoherentSampleIntegrationTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _firstStore = RuntimeStores.GetOrAddRuntimeStore("sample-first");
-            _secondStore = RuntimeStores.GetOrAddRuntimeStore("sample-second");
+            _scope = new RuntimeSessionTestScope(label: nameof(RuntimeCoherentSampleIntegrationTests), preserveInstalledRuntimeTypes: true);
+            _firstStore = _scope.Session.Stores.GetOrAddRuntimeStore("sample-first");
+            _secondStore = _scope.Session.Stores.GetOrAddRuntimeStore("sample-second");
             _first = _firstStore.Create();
             _second = _secondStore.Create();
             _first.AddOrReplaceById(1, new RuntimeInputConsumptionAtomTestCommand { Grid = new int2(10, 0), Target = _second.RuntimeInstance });
@@ -79,17 +67,19 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [TearDown]
         public void TearDown()
         {
-            for (var i = _owned.Count - 1; i >= 0; i--)
+            try
             {
-                _owned[i].Dispose();
+                for (var i = _owned.Count - 1; i >= 0; i--)
+                {
+                    _owned[i].Dispose();
+                }
             }
-            _owned.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            if (_coroutineParent != null)
-                Object.DestroyImmediate(_coroutineParent);
-            _coroutineParent = null;
+            finally
+            {
+                _owned.Clear();
+                _scope?.Dispose();
+                _scope = null;
+            }
         }
 
         [Test]

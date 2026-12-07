@@ -1,18 +1,17 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 
 using System;
 using System.Linq;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetObjects;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
-using Unity.Entities;
 using UnityEngine;
 using Hash128 = UnityEngine.Hash128;
 
@@ -20,32 +19,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
 {
     public class RuntimeStoreRootBaselineTopologyTests
     {
-        private World _world;
-        private GameObject _ownedCoroutineParent;
+        private RuntimeSessionTestScope _scope;
 
         [SetUp]
-        public void SetUp()
-        {
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _ownedCoroutineParent = new GameObject(nameof(RuntimeStoreRootBaselineTopologyTests));
-                _ownedCoroutineParent.AddComponent<CoroutineParent>();
-            }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeStoreRootBaselineTopologyTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-        }
+        public void SetUp() => _scope = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative);
 
         [TearDown]
-        public void TearDown()
-        {
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            if (_ownedCoroutineParent != null)
-                UnityEngine.Object.DestroyImmediate(_ownedCoroutineParent);
-        }
+        public void TearDown() => _scope?.Dispose();
 
         [Test]
         public void Baseline_PreservesRootChildAndIndependentParentlessObject()
@@ -65,7 +45,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 var policies = new RuntimeReplicationPolicyRegistry();
                 policies.Seal(Array.Empty<uint>());
 
-                var store = RuntimeStores.GetOrAddRuntimeStore(new FixedString32Bytes("network-root-child"));
+                var store = _scope.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes("network-root-child"));
                 store.TakeRootRW();
                 var rootChild = store.Spawn(new GameAssetInstance(Hash128.Compute("network-root-child-instance"), new GameAssetReference(assetKey), null), assetLock, templates, parentId: RuntimeStore.STORE_ROOT_OBJECT_ID);
                 var parentless = store.Spawn(new GameAssetInstance(Hash128.Compute("network-parentless-instance"), new GameAssetReference(assetKey), null), assetLock, templates);
@@ -80,8 +60,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(decoded.Spawns.Single(spawn => spawn.ObjectId == parentless.InstanceId).SiblingIndex, Is.EqualTo(0));
 
                 var factory = new RuntimeReplicaBaselineSpawnFactory(assetCatalog, assetLock, templates, policies);
-                var staging = new RuntimeReplicaStagingRealms();
-                var stager = new RuntimeReplicaBaselineStager(_world, codec, factory, staging);
+                var client = _scope.AddPeer(RuntimeExecutionRole.ClientReplica);
+                var staging = new RuntimeReplicaStagingRealms(client);
+                var stager = RuntimeReplicaBaselineStager.ForSession(client, codec, factory, staging);
                 var stage = stager.Prepare(codec.Encode(baseline));
                 stage.Build();
                 var replica = stage.Publish();

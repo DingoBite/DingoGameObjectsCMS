@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using Unity.Entities.Serialization;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using EntityHash128 = Unity.Entities.Hash128;
+using DingoGameObjectsCMS.Serialization;
 
 namespace DingoGameObjectsCMS.AssetObjects.Authoring
 {
@@ -12,7 +14,9 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
     {
     }
 
+    [ContentTypeName("cms.baked-entity-prefab-converter", FormerNames = new[] { "BakedEntityPrefabConverter" })]
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp")]
     public class BakedEntityPrefabConverter : GameAssetAuthoringConverter
     {
         [SerializeField, HideInInspector] private EntityPrefabReference _prefab;

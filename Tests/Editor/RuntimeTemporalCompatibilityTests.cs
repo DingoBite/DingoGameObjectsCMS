@@ -1,11 +1,11 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetObjects;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
@@ -15,9 +15,9 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
-using Unity.Entities;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
@@ -38,30 +38,29 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private GameAssetTemplateCache _templates;
         private GameAssetLibraryLock _assetLock;
         private GameAsset _asset;
-        private World _world;
+        private RuntimeSessionTestScope _session;
         private GameObject _coroutineParent;
         private uint _selectedType;
         private uint _ordinaryType;
 
-        [UnitySetUp]
-        public IEnumerator SetUp()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generated.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void SetUp()
         {
-            yield return _generated.CompileGeneratedCodecs();
             _codecs = _generated.GetGeneratedRegistry();
             _selectedType = _codecs.Get(typeof(RuntimeSnapshotFixture_GRC)).ComponentTypeId;
             _ordinaryType = _codecs.Get(typeof(RuntimeSnapshotReadonlyFixture_GRC)).ComponentTypeId;
-            RuntimeStores.ResetState();
             _registryScope = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry(checked((int)_selectedType), typeof(RuntimeSnapshotFixture_GRC)), RuntimeComponentTypeRegistry.CreateEntry(checked((int)_ordinaryType), typeof(RuntimeSnapshotReadonlyFixture_GRC)) }, ReservedIds = new List<int>() });
             if (CoroutineParent.GetNoCheck() == null)
             {
                 _coroutineParent = new GameObject(nameof(RuntimeTemporalCompatibilityTests));
                 _coroutineParent.AddComponent<CoroutineParent>();
             }
-            _world = new World(nameof(RuntimeTemporalCompatibilityTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _first = RuntimeStores.GetOrAddRuntimeStore("compatibility-first");
-            _second = RuntimeStores.GetOrAddRuntimeStore("compatibility-second");
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeTemporalCompatibilityTests), preserveInstalledRuntimeTypes: true);
+            _first = _session.Session.Stores.GetOrAddRuntimeStore("compatibility-first");
+            _second = _session.Session.Stores.GetOrAddRuntimeStore("compatibility-second");
             Initialize(_first, 10, 70);
             Initialize(_second, 20, 80);
             _templates = new GameAssetTemplateCache(_codecs, RuntimeTemplatePatchCodecContext.Instance);
@@ -76,9 +75,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _owned[i].Dispose();
             }
             _owned.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            _session?.Dispose();
+            _session = null;
             _registryScope?.Dispose();
             _registryScope = null;
             if (_asset != null)
@@ -101,7 +99,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var firstRevision = _first.StoreRevision;
             var secondRevision = _second.StoreRevision;
             var schema = InputSchema();
-            var inputs = Own(new RuntimeInputCoordinator(schema));
+            var inputs = Own(new RuntimeInputCoordinator(schema, _session.Life));
             var receipts = new List<RuntimeInputReceipt>();
             RuntimeInputCompletion pending = null;
             var executions = 0;
@@ -180,8 +178,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             journal.ConfigureWindow("cohort", scope, new RuntimeCommandJournalRetentionPolicy(16, 4096, 60));
             var bus = new RuntimeCommandsBus(RuntimeCommandsBusMode.ExternalTickBarrier, journal: journal);
             var schema = InputSchema();
-            var inputPayload = schema.Encode(Input(7), RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Server), out var typeId);
-            var outcomePayload = schema.Encode(Input(8), RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Server), out _);
+            var inputPayload = schema.Encode(Input(7), RuntimeNetworkPatchCodecContext.ForActiveRealm(_session.Session, StoreRealm.Server), out var typeId);
+            var outcomePayload = schema.Encode(Input(8), RuntimeNetworkPatchCodecContext.ForActiveRealm(_session.Session, StoreRealm.Server), out _);
             journal.AppendInput(5, new RuntimeEncodedCommand(typeId, 1, inputPayload), scope);
             bus.AppendOutcomeBatch(5, new RuntimeEncodedCommand(typeId, 1, outcomePayload), scope);
             var recorded = journal.ReadAfter("cohort", 0).Entries.ToArray();
@@ -369,7 +367,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private RuntimeTemporalPublication Prepare(RuntimeTemporalState state, RuntimeTemporalCandidate candidate)
         {
-            AssertSuccess(state.PreparePublication(candidate, RuntimePersistentPatchCodecContext.ForActiveRealm(StoreRealm.Server), out var plan));
+            AssertSuccess(state.PreparePublication(candidate, RuntimePersistentPatchCodecContext.ForActiveRealm(_session.Session, StoreRealm.Server), out var plan));
             return Own(plan);
         }
 
@@ -381,12 +379,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
             policies.Register(_ordinaryType, RuntimeReplicationPolicy.BaselineAndReliableOverrides);
             policies.Seal(new[] { _selectedType, _ordinaryType });
             var streams = RuntimeStateStreamProfileRegistry.CreateEmptySealed();
-            var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = nameof(RuntimeTemporalCompatibilityTests), RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), ResourceCatalogHash = "resources", StateStreamCatalogHash = streams.CatalogHash };
+            var descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = nameof(RuntimeTemporalCompatibilityTests), RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), ResourceCatalogHash = "resources", StateStreamCatalogHash = streams.CatalogHash };
             var manifest = new RuntimeSessionManifestTemplate(descriptor, catalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = _first.Id, StoreGeneration = _first.StoreGeneration }, new RuntimeStoreCatalogEntry { StoreId = _second.Id, StoreGeneration = _second.StoreGeneration } });
-            return new RuntimeServerStoreProjection(new RuntimeProtocolContext(manifest, catalog, _assetLock, _templates, _codecs, policies, _world, streams, isObjectVisible: visibility));
+            return new RuntimeServerStoreProjection(new RuntimeProtocolContext(manifest, catalog, _assetLock, _templates, _codecs, policies, _session.World, streams, isObjectVisible: visibility, life: _session.Life));
         }
 
-        private RuntimeStoresReplayCheckpointParticipant Checkpoint() => new(_world, StoreRealm.Server, _assetLock, _templates, new RuntimeReplayStoreScope(new[] { _first.Id, _second.Id }));
+        private RuntimeStoresReplayCheckpointParticipant Checkpoint() => RuntimeStoresReplayCheckpointParticipant.ForSession(_session.Session, StoreRealm.Server, _assetLock, _templates, new RuntimeReplayStoreScope(new[] { _first.Id, _second.Id }));
         private RuntimeTemporalStoreRevision[] Dependencies() => new[] { new RuntimeTemporalStoreRevision(_first, _first.StoreRevision), new RuntimeTemporalStoreRevision(_second, _second.StoreRevision) };
 
         private GameAssetKey CreateAsset()

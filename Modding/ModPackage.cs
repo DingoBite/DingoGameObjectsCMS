@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetLibrary.AssetsEdit;
 using DingoGameObjectsCMS.AssetLibrary.Manifest;
 using DingoGameObjectsCMS.AssetObjects;
@@ -21,8 +22,12 @@ namespace DingoGameObjectsCMS.Modding
         private readonly Dictionary<GameAssetKey, ModManifestEntry> _byKey;
         private readonly Dictionary<GameAssetKey, GameAssetScriptableObject> _cache = new();
         private readonly Dictionary<GameAssetKey, JObject> _documents = new(new GameAssetKeyComparer());
+        private readonly Dictionary<GameAssetKey, (JObject Document, UnknownContentTypeNameException Error)> _typedDocuments = new(new GameAssetKeyComparer());
         private readonly Dictionary<GameAssetKey, JObject> _composedDocuments = new(new GameAssetKeyComparer());
         private Func<GameAssetKey, JObject> _resolveMountedDocument;
+        private Func<GameAssetKey, JObject, JObject> _applyVariants;
+        private GameAssetTextCatalog _texts;
+        private HashSet<string> _warnedFormerNames = new(StringComparer.Ordinal);
 
         public string ModuleId => ContentSnapshot.ModuleId;
         public string ContentHash => ContentSnapshot.ContentHash;
@@ -33,6 +38,7 @@ namespace DingoGameObjectsCMS.Modding
             ContentSnapshot.Assets;
         public IReadOnlyList<ModDependency> DependsOn => ContentSnapshot.DependsOn;
         public string AssetContentHash => ContentSnapshot.AssetContentHash;
+        internal bool HasSkippedUnknownTypeDocuments => _composedDocuments.ContainsValue(null);
 
         public ModPackage(GameAssetModuleContentSnapshot contentSnapshot)
         {
@@ -86,6 +92,7 @@ namespace DingoGameObjectsCMS.Modding
             {
                 Mod = ModuleId,
                 ManifestVersion = ManifestVersion,
+                ContentTypes = ContentSnapshot.ContentTypes == null ? null : new List<string>(ContentSnapshot.ContentTypes),
                 GeneratedUtc = GeneratedUtc,
                 Assets = new List<ModManifestEntry>(Assets.Count),
             };
@@ -145,9 +152,37 @@ namespace DingoGameObjectsCMS.Modding
 
         public void BindMountedDocumentResolver(Func<GameAssetKey, JObject> resolveMountedDocument)
         {
+            BindMountedDocumentResolver(
+                resolveMountedDocument == null
+                    ? null
+                    : key =>
+                    {
+                        var document = resolveMountedDocument(key);
+                        return document == null
+                            ? null
+                            : NormalizeDocument(document, key.Mod, key, "<mounted resolver>");
+                    },
+                _warnedFormerNames);
+        }
+
+        internal void BindMountedDocumentResolver(
+            Func<GameAssetKey, JObject> resolveMountedDocument,
+            HashSet<string> warnedFormerNames)
+        {
             _resolveMountedDocument = resolveMountedDocument;
+            _warnedFormerNames = warnedFormerNames;
             _cache.Clear();
+            _typedDocuments.Clear();
             _composedDocuments.Clear();
+        }
+
+        internal void BindTextCatalog(GameAssetTextCatalog texts) => _texts = texts;
+
+        internal void BindContentVariants(Func<GameAssetKey, JObject, JObject> applyVariants)
+        {
+            if (_cache.Count != 0 || _composedDocuments.Count != 0)
+                throw new InvalidOperationException($"Module '{ModuleId}' already materialized GameAssets before variant selection.");
+            _applyVariants = applyVariants;
         }
 
         // Only the owner of independently materialized packages calls this after its consumers stop.
@@ -164,8 +199,11 @@ namespace DingoGameObjectsCMS.Modding
             }
             _cache.Clear();
             _documents.Clear();
+            _typedDocuments.Clear();
             _composedDocuments.Clear();
             _resolveMountedDocument = null;
+            _applyVariants = null;
+            _texts = null;
             ContentSnapshot.Dispose();
         }
 
@@ -187,25 +225,52 @@ namespace DingoGameObjectsCMS.Modding
 
         public bool TryGetComposedDocument(GameAssetKey key, out JObject document)
         {
-            if (_composedDocuments.TryGetValue(key, out document))
-                return true;
+            return TryGetComposedDocument(key, out document, out _);
+        }
 
-            if (!TryGetDocument(key, out var authored))
+        internal bool TryGetComposedDocument(
+            GameAssetKey key,
+            out JObject document,
+            out bool skippedUnknownType)
+        {
+            skippedUnknownType = false;
+            if (_composedDocuments.TryGetValue(key, out document))
             {
-                document = null;
-                return false;
+                skippedUnknownType = document == null;
+                return !skippedUnknownType;
             }
 
-            document = GameAssetDocumentComposer.Compose(
-                key,
-                authored,
-                ResolveBaseDocument);
-            _composedDocuments[key] = document;
-            return true;
+            try
+            {
+                if (!TryGetTypedDocument(key, out var authored))
+                    return false;
+
+                document = GameAssetDocumentComposer.Compose(key, authored, ResolveBaseDocument, _applyVariants);
+                if (_texts != null)
+                    document = _texts.Materialize(key, document);
+                _composedDocuments[key] = document;
+                return true;
+            }
+            catch (UnknownContentTypeNameException)
+            {
+                skippedUnknownType = true;
+                document = null;
+                _composedDocuments[key] = null;
+                return false;
+            }
         }
 
         public bool TryGet(GameAssetKey key, out GameAssetScriptableObject asset)
         {
+            return TryGet(key, out asset, out _);
+        }
+
+        internal bool TryGet(
+            GameAssetKey key,
+            out GameAssetScriptableObject asset,
+            out bool skippedUnknownType)
+        {
+            skippedUnknownType = false;
             if (_cache.TryGetValue(key, out asset))
             {
                 if (asset != null)
@@ -220,7 +285,8 @@ namespace DingoGameObjectsCMS.Modding
                 return false;
             }
 
-            asset = ReadAsset(entry);
+            if (!TryReadAsset(entry, out asset, out skippedUnknownType))
+                return false;
 
             _cache[key] = asset;
             return true;
@@ -263,20 +329,100 @@ namespace DingoGameObjectsCMS.Modding
             if (_resolveMountedDocument != null)
                 return _resolveMountedDocument(key);
 
-            return TryGetDocument(key, out var document) ? document : null;
+            return TryGetTypedDocument(key, out var document) ? document : null;
         }
 
-        private GameAssetScriptableObject ReadAsset(
-            ModManifestEntry entry)
+        internal bool TryGetTypedDocument(GameAssetKey key, out JObject document)
         {
-            GameAssetScriptableObject asset;
+            if (_typedDocuments.TryGetValue(key, out var typed))
+            {
+                if (typed.Error != null)
+                    throw typed.Error;
+
+                document = typed.Document;
+                return true;
+            }
+
+            if (!TryGetDocument(key, out var raw))
+            {
+                document = null;
+                return false;
+            }
+
+            var entry = _byKey[key];
             try
             {
-                TryGetDocument(entry.Key, out var document);
-                var composed = GameAssetDocumentComposer.Compose(
-                    entry.Key,
-                    document,
-                    ResolveBaseDocument);
+                document = NormalizeDocument(raw, ModuleId, entry.Key, entry.RelativeJsonPath);
+                _typedDocuments[key] = (document, null);
+                return true;
+            }
+            catch (UnknownContentTypeNameException exception)
+            {
+                _typedDocuments[key] = (null, exception);
+                throw;
+            }
+        }
+
+        private JObject NormalizeDocument(
+            JObject document,
+            string moduleId,
+            GameAssetKey key,
+            string relativePath)
+        {
+            var address = $"GameAsset '{key}' in module '{moduleId}', document '{relativePath}'";
+            var warnedFormerNames = _warnedFormerNames;
+            try
+            {
+                var normalized = GameAssetDocumentComposer.NormalizeTypeNames(document, WarnFormerName);
+                if (normalized[GameAssetDocumentComposer.PREFAB_PROPERTY] is JObject)
+                {
+                    // A base document can be reached through several derived assets.
+                    HashSet<(string TypeName, string JsonPath)> warnedUnknownSelectors = null;
+                    normalized.AddAnnotation(new GameAssetDocumentComposer.MountedTypeDiagnostics(WarnFormerName, exception =>
+                    {
+                        warnedUnknownSelectors ??= new HashSet<(string, string)>();
+                        if (warnedUnknownSelectors.Add((exception.TypeName, exception.JsonPath)))
+                            WarnUnknownName(exception);
+                    }));
+                }
+                return normalized;
+            }
+            catch (UnknownContentTypeNameException exception)
+            {
+                WarnUnknownName(exception);
+                throw;
+            }
+
+            void WarnFormerName(string formerName, string jsonPath)
+            {
+                lock (warnedFormerNames)
+                {
+                    if (!warnedFormerNames.Add(formerName))
+                        return;
+                }
+
+                Debug.LogWarning($"{address} uses former content type name '{formerName}' at JSON path '{jsonPath}'.");
+            }
+
+            void WarnUnknownName(UnknownContentTypeNameException exception)
+            {
+                Debug.LogWarning($"{address} uses unknown content type name '{exception.TypeName ?? "<null>"}' at JSON path '{exception.JsonPath}'. Skipping document.");
+            }
+        }
+
+        private bool TryReadAsset(
+            ModManifestEntry entry,
+            out GameAssetScriptableObject asset,
+            out bool skippedUnknownType)
+        {
+            try
+            {
+                if (!TryGetComposedDocument(entry.Key, out var composed, out skippedUnknownType))
+                {
+                    asset = null;
+                    return false;
+                }
+
                 asset = GameAssetJson.FromJObject(composed);
             }
             catch (Exception exception) when (
@@ -302,7 +448,7 @@ namespace DingoGameObjectsCMS.Modding
                 throw new InvalidDataException(
                     $"GameAsset '{ModuleId}:{entry.RelativeJsonPath}' declares GUID '{asset.GUID}', expected '{entry.GUID}'.");
             }
-            return asset;
+            return true;
         }
 
         private sealed class GameAssetKeyComparer : IEqualityComparer<GameAssetKey>

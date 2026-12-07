@@ -1,10 +1,9 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Linq;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
-using Mirror;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor

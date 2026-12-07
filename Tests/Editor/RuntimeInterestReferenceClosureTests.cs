@@ -1,4 +1,4 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 
 using System;
 using System.Collections.Generic;
@@ -6,7 +6,7 @@ using System.Linq;
 using System.Reflection;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetObjects;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
@@ -14,16 +14,19 @@ using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Entities;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using Hash128 = UnityEngine.Hash128;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeInterestReferenceTestComponent : GameRuntimeComponent, IStoreDataDirty
     {
         public RuntimeInstance Target;
@@ -83,8 +86,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public class RuntimeInterestReferenceClosureTests
     {
         private const uint COMPONENT_TYPE_ID = 1;
-        private World _world;
-        private GameObject _ownedCoroutineParent;
+        private RuntimeSessionTestScope _scope;
         private IDisposable _registryScope;
         private GameAsset _asset;
         private GameAssetKey _assetKey;
@@ -112,18 +114,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _deltas.Clear();
             _rejected.Clear();
             _nextGuid = 0;
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _ownedCoroutineParent = new GameObject(nameof(RuntimeInterestReferenceClosureTests));
-                _ownedCoroutineParent.AddComponent<CoroutineParent>();
-            }
-            RuntimeStores.ResetState();
             _registryScope = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry> { RuntimeComponentTypeRegistry.CreateEntry((int)COMPONENT_TYPE_ID, typeof(RuntimeInterestReferenceTestComponent)) }, ReservedIds = new List<int>() });
-            _world = new World(nameof(RuntimeInterestReferenceClosureTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _first = RuntimeStores.GetOrAddRuntimeStore("interest-referrers");
-            _second = RuntimeStores.GetOrAddRuntimeStore("interest-targets");
+            _scope = new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, preserveInstalledRuntimeTypes: true);
+            _first = _scope.Session.Stores.GetOrAddRuntimeStore("interest-referrers");
+            _second = _scope.Session.Stores.GetOrAddRuntimeStore("interest-targets");
             _codecs = new RuntimePatchCodecRegistry("interest-reference-closure-tests");
             _codecs.Register(new RuntimeInterestReferenceTestCodec(COMPONENT_TYPE_ID));
             _templates = new GameAssetTemplateCache(_codecs, RuntimeTemplatePatchCodecContext.Instance);
@@ -139,9 +133,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var policies = new RuntimeReplicationPolicyRegistry();
             policies.Register(COMPONENT_TYPE_ID, RuntimeReplicationPolicy.BaselineAndReliableOverrides);
             policies.Seal(new[] { COMPONENT_TYPE_ID });
-            _descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "interest-reference-closure-tests", RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), ResourceCatalogHash = "resources", StateStreamCatalogHash = streams.CatalogHash };
+            _descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "interest-reference-closure-tests", RuntimeSchemaHash = _codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), ResourceCatalogHash = "resources", StateStreamCatalogHash = streams.CatalogHash };
             var manifest = new RuntimeSessionManifestTemplate(_descriptor, catalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = _first.Id, StoreGeneration = _first.StoreGeneration }, new RuntimeStoreCatalogEntry { StoreId = _second.Id, StoreGeneration = _second.StoreGeneration } });
-            _context = new RuntimeProtocolContext(manifest, catalog, _assetLock, _templates, _codecs, policies, _world, streams, isObjectVisible: (connection, store, objectId) => !_hidden.Contains((connection, store.Id, objectId)));
+            _context = new RuntimeProtocolContext(manifest, catalog, _assetLock, _templates, _codecs, policies, _scope.World, streams, isObjectVisible: (connection, store, objectId) => !_hidden.Contains((connection, store.Id, objectId)), life: _scope.Life);
         }
 
         [TearDown]
@@ -151,18 +145,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 _coordinator?.Dispose();
                 _coordinator = null;
-                RuntimeStores.ResetState();
             }
             finally
             {
                 try
                 {
-                    if (_world != null && _world.IsCreated)
-                        _world.Dispose();
+                    _scope?.Dispose();
                     if (_asset != null)
                         UnityEngine.Object.DestroyImmediate(_asset);
-                    if (_ownedCoroutineParent != null)
-                        UnityEngine.Object.DestroyImmediate(_ownedCoroutineParent);
                 }
                 finally
                 {
@@ -269,18 +259,20 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Connect(1);
             Connect(2);
             var spawnFactory = new RuntimeReplicaBaselineSpawnFactory(_context.AssetCatalog, _assetLock, _templates, _context.ReplicationPolicies);
-            var stagingRealms = new RuntimeReplicaStagingRealms();
-            var stager = new RuntimeReplicaBaselineStager(_world, new RuntimeStoreBaselineCodec(_codecs), spawnFactory, stagingRealms);
+            var replicaOwner = _scope.AddPeer(RuntimeExecutionRole.ClientReplica);
+            var replicaContext = new RuntimeProtocolContext(_context.ClientExpectation, _context.AssetCatalog, _assetLock, _templates, _codecs, _context.ReplicationPolicies, replicaOwner.World, _context.StateStreamProfiles, life: replicaOwner.CurrentLife);
+            var stagingRealms = new RuntimeReplicaStagingRealms(replicaOwner);
+            var stager = RuntimeReplicaBaselineStager.ForSession(replicaOwner, new RuntimeStoreBaselineCodec(_codecs), spawnFactory, stagingRealms);
             var baselinePayload = _baselines.Where(value => value.Connection == 1 && value.Chunk.Store == Reference(_second)).OrderBy(value => value.Chunk.ChunkIndex).SelectMany(value => value.Chunk.Payload).ToArray();
             var stage = stager.Prepare(baselinePayload);
             stage.Build();
             var replica = stage.Publish();
-            RuntimeCheckpointProjectionBarrier.Playback(_world);
+            RuntimeCheckpointProjectionBarrier.Playback(replicaOwner.World);
             Assert.That(replica.TryTakeRO(target.InstanceId, out var initialReplicaObject), Is.True);
             Assert.That(initialReplicaObject.TakeRO<RuntimeInterestReferenceTestComponent>().Value, Is.EqualTo(7));
             var originalReference = NetObjectRef.FromRuntimeInstance(initialReplicaObject.RuntimeInstance, replica.StoreGeneration);
             var originalGuid = initialReplicaObject.GUID;
-            var transaction = new RuntimeReplicaDeltaTransaction(_context, stager, spawnFactory, stagingRealms);
+            var transaction = new RuntimeReplicaDeltaTransaction(replicaContext, stager, spawnFactory, stagingRealms);
             var state = State(1, _second);
             var baseline = state.BaselineId;
             _deltas.Clear();
@@ -290,7 +282,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var removal = Decode(removalEnvelope);
             Assert.That(removal.Operations.Single().Kind, Is.EqualTo(RuntimeStoreDeltaOperationKind.Remove));
             Assert.That(transaction.TryApply(removalEnvelope), Is.True, transaction.LastFailure?.ToString());
-            RuntimeCheckpointProjectionBarrier.Playback(_world);
+            RuntimeCheckpointProjectionBarrier.Playback(replicaOwner.World);
             Assert.That(replica.TryTakeRO(target.InstanceId, out _), Is.False);
             Assert.That(_second.TryTakeRO(target.InstanceId, out var authoritativeObject), Is.True);
             Assert.That(authoritativeObject, Is.SameAs(target));
@@ -315,16 +307,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var spawn = reentry.Operations.Single();
             Assert.That(spawn.Kind, Is.EqualTo(RuntimeStoreDeltaOperationKind.Spawn));
             Assert.That(spawn.ObjectId, Is.EqualTo(target.InstanceId));
-            var component = (RuntimeInterestReferenceTestComponent)_codecs.Get(COMPONENT_TYPE_ID).DecodeCanonical(spawn.Patch.Components.Single().Payload, RuntimeNetworkPatchCodecContext.ForActiveRealm(StoreRealm.Server));
+            var component = (RuntimeInterestReferenceTestComponent)_codecs.Get(COMPONENT_TYPE_ID).DecodeCanonical(spawn.Patch.Components.Single().Payload, RuntimeNetworkPatchCodecContext.ForLife(_scope.Life, StoreRealm.Server));
             Assert.That(component.Value, Is.EqualTo(91), "Reentry must use current state rather than the shadow from before hide.");
             Assert.That(transaction.TryApply(reentryEnvelope), Is.True, transaction.LastFailure?.ToString());
-            RuntimeCheckpointProjectionBarrier.Playback(_world);
+            RuntimeCheckpointProjectionBarrier.Playback(replicaOwner.World);
             Assert.That(replica.TryTakeRO(target.InstanceId, out var restored), Is.True);
             Assert.That(restored, Is.Not.SameAs(initialReplicaObject));
             Assert.That(restored.GUID, Is.EqualTo(originalGuid));
             Assert.That(NetObjectRef.FromRuntimeInstance(restored.RuntimeInstance, replica.StoreGeneration), Is.EqualTo(originalReference));
             Assert.That(restored.TakeRO<RuntimeInterestReferenceTestComponent>().Value, Is.EqualTo(91));
-            Assert.That(RuntimeStores.GetRuntimeStore(_second.Id, StoreRealm.Client), Is.SameAs(replica));
+            Assert.That(replicaOwner.Stores.GetRuntimeStore(_second.Id, StoreRealm.Client), Is.SameAs(replica));
             Assert.That(_second.TryTakeRO(target.InstanceId, out authoritativeObject), Is.True);
             Assert.That(authoritativeObject, Is.SameAs(target));
             Assert.That(state.BaselineId, Is.EqualTo(baseline));
@@ -339,7 +331,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var nextMutation = _deltas.Single(value => value.Connection == 1).Envelope;
             Assert.That(nextMutation.Kind, Is.EqualTo(RuntimeStoreDeltaKind.Mutation));
             Assert.That(transaction.TryApply(nextMutation), Is.True, transaction.LastFailure?.ToString());
-            RuntimeCheckpointProjectionBarrier.Playback(_world);
+            RuntimeCheckpointProjectionBarrier.Playback(replicaOwner.World);
             Assert.That(replica.TakeRO(target.InstanceId).TakeRO<RuntimeInterestReferenceTestComponent>().Value, Is.EqualTo(117));
             Assert.That(replica.StoreRevision, Is.EqualTo(_second.StoreRevision));
             Assert.That(_rejected, Is.Empty);
@@ -402,7 +394,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
         private RuntimeStoreDeltaPayload Decode(RuntimeClientDeltaEnvelope envelope) => new RuntimeStoreDeltaCodec(_codecs).Decode(envelope.Payload);
         private NetStoreRef Reference(RuntimeStore store) => new(store.Id, store.StoreGeneration);
-        private NetObjectRef Reference(GameRuntimeObject value) => NetObjectRef.FromRuntimeInstance(value.RuntimeInstance, RuntimeStores.GetRuntimeStore(value.RuntimeInstance.StoreId, StoreRealm.Server).StoreGeneration);
+        private NetObjectRef Reference(GameRuntimeObject value) => NetObjectRef.FromRuntimeInstance(value.RuntimeInstance, _scope.Session.Stores.GetRuntimeStore(value.RuntimeInstance.StoreId, StoreRealm.Server).StoreGeneration);
     }
 }
 

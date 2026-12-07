@@ -27,7 +27,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 {
                     var current = _overrides[index];
                     var replacement = next[index];
-                    if (current?.Id != replacement?.Id || current?.Source != replacement?.Source || current?.ContentHash != replacement?.ContentHash || current?.OverridesJson != replacement?.OverridesJson)
+                    if (current?.Id != replacement?.Id || current?.Source != replacement?.Source || current?.ContentHash != replacement?.ContentHash || current?.OverridesJson != replacement?.OverridesJson || current?.SparseOverridesJson != replacement?.SparseOverridesJson)
                     {
                         equal = false;
                         break;
@@ -49,7 +49,7 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
                 var equal = true;
                 for (var index = 0; index < next.Count; index++)
                 {
-                    if (_entries[index]?.GUID != next[index]?.GUID || _entries[index]?.Authoring != next[index]?.Authoring || _entries[index]?.ContentHash != next[index]?.ContentHash)
+                    if (_entries[index]?.GUID != next[index]?.GUID || _entries[index]?.Authoring != next[index]?.Authoring || _entries[index]?.ContentHash != next[index]?.ContentHash || _entries[index]?.ReadablePrefabKey != next[index]?.ReadablePrefabKey)
                     {
                         equal = false;
                         break;
@@ -71,20 +71,23 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
         [SerializeReference] private List<GameAssetComponent> _components = new();
         [SerializeField] private string _overridesJson;
         [SerializeField] private string _contentHash;
+        [SerializeField] private string _sparseOverridesJson;
 
         public string Id => _id;
         public GameAssetAuthoring Source => _source;
         public IReadOnlyList<GameAssetComponent> Components => _components;
         public string OverridesJson => _overridesJson;
         public string ContentHash => _contentHash;
+        public string SparseOverridesJson => _sparseOverridesJson;
 
-        public PrefabGameAssetOverrideEntry(string id, GameAssetAuthoring source, IEnumerable<GameAssetComponent> components, string overridesJson, string contentHash)
+        public PrefabGameAssetOverrideEntry(string id, GameAssetAuthoring source, IEnumerable<GameAssetComponent> components, string overridesJson, string contentHash, string sparseOverridesJson = null)
         {
             _id = id;
             _source = source;
             _components = components != null ? new List<GameAssetComponent>(components) : new List<GameAssetComponent>();
             _overridesJson = overridesJson;
             _contentHash = contentHash;
+            _sparseOverridesJson = sparseOverridesJson;
         }
     }
 
@@ -94,16 +97,19 @@ namespace DingoGameObjectsCMS.AssetLibrary.Manifest
         [SerializeField] private string _guid;
         [SerializeField] private GameAssetAuthoring _authoring;
         [SerializeField] private string _contentHash;
+        [SerializeField] private string _readablePrefabKey;
 
         public string GUID => _guid;
         public GameAssetAuthoring Authoring => _authoring;
         public string ContentHash => _contentHash;
+        public string ReadablePrefabKey => _readablePrefabKey;
 
-        public PrefabGameAssetIndexEntry(string guid, GameAssetAuthoring authoring, string contentHash = null)
+        public PrefabGameAssetIndexEntry(string guid, GameAssetAuthoring authoring, string contentHash = null, string readablePrefabKey = null)
         {
             _guid = guid?.Trim().ToLowerInvariant();
             _authoring = authoring;
             _contentHash = contentHash;
+            _readablePrefabKey = string.IsNullOrWhiteSpace(readablePrefabKey) ? null : readablePrefabKey.Trim().ToLowerInvariant();
         }
     }
 }

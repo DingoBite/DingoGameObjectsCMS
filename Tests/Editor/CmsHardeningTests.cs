@@ -6,6 +6,7 @@ using System.Reflection;
 using DingoGameObjectsCMS.AssetLibrary.AssetsEdit;
 using DingoGameObjectsCMS.AssetLibrary.Manifest;
 using DingoGameObjectsCMS.AssetObjects;
+using DingoGameObjectsCMS.AssetObjects.Authoring;
 using DingoGameObjectsCMS.Modding;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
@@ -14,17 +15,21 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Serialization;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Entities;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class CmsHardeningRuntimeComponent : GameRuntimeComponent
     {
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class CmsHardeningSecondRuntimeComponent : GameRuntimeComponent
     {
     }
@@ -34,15 +39,18 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void TypeAliasBinder_RejectsUnknownTypesInBothDirections()
         {
-            var binder = new TypeAliasBinder(
-                new[] { typeof(GameAsset) },
-                type => type.Name);
+            using var catalog = UseGameAssetCatalog();
+            var binder = new TypeAliasBinder();
 
-            Assert.That(
-                binder.BindToType(null, nameof(GameAsset)),
-                Is.EqualTo(typeof(GameAsset)));
-            Assert.Throws<JsonSerializationException>(
-                () => binder.BindToType("System.Private.CoreLib", "System.Version"));
+            Assert.That(binder.BindToType(null, "cms.game-asset"), Is.EqualTo(typeof(GameAsset)));
+            Assert.That(binder.BindToType(null, nameof(GameAsset)), Is.EqualTo(typeof(GameAsset)));
+            binder.BindToName(typeof(GameAsset), out var assemblyName, out var typeName);
+            Assert.That(assemblyName, Is.Null);
+            Assert.That(typeName, Is.EqualTo("cms.game-asset"));
+
+            Assert.Throws<JsonSerializationException>(() => binder.BindToType("DingoGameObjectsCMS", "cms.game-asset"));
+            Assert.Throws<JsonSerializationException>(() => binder.BindToType(null, typeof(GameAsset).FullName));
+            Assert.Throws<JsonSerializationException>(() => binder.BindToType(null, "System.Version"));
             Assert.Throws<JsonSerializationException>(() =>
             {
                 binder.BindToName(typeof(Version), out _, out _);
@@ -50,18 +58,61 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
-        public void GameAssetJson_RejectsUnknownRootTypeAlias()
+        public void GameAssetJson_ReadsFormerNamesAndWritesOnlyActiveNames()
         {
+            using var catalog = UseGameAssetCatalog();
+            var asset = ScriptableObject.CreateInstance<GameAsset>();
+            GameAsset copy = null;
+            try
+            {
+                asset.ResetToDefault(new GameAssetKey("test", "asset", "former_alias", "0.0.0"));
+                asset.AddOrReplaceComponent(new BakedEntityPrefab_GAC());
+                var json = JObject.Parse(asset.ToJson(pretty: false));
+                Assert.That(json["$type"].Value<string>(), Is.EqualTo("cms.game-asset"));
+                Assert.That(json["Components"][0]["$type"].Value<string>(), Is.EqualTo("cms.baked-entity-prefab"));
+
+                json["$type"] = nameof(GameAsset);
+                json["Components"][0]["$type"] = nameof(BakedEntityPrefab_GAC);
+                copy = (GameAsset)GameAssetJson.FromJObject(json);
+                Assert.That(copy.Components[0], Is.TypeOf<BakedEntityPrefab_GAC>());
+                var rewritten = copy.ToJson();
+                Assert.That(rewritten, Does.Contain("\"cms.game-asset\"").And.Contain("\"cms.baked-entity-prefab\""));
+                Assert.That(rewritten, Does.Not.Contain("\"GameAsset\"").And.Not.Contain("\"BakedEntityPrefab_GAC\""));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(copy);
+                UnityEngine.Object.DestroyImmediate(asset);
+            }
+        }
+
+        [Test]
+        public void GameAssetJson_CanonicalizesRawPrefabOverridesWithoutChangingAsset()
+        {
+            using var catalog = UseGameAssetCatalog();
             var asset = ScriptableObject.CreateInstance<GameAsset>();
             try
             {
-                asset.ResetToDefault(
-                    new GameAssetKey("test", "asset", "strict_alias", "0.0.0"));
-                var json = JObject.Parse(asset.ToJson());
-                json["$type"] = "System.Version";
+                var baseKey = new GameAssetKey("test", "asset", "base", "0.0.0");
+                asset.ResetToDefault(new GameAssetKey("test", "asset", "variant", "0.0.0"));
+                asset.Prefab = new GameAssetPrefab
+                {
+                    Base = baseKey,
+                    RemovedComponents = new List<string> { nameof(BakedEntityPrefab_GAC) },
+                    OverrideComponents = new List<JObject> { new() { ["$type"] = nameof(BakedEntityPrefab_GAC) } },
+                    OverrideFields = new Dictionary<string, JToken> { ["/BakedEntityPrefab_GAC/Prefab"] = "2026-11-25T12:00:00Z" },
+                };
 
-                Assert.Throws<JsonSerializationException>(
-                    () => GameAssetJson.FromJObject(json));
+                var written = asset.ToJson(pretty: false);
+                Assert.That(written, Does.Not.Contain("\n"));
+                Assert.That(written, Does.Contain("\"2026-11-25T12:00:00Z\""));
+                var json = JObject.Parse(written);
+                Assert.That(json["Prefab"]["RemovedComponents"][0].Value<string>(), Is.EqualTo("cms.baked-entity-prefab"));
+                Assert.That(json["Prefab"]["OverrideComponents"][0]["$type"].Value<string>(), Is.EqualTo("cms.baked-entity-prefab"));
+                Assert.That(json["Prefab"]["OverrideFields"]["/cms.baked-entity-prefab/Prefab"], Is.Not.Null);
+                Assert.That(asset.Prefab.RemovedComponents[0], Is.EqualTo(nameof(BakedEntityPrefab_GAC)));
+                Assert.That(asset.Prefab.OverrideComponents[0]["$type"].Value<string>(), Is.EqualTo(nameof(BakedEntityPrefab_GAC)));
+                Assert.That(asset.Prefab.OverrideFields.ContainsKey("/BakedEntityPrefab_GAC/Prefab"), Is.True);
             }
             finally
             {
@@ -70,15 +121,52 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
-        public void GameAssetJson_RejectsRegisteredRuntimeTypeOutsideAssetHierarchy()
+        public void DocumentNormalizerCanonicalizesTypeNameOverrideValues()
         {
+            using var catalog = UseGameAssetCatalog();
+            const string formerPath = "/BakedEntityPrefab_GAC/$type";
+            const string activePath = "/cms.baked-entity-prefab/$type";
+            var fields = new JObject { [formerPath] = nameof(BakedEntityPrefab_GAC) };
+            var document = new JObject { ["Prefab"] = new JObject { ["OverrideFields"] = fields } };
+
+            var copy = GameAssetDocumentComposer.NormalizeTypeNames(document);
+
+            Assert.That(copy["Prefab"]["OverrideFields"][activePath].Value<string>(), Is.EqualTo("cms.baked-entity-prefab"));
+            Assert.That(fields[formerPath].Value<string>(), Is.EqualTo(nameof(BakedEntityPrefab_GAC)));
+        }
+
+        [Test]
+        public void DocumentNormalizerReportsMalformedTypeMetadataWithoutClassifyingItAsUnknown()
+        {
+            var document = new JObject { ["Components"] = new JArray(new JObject { ["$type"] = new JArray() }) };
+
+            var exception = Assert.Throws<JsonSerializationException>(() => GameAssetDocumentComposer.NormalizeTypeNames(document));
+
+            Assert.That(exception.Message, Does.Contain("Components[0].$type"));
+        }
+
+        [Test]
+        public void GameAssetJson_RejectsUnknownRootTypeAlias() => AssertRootTypeRejected("System.Version", "strict_alias");
+
+        [Test]
+        public void GameAssetJson_RejectsRegisteredRuntimeTypeOutsideAssetHierarchy() => AssertRootTypeRejected(nameof(CmsHardeningRuntimeComponent), "wrong_domain");
+
+        [Test]
+        public void GameAssetJson_RejectsAssemblyQualifiedRootType() => AssertRootTypeRejected("cms.game-asset, DingoGameObjectsCMS", "strict_alias");
+
+        [TestCase("cms.baked-entity-prefab")]
+        [TestCase("cms.baked-entity-prefab-converter")]
+        public void GameAssetJson_RejectsRegisteredNonRootContentType(string typeName) => AssertRootTypeRejected(typeName, "wrong_domain");
+
+        private static void AssertRootTypeRejected(string typeName, string key)
+        {
+            using var catalog = UseGameAssetCatalog();
             var asset = ScriptableObject.CreateInstance<GameAsset>();
             try
             {
-                asset.ResetToDefault(
-                    new GameAssetKey("test", "asset", "wrong_domain", "0.0.0"));
+                asset.ResetToDefault(new GameAssetKey("test", "asset", key, "0.0.0"));
                 var json = JObject.Parse(asset.ToJson());
-                json["$type"] = nameof(CmsHardeningRuntimeComponent);
+                json["$type"] = typeName;
 
                 Assert.Throws<JsonSerializationException>(
                     () => GameAssetJson.FromJObject(json));
@@ -324,11 +412,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void ChildrenView_IsLiveButCannotBeCastBackToMutableList()
         {
-            using var world = new World(nameof(ChildrenView_IsLiveButCannotBeCastBackToMutableList));
-            var store = new RuntimeStore(
-                new FixedString32Bytes("readonly-children"),
-                StoreRealm.Server,
-                world);
+            using var scope = new RuntimeSessionTestScope();
+            var store = scope.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes("readonly-children"));
             var list = new List<long> { 2, 3 };
             TakePrivateField<Dictionary<long, List<long>>>(
                 store,
@@ -346,11 +431,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void RootLookup_HandlesHierarchyDeeperThanPreviousHardLimit()
         {
-            using var world = new World(nameof(RootLookup_HandlesHierarchyDeeperThanPreviousHardLimit));
-            var store = new RuntimeStore(
-                new FixedString32Bytes("deep-hierarchy"),
-                StoreRealm.Server,
-                world);
+            using var scope = new RuntimeSessionTestScope();
+            var store = scope.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes("deep-hierarchy"));
             var parents = TakePrivateField<Dictionary<long, long>>(
                 store,
                 "_parentByChild");
@@ -390,6 +472,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 Directory.Delete(root, recursive: true);
             }
+        }
+
+        private static IDisposable UseGameAssetCatalog()
+        {
+            return ContentTypeCatalog.PushForTests(new[]
+            {
+                new ContentTypeCatalogEntry("cms.game-asset", ContentTypeKind.Root, typeof(GameAsset), nameof(GameAsset)),
+                new ContentTypeCatalogEntry("cms.baked-entity-prefab", ContentTypeKind.Component, typeof(BakedEntityPrefab_GAC), nameof(BakedEntityPrefab_GAC)),
+                new ContentTypeCatalogEntry("cms.baked-entity-prefab-converter", ContentTypeKind.Converter, typeof(BakedEntityPrefabConverter), nameof(BakedEntityPrefabConverter)),
+            });
         }
 
         private static string CreateTempDirectory()

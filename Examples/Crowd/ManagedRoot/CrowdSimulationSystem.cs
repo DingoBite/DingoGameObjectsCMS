@@ -5,6 +5,7 @@ using Unity.Transforms;
 namespace DingoGameObjectsCMS.Examples.Crowd.ManagedRoot
 {
     [UpdateInGroup(typeof(FixedStepSimulationSystemGroup))]
+    [DisableAutoCreation]
     public partial class CrowdSimulationSystem : SystemBase
     {
         protected override void OnUpdate()

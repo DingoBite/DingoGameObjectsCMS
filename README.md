@@ -22,17 +22,92 @@ Compare a captured catalog with a newly prepared one through `GameAssetLibraryLo
 
 For the opt-in high-cardinality DOTS profile, see [DOTS + RuntimeStore Integration](DOTS_INTEGRATION.md).
 
+[Authoring capabilities and entry points](AUTHORING_CAPABILITIES.md) cover observation, generated materialization, checkpoint, and verification.
+
+## Session context
+
+The composition root creates a `RuntimeSessionContext` from `RuntimeSessionOptions` with a fixed role, a live ECS `World`, prepared `GameAssetRuntimeEnvironment`, and an explicit ID allocation mode. One context holds the server and client realms of a listen host. Independent worlds can have separate contexts. Dispose the context before disposing its world or shared content environment.
+
+`SessionId` addresses the context inside the selected process. The Editor reserves distinct IDs for every managed domain through Unity `SessionState`. Capture the address returned by the inspector. After an assembly or Play Mode domain reload, enumerate live sessions again to obtain a current address.
+
+Call `BeginLife()` before preparing or publishing stores. `Execution` exposes observable role, phase, readiness and realm state. `Stores.ActiveBind(storeId)` follows the active Store within the context. `TryCreateStoreHandle` captures the current life and Store slot. Resolve a handle against its owning context only.
+
+Attach domains to their context or life through `Domains`. Register life-bound resources, cleanup and unsubscriptions with `RuntimeSessionLife`. A life transition retires its published stores, ends its active bindings and invalidates its notification suspension tokens. Synchronous Store publication and flush hold the life in place until their work completes.
+
+Restore and replica snapshots prepare a cohort of Stores in the current life.
+Publish the cohort through its registry after validation.
+Restore can explicitly open a new life and transfer the prepared cohort to it.
+Capture the originating life and a Store handle before scheduling asynchronous work.
+Check that life and resolve the handle again before applying its result.
+
+Local Store epochs advance across contexts in the process.
+Replica Store generations use the remote authority's values.
+
+CMS ECS systems find the session from their own World binding.
+An unbound World skips session work. Disposing a bound World closes its context.
+The same World can host a new context after the previous one closes.
+
+Build the content environment with the installed base package root and the assets root.
+The environment pins its content type catalog hash.
+Each session owns its named realm locks, even when sessions share the prepared environment.
+Use GameAssetInstanceFactory.CreateForStore to allocate identifiers under the Store owner's identity.
+
+Build RuntimeProtocolContext with the originating RuntimeSessionLife.
+The protocol uses that registry for baseline, delta and command targets.
+Attach the selected IRuntimeTransport to the CMS protocol endpoint.
+The composing owner starts, polls and stops its adapters. Each adapter carries
+its own connection identity and callbacks. Store coordinators belong to the
+RuntimeSessionLife. Suspend and resume can retain the adapter connection while
+replacing the Store life and renegotiating the CMS session ID.
+
+`RuntimeSessionDirectory.Capture()`, `Opened` and `Closed` expose diagnostic snapshots. Keep runtime dependencies on the context provided by composition.
+
+Prepare and publish a Store through its owning life. Restoration can open a new life and transfer a prepared cohort at commit. Register deferred work with its life and carry the ownership token into callbacks.
+
 ## Why this solution is valuable
 
 - **Content-first architecture.** Gameplay is described by assets and runtime components instead of growing scene-specific MonoBehaviour graphs.
 - **Versioning is part of the model.** Assets carry both `GameAssetKey` and `GUID`, so you can evolve data shape through new asset versions instead of breaking old saves and profiles.
 - **One model, many targets.** The same runtime object can become an ECS entity, a network payload, a persistent root object, or a mod asset.
 - **Explicit runtime state.** Game state is stored in `RuntimeStore` trees instead of being scattered across scenes.
-- **Static data platform.** `RuntimeStores` can hold both server and client realms at the same time, while `RuntimeExecutionContext` selects the active side for high-level code.
+- **Session-scoped data.** One context owns both Store realms and selects the active realm through its execution state.
 - **Dirty-by-design.** Stores accumulate structural and component-level changes as separate streams, so you do not need to re-send or rebuild the whole world every time.
-- **Serialization is decoupled from networking.** Runtime serialization is abstracted behind `IRuntimePayloadSerializer`, and the Mirror layer works on top of that abstraction.
+- **Serialization is decoupled from networking.** Runtime serialization is abstracted behind `IRuntimePayloadSerializer`, and the CMS protocol works on top of that abstraction.
 - **Mod-friendly storage.** The external base package and optional mod packages use the same keys, serialization rules, and resolver.
 - **Flexible runtime authoring.** The same approach can model authored content and runtime-created domain objects such as settings, profiles, meta progression, and saves.
+
+## Assemblies
+
+| Assembly | Scope |
+| --- | --- |
+| `DingoGameObjectsCMS` | Player and Editor. Content, serialization, stores, runtime schemas and the byte-oriented network protocol. |
+| `DingoGameObjectsCMS.Transport.UnityTransport` | Unity Transport adapter for UDP sessions. |
+| `DingoGameObjectsCMS.Transport.Steam` | Steam Networking Sockets adapter for Steam sessions. |
+| `DingoGameObjectsCMS.Editor` | Editor authoring, import and generation. |
+| `DingoGameObjectsCMS.Examples` | Editor examples. Example ECS systems use `[DisableAutoCreation]`. |
+| `DingoGameObjectsCMS.Benchmarks` | Editor and dedicated players built with `DINGOCMS_BENCHMARKS`. |
+| `DingoGameObjectsCMS.Tests.Editor` | Editor tests with an explicit assembly reference from consumers. |
+| `DingoGameObjectsCMS.Tests.Fixtures` | Unity-attachable fixtures with `UNITY_INCLUDE_TESTS`. |
+
+Runtime assembly names exclude `Test` and the `.Editor` suffix. Editor tools end in `.Editor` and test assemblies contain `.Tests.`. Use `.asmref` for folder references. Runtime assemblies depend on runtime assemblies. `InternalsVisibleTo` is allowed within the CMS module.
+
+## Content type names
+
+Each concrete content root, component and authoring converter in the generator scope declares `[ContentTypeName]`. Use two lowercase kebab-case segments, `domain.name`, up to 64 characters. The `cms` domain belongs to the SDK. An active name stays stable when its CLR type moves or is renamed. Define verified previous JSON names in `FormerNames`. All active names and aliases share one unique namespace.
+
+The project generator writes the active name, kind, `typeof(T)`, aliases, hash and CLR identity ledger. Use the project's generator binding to update the table. Use `[MovedFrom]` with the previous CLR namespace, class and assembly before moving or renaming a type. The ledger makes generation fail if a CLR move lacks the corresponding attribute.
+
+Run the Diggers binding from the Unity project root.
+
+```powershell
+unity run . --editor-version 6000.5.7f1 -- -executeMethod Diggers.GameComponents.Gameplay.Editor.ContentTypeNamesGeneration.Generate
+```
+
+The same binding is available under **Diggers → Code Generation → Generate Content Type Catalog**. `AreOutputsCurrent()` checks the generated file, and the build preprocessor requires current output.
+
+Install the generated table at project bootstrap before loading content. Initialization verifies attribute bindings and recomputes its SHA-256 digest from kinds, active names and aliases in ordinal order. CLR names and assemblies are outside that digest. Readers accept former names and report each alias once per session. Unknown names produce a diagnostic with the module, asset key, document path and JSON path, then skip that document. Writers use active names in `$type` and composition selectors.
+
+The session handshake checks `RuntimeProtocol.VERSION` and `ContentTypeCatalogHash` before admitting a peer. The version 2 module manifest lists the distinct active names actually used by that module in ordinal order. Modules with a version 1 manifest still mount and resolve type names while reading their documents. Use an authoring changeset to migrate former names in external content, publish it, and regenerate packaged data and indices.
 
 ## Core concepts
 
@@ -122,11 +197,11 @@ Components are addressed by `$type` alias; a component in `OverrideComponents` r
 ```json
 "Prefab": {
   "Base": { "Mod": "base", "Type": "static", "Key": "tavern_mage", "Version": "0.0.0" },
-  "OverrideFields": { "/UnitStack_GAC/InitialMemberCount": 1 }
+  "OverrideFields": { "/units.stack/InitialMemberCount": 1 }
 }
 ```
 
-A `..` segment walks one level up, so a sibling component is `/A_GAC/../B_GAC/Field` and a document root field is `/../Surfaces/0/Width`. Identity and composition properties stay unreachable however the path gets to them.
+A `..` segment walks one level up, so a sibling component is `/example.first/../example.second/Field` and a document root field is `/../Surfaces/0/Width`. Identity and composition properties stay unreachable however the path gets to them.
 
 A path reaches any nested leaf, so overriding one field never means restating its parent. A value is replaced as a whole — there is no deep merge — which keeps a collection override atomic exactly like the runtime patch lane. `OverrideFields` is applied in ordinal path order, so the result never depends on the order the document happened to list the paths in.
 
@@ -197,56 +272,19 @@ Removal supports multiple modes:
 
 This gives you more than an entity list. It gives you a hierarchical runtime world model.
 
-### `RuntimeStores`
+### `RuntimeStoreRegistry`
 
-`RuntimeStores` is the static data platform entry point.
+The registry belongs to a `RuntimeSessionContext`. It owns stores in both realms, their net directions and the slots used to resolve generations. Store creation and preparation require a current life in the context's ECS World.
 
-Responsibilities:
+Protocol, checkpoint and ECS code use an explicit realm on the owning registry. Phase-aware application code reads `context.Execution` for the current phase, role, realms and mutation rights.
 
-- store all server-side `RuntimeStore` instances
-- store all client-side `RuntimeStore` instances
-- keep net-direction metadata
-- hold the ECS `World` used by newly created stores
+### Active Store bindings
 
+Pass `context.Stores.ActiveBind(storeId)` into models and views that follow the active realm. The `IReadonlyBind<RuntimeStore>` value is null until the corresponding Store is published. Binding follows replica readiness and life changes within the same context.
 
-Before creating or resolving stores you must call `RuntimeStores.SetupWorld(world)`. Store creation is fail-fast if no valid `World` has been registered.
+Use `RuntimeStoreHandle` for work that can continue past a callback or await. A handle carries the owning session, life and Store generation.
 
-This layer is intentionally low-level. It knows about both realms at once and is used by infrastructure such as replication and ECS linkage.
-
-### `RuntimeExecutionContext`
-
-`RuntimeExecutionContext` is the high-level execution selector on top of `RuntimeStores`.
-
-It exposes:
-
-- current execution phase
-- stable runtime role
-- active read realm
-- active write realm
-- whether store mutation is allowed
-- active store dictionary for the current phase
-
-This allows project code to react to runtime role changes without hard-coding `ServerStores` versus `ClientStores` everywhere.
-
-### `RS`
-
-`RS` is the narrow high-level access point for application/domain code.
-
-Usage model:
-
-- call `RS.Bind(storeId)`
-- receive an `IReadonlyBind<RuntimeStore>`
-- read the current active store from `bind.V`
-
-`RS` resolves the store through `RuntimeExecutionContext`, reads only the already existing store in the active realm, and automatically rebinds when the active execution side changes.
-
-If `bind.V == null`, the store has not been built or injected yet by another layer. Explicit store creation/loading should go through infrastructure code such as `RuntimeStores` or `RS.Set(...)`.
-
-
-Recommended rule:
-
-- infrastructure may talk to `RuntimeStores` explicitly;
-- high-level models, binders, and view code should prefer `RS`.
+In the profiles example, create one `ProfilesModel(context)` in the composition root and pass it to `ProfilesStateElement.Initialize` before activating the view. Profile rows read the model from their parent panel.
 
 ### Dirty model
 
@@ -315,7 +353,7 @@ Projection hooks resolve cross-store references through
 never falls back to live stores outside that cohort. The scope is released even
 if projection fails; ordinary projection continues to resolve active stores.
 Preparing a checkpoint therefore does not publish its stores or expose a
-partially restored graph through `RS`.
+partially restored graph through an active Store binding.
 
 Restore publication commits the entire scoped cohort to its realm before
 notifying binding observers. If an observer throws, publication still retires
@@ -396,7 +434,7 @@ Serialization is built around `IRuntimePayloadSerializer`.
 Why this matters:
 
 - the runtime layer does not depend on a concrete format;
-- Mirror is not the owner of serialization;
+- CMS owns serialization;
 - the current JSON implementation can later be replaced by a binary or other optimized format.
 
 Current state:
@@ -417,7 +455,7 @@ It is compiled into the player and is used for:
 - network replication of runtime components;
 - deserialization of runtime components by `compTypeId`.
 
-Entries contain only the compact payload `Id` and a direct `RuntimeType = typeof(T)`. The CLR `Type` itself is the generator and runtime identity; there is no string component key, type name, assembly name, or alias contract. Removed slots are retained only as numeric `ReservedIds`, without removed CLR metadata. `RegistryHash` covers the active `Type -> Id` table and numeric reservations and is intended for compatibility checks between builds. Runtime never reads this table from JSON or discovers component types with reflection.
+Entries contain the compact `Id` and a direct `RuntimeType = typeof(T)`. Runtime, replay and generation resolve each numeric ID through its compiled type. Removed slots become numeric `ReservedIds`. `RegistryHash` fingerprints the active table and reservations for compatibility between builds. A relocated component can declare `RuntimeComponentRegistryIdentity` with its exact previous assembly and full name to keep the archived fingerprint. The attribute applies only to hashing, and the compiled table continues to resolve the current type.
 
 `GameRuntimeObject` and `GameRuntimeCommand` JSON encode each component as an explicit numeric `TypeId` plus `Payload`. They do not use Json.NET `$type`, a serialization binder, CLR names, assembly names, runtime assembly scans, or legacy aliases.
 
@@ -490,16 +528,22 @@ identities remain unchanged; array layouts have their own fingerprint kind.
 
 ## Network synchronization
 
-Mirror is the transport/framework; the DingoCMS runtime protocol synchronizes
-authoritative `RuntimeStore` generations through the `RuntimeProtocol*` stack.
-A strict session manifest validates the protocol version, build, runtime schema,
-and exact GA catalog before a replica store is created. There is one current
-protocol implementation and no compatibility adapter for older wire contracts.
-The complete session manifest must fit one reliable Mirror message. The endpoint
-measures its packed wire size, including its message identity, against the active
-transport budget before the handshake reaches `ManifestSent`. An oversized or
-unencodable manifest is rejected immediately with `InvalidManifest`; it cannot
-start replica creation or wait silently for a baseline.
+The CMS protocol synchronizes authoritative RuntimeStore generations through the
+RuntimeProtocol coordinators. IRuntimeTransport carries owned byte datagrams through
+the same framed protocol in memory, over Unity Transport UDP, or through Steam.
+A handshake checks the logical instance key, wire version, protocol descriptor and
+exact catalog before the replica publishes a baseline. Each authority lifespan
+has a new GUID and each connection and Store life negotiates a new session ID.
+
+The manifest is measured as a complete encoded CMS message before ManifestSent.
+The maximum supported logical reliable datagram is 4 MiB. The endpoint fragments
+a larger-than-packet manifest into packets that fit the adapter's reliable limit,
+then reassembles them in order using a bounded buffer and a 10-second deadline.
+A manifest above the logical cap receives InvalidManifest. Application messages
+fit one reliable packet after the 28-byte CMS header and 2-byte application kind.
+Reliable retry queues cap each connection at 32 MiB and 32,768 packets.
+An exhausted reliable queue or 15 seconds without queue progress ends the link.
+Transport custody is independent of Store publication and its protocol ACK.
 Parent-first binary baselines and ordered reliable deltas are staged and
 published atomically. Delivery sequence, baseline id, store revision, ACK,
 bounded pending queues, and resync are independent protocol concepts.
@@ -512,19 +556,15 @@ retire the active cohort. Protocol coordinators log a committed notification
 failure and finish checkpoint commit, receiver acknowledgement and readiness.
 Failures before publication retain the staging rejection/resync path.
 
-Gameplay composition owns a `DingoNetworkManager.BindRuntimeProtocol` binding.
-Its returned `DingoRuntimeProtocolBinding` is disposed before the checkpoint
-owners, stores and ECS World it borrows. Retirement clears the factory, command
-getter and both endpoint references first, attempts every endpoint cleanup, and
-stops the owning manager's Mirror session. A deferred transport disconnect is
-completed locally before borrowed gameplay dependencies can retire. Cleanup
-failures remain observable. Rebinding first retires the previous registration,
-endpoints and owning Mirror session; cleanup failure prevents publication of the
-replacement. Disposing an older binding preserves a replacement binding; the
-existing individual setters first retire an owned registration before selecting
-unowned configuration. Null replacements preserve the current owner. Either
-order of the two setters can then configure the complete unowned pair; cleanup
-failure prevents the replacement setter from publishing its delegate.
+Gameplay composition owns RuntimeStoreNetServer and RuntimeStoreNetClient and
+attaches its adapters before opening addresses. The SDK endpoints subscribe to
+their adapters and agree a participant connection before accepting application
+controls. Owners suspend the endpoints before retiring their old Store life and
+resume with the successor context. The owner registers life-transition control
+kinds through AllowRetainedApplicationMessage before attaching transports. Those
+controls retain their confirmed connection across the transition. Other traffic
+carries the newly negotiated Store session ID, and retired-session frames are discarded. Dispose
+the endpoints and adapters before tearing down their borrowed gameplay dependencies.
 Client coordinators likewise clear only their own outbound command dispatcher,
 so late disposal cannot disconnect a replacement coordinator from the bus.
 
@@ -731,7 +771,7 @@ Server publication preflights the packed wire budget for all chosen recipients
 before consuming any sequence. Reentrant server publication returns zero accepted
 recipients immediately; it does not queue a later publication or reorder fanout.
 
-Protocol version 6 checks independent `CommandCatalogHash` and
+Protocol version 6 introduced independent checks for `CommandCatalogHash` and
 `ServerCommandCatalogHash` alongside the existing Input catalog. Ordinary
 requests, their results, and server commands carry the session identity. Old
 sessions cannot complete replacement requests. Disposed or replaced registration
@@ -819,21 +859,22 @@ Notes:
 ### Packages and external libraries
 
 - `Unity.Entities` / `Unity.Collections` — ECS bridge
-- `Mirror` — networking layer for `Mirror/`
+- `Protocol` — runtime session protocol, replication and framing
+- `Transport` and `Adapters` — transport contract and its implementations
 - `Newtonsoft.Json` — default serialization and mod JSON
 - `NaughtyAttributes` — editor UX
 
 ## Limitations and trade-offs
 
 - the framework intentionally adds its own runtime layer on top of ECS instead of replacing ECS;
-- high-level code is expected to go through `RuntimeExecutionContext` / `RS`, while low-level infrastructure may still work with explicit realms;
+- application code uses the owning context's execution and bindings. Infrastructure can address an explicit realm on the same registry.
 - generated serialization schemas must stay up to date and checked in;
 - owned schema captures and prepared in-place installation are documented in [Schema values](RuntimeObjects/Overrides/SCHEMA_VALUES.md);
 - selected-component completed history, immutable leases and declared memory budgeting are documented in [Temporal history](RuntimeObjects/Temporal/TEMPORAL_HISTORY.md);
 - independent confirmed roots, private copy-on-first-write and immutable prediction candidates are documented in [Temporal state](RuntimeObjects/Temporal/TEMPORAL_STATE.md);
 - guarded value-only Store installation, explicit write admission, local cohort notifications, recovery and confirmed export reads are documented in [Temporal publication](RuntimeObjects/Temporal/TEMPORAL_PUBLICATION.md); structural presence restore remains separate;
 - a full persistence service is not included out of the box;
-- the Mirror layer is optional, but if you use it, you must respect the snapshot/delta contract;
+- network sessions use the SDK baseline and delta contract across the selected adapter;
 - versioning helps with shape evolution, but migration policy still has to be designed at the project level.
 
 ## When this approach shines

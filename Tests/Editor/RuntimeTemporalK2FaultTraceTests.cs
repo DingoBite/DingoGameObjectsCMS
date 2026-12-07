@@ -1,10 +1,10 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
 using System.Linq;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
+using DingoGameObjectsCMS.Transport;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
-using Mirror;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -180,7 +180,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(harness.Receiver.IsRecovering, Is.False);
             Assert.That(harness.Sender.NeedsAbsolute, Is.False);
             Assert.That(harness.Receiver.RetiredThrough, Is.GreaterThanOrEqualTo(lostIdentity.Sequence));
-            Assert.That(harness.Transport.Records.Where(value => value.Info.MessageType == typeof(RtCoherentSampleRecovery) || value.Info.MessageType == typeof(RtCoherentSampleRetirement) || value.Info.MessageType == typeof(RtCoherentSampleDecoded)).All(value => value.Info.Channel == Channels.Reliable), Is.True);
+            Assert.That(harness.Transport.Records.Where(value => value.Info.MessageType == typeof(RtCoherentSampleRecovery) || value.Info.MessageType == typeof(RtCoherentSampleRetirement) || value.Info.MessageType == typeof(RtCoherentSampleDecoded)).All(value => value.Info.Channel == RuntimeTransportDelivery.ReliableOrdered), Is.True);
             Assert.That(harness.Apply(107), Is.EqualTo(RuntimeTemporalHistoryResult.Success));
             harness.Drain();
             Assert.That(harness.ReadClientState(), Is.EqualTo(harness.ReadServerState()));
@@ -342,11 +342,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private static RuntimeTemporalFaultRecord[] InputOffers(RuntimeTemporalK2Harness harness) => harness.Transport.Records.Where(value => value.Info.MessageType == typeof(RtTickInputPacket) && value.CopyIndex == 0).ToArray();
         private static RuntimeInputConsumptionTestTransition Edge(RuntimeInputConsumptionTestTransitionKind kind, int aim, ulong tick = 100) => new(kind, aim, tick);
 
-        private static T Read<T>(RuntimeTemporalFaultRecord record) where T : struct, NetworkMessage
+        private static T Read<T>(RuntimeTemporalFaultRecord record) where T : struct
         {
-            using var reader = NetworkReaderPool.Get(record.CopyWovenBytes());
-            Assert.That(NetworkMessages.UnpackId(reader, out var id), Is.True);
-            Assert.That(id, Is.EqualTo(NetworkMessageId<T>.Id));
+            var reader = new RuntimeWireReader(record.CopyWovenBytes());
+            Assert.That(RuntimeWireCodec.UnpackId(reader, out var id), Is.True);
+            Assert.That(id, Is.EqualTo(RuntimeWireCodec.GetMessageId<T>()));
             var value = reader.Read<T>();
             Assert.That(reader.Remaining, Is.Zero);
             return value;

@@ -8,6 +8,7 @@ using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
@@ -18,11 +19,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public Vector2Int Cell;
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public sealed class RuntimePatchCollectionFixture_GRC : GameRuntimeComponent
     {
         public List<RuntimePatchPlacementFixture> Placements;
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public sealed class RuntimePatchLegacyListFixture_GRC : GameRuntimeComponent
     {
         public List<Vector2Int> Cells;
@@ -34,6 +37,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public int BaseValue;
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public sealed class RuntimePatchInheritedFixture_GRC :
         RuntimePatchInheritedFixtureBase_GRC
     {
@@ -65,23 +69,41 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public enum RuntimePatchLayoutWideMode : int { Idle, Active }
     public enum RuntimePatchLayoutRemappedMode : byte { Idle, Active = 2 }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutInt_GRC : GameRuntimeComponent { public int Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutFloat_GRC : GameRuntimeComponent { public float Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutRenamed_GRC : GameRuntimeComponent { public int Amount; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutStruct_GRC : GameRuntimeComponent { public RuntimePatchLayoutIntPair Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutFloatStruct_GRC : GameRuntimeComponent { public RuntimePatchLayoutFloatPair Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutRenamedStruct_GRC : GameRuntimeComponent { public RuntimePatchLayoutRenamedPair Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutEquivalentStruct_GRC : GameRuntimeComponent { public RuntimePatchLayoutEquivalentPair Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutIntList_GRC : GameRuntimeComponent { public List<int> Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutFloatList_GRC : GameRuntimeComponent { public List<float> Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutStructList_GRC : GameRuntimeComponent { public List<RuntimePatchLayoutIntPair> Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutFloatStructList_GRC : GameRuntimeComponent { public List<RuntimePatchLayoutFloatPair> Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutEnum_GRC : GameRuntimeComponent { public RuntimePatchLayoutByteMode Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutWideEnum_GRC : GameRuntimeComponent { public RuntimePatchLayoutWideMode Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutRemappedEnum_GRC : GameRuntimeComponent { public RuntimePatchLayoutRemappedMode Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutIntArray_GRC : GameRuntimeComponent { public int[] Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutFloatArray_GRC : GameRuntimeComponent { public float[] Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutJaggedArray_GRC : GameRuntimeComponent { public int[][] Value; }
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchLayoutMultidimensionalArray_GRC : GameRuntimeComponent { public int[,] Value; }
 
     public struct RuntimePatchArrayValue
@@ -90,6 +112,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public float Weight;
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchArrayFixture_GRC : GameRuntimeComponent
     {
         public float[] Floats;
@@ -98,6 +121,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimePatchSchemaRestoreFixture_GRC : RuntimePatchInheritedFixtureBase_GRC
     {
         public RuntimePatchPlacementFixture Placement;

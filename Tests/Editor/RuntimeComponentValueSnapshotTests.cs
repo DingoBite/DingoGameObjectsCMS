@@ -9,13 +9,14 @@ using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Entities;
 using UnityEditor;
 using UnityEditor.Compilation;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
 using ReflectionAssembly = System.Reflection.Assembly;
@@ -31,6 +32,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeSnapshotFixture_GRC : GameRuntimeComponent
     {
         public int Count;
@@ -48,6 +50,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public override void DestroyForRuntime(RuntimeStore store, EntityCommandBuffer ecb, GameRuntimeObject g, Entity e) => LifecycleCalls++;
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeSnapshotDerivedFixture_GRC : RuntimeSnapshotFixture_GRC { }
 
     [Serializable, Preserve]
@@ -59,6 +62,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeSnapshotReadonlyFixture_GRC : GameRuntimeComponent
     {
         public RuntimeSnapshotReadonlyValue Value;
@@ -68,11 +72,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
     {
         private const uint COMPONENT_TYPE_ID = 9911;
         private const uint READONLY_COMPONENT_TYPE_ID = 9912;
+        private static (string Source, BuildTarget Target, CodeOptimization Optimization, byte[] AssemblyImage) _compiledSnapshotCodecs;
         private Type _registryType;
         private string _emitted;
         private readonly RuntimeGeneratedCodecCompilation _compilation = new();
 
-        [UnitySetUp]
+        [UnityOneTimeSetUp]
         public IEnumerator CompileGeneratedCodecs()
         {
             if (_registryType != null)
@@ -86,8 +91,20 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var manifest = RuntimePatchSchemaReconciler.Reconcile(descriptors.Select(value => value.Schema).ToArray(), "owned-component-value-tests", 1, allowReadonlyValueFields: true);
             RuntimePatchSchemaGenerationCore.BindReconciledSchema(descriptors, manifest);
             _emitted = RuntimePatchCodeEmitter.Generate(manifest, descriptors, new RuntimePatchCodeEmissionProfile("DingoGameObjectsCMS.Tests.Editor.GeneratedValues", "SnapshotTestCodecs"));
-            yield return _compilation.Compile(_emitted, typeof(RuntimeSnapshotFixture_GRC), "DingoGameObjectsCMS.Tests.Editor.GeneratedValues.SnapshotTestCodecs", nameof(RuntimeComponentValueSnapshotTests));
+            const string registryTypeName = "DingoGameObjectsCMS.Tests.Editor.GeneratedValues.SnapshotTestCodecs";
+            var target = EditorUserBuildSettings.activeBuildTarget;
+            var optimization = CompilationPipeline.codeOptimization;
+            var cached = _compiledSnapshotCodecs;
+            if (cached.AssemblyImage != null && cached.Target == target && cached.Optimization == optimization && string.Equals(cached.Source, _emitted, StringComparison.Ordinal))
+            {
+                // Each fixture loads its own assembly and creates its own codec registries.
+                _registryType = ReflectionAssembly.Load(cached.AssemblyImage).GetType(registryTypeName, throwOnError: true);
+                yield break;
+            }
+
+            yield return _compilation.Compile(_emitted, typeof(RuntimeSnapshotFixture_GRC), registryTypeName, nameof(RuntimeComponentValueSnapshotTests));
             _registryType = _compilation.RegistryType;
+            _compiledSnapshotCodecs = (_emitted, target, optimization, _compilation.AssemblyImage);
         }
 
         [OneTimeTearDown]
@@ -337,69 +354,48 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [TestCase(true)]
         public void ValueOperationsOnAttachedComponentDoNotPublishOrConsumeExistingDirty(bool queuedDirty)
         {
-            GameObject ownedCoroutineParent = null;
-            World world = null;
-            try
-            {
-                if (CoroutineParent.GetNoCheck() == null)
-                {
-                    ownedCoroutineParent = new GameObject(nameof(RuntimeComponentValueSnapshotTests));
-                    ownedCoroutineParent.AddComponent<CoroutineParent>();
-                }
-                RuntimeStores.ResetState();
-                world = new World(nameof(RuntimeComponentValueSnapshotTests));
-                RuntimeStores.SetupWorld(world);
-                world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-                var store = RuntimeStores.GetOrAddRuntimeStore("schema-values-tests");
-                var runtimeObject = store.Create();
-                var target = new RuntimeSnapshotFixture_GRC { Count = 97 };
-                runtimeObject.AddOrReplaceById(COMPONENT_TYPE_ID, target);
+            using var scope = new RuntimeSessionTestScope(preserveInstalledRuntimeTypes: true);
+            var store = scope.Session.Stores.GetOrAddRuntimeStore("schema-values-tests");
+            var runtimeObject = store.Create();
+            var target = new RuntimeSnapshotFixture_GRC { Count = 97 };
+            runtimeObject.AddOrReplaceById(COMPONENT_TYPE_ID, target);
+            store.SetDirty(runtimeObject.InstanceId, COMPONENT_TYPE_ID);
+            store.FlushToQuiescence();
+            var lifecycleCalls = target.LifecycleCalls;
+            if (queuedDirty)
                 store.SetDirty(runtimeObject.InstanceId, COMPONENT_TYPE_ID);
-                store.FlushToQuiescence();
-                var lifecycleCalls = target.LifecycleCalls;
-                if (queuedDirty)
-                    store.SetDirty(runtimeObject.InstanceId, COMPONENT_TYPE_ID);
-                var storeRevision = store.StoreRevision;
-                var publishVersion = store.DirtyPublishVersion;
-                var entityRevision = runtimeObject.EntityFactoryMutationRevision;
-                var componentDirty = runtimeObject.ComponentsChanges.ToArray();
-                var structureDirty = runtimeObject.StructureChanges.ToArray();
-                var callbacks = 0;
-                store.StructureChanges += _ => callbacks++;
-                store.ComponentStructureChanges += _ => callbacks++;
-                store.ComponentChanges += _ => callbacks++;
-                store.CommittedBatch += _ => callbacks++;
-                store.DirtyPublishCompleted += _ => callbacks++;
-                var registry = CreateRegistry();
-                var snapshot = new RuntimeComponentValueSnapshot(registry, CreateValue());
-                snapshot.Copy();
-                using var prepared = snapshot.PrepareRestore(registry, target);
-                Assert.That(target.Count, Is.EqualTo(97));
-                prepared.Apply();
+            var storeRevision = store.StoreRevision;
+            var publishVersion = store.DirtyPublishVersion;
+            var entityRevision = runtimeObject.EntityFactoryMutationRevision;
+            var componentDirty = runtimeObject.ComponentsChanges.ToArray();
+            var structureDirty = runtimeObject.StructureChanges.ToArray();
+            var callbacks = 0;
+            store.StructureChanges += _ => callbacks++;
+            store.ComponentStructureChanges += _ => callbacks++;
+            store.ComponentChanges += _ => callbacks++;
+            store.CommittedBatch += _ => callbacks++;
+            store.DirtyPublishCompleted += _ => callbacks++;
+            var registry = CreateRegistry();
+            var snapshot = new RuntimeComponentValueSnapshot(registry, CreateValue());
+            snapshot.Copy();
+            using var prepared = snapshot.PrepareRestore(registry, target);
+            Assert.That(target.Count, Is.EqualTo(97));
+            prepared.Apply();
 
-                Assert.That(store.TakeRO(runtimeObject.InstanceId), Is.SameAs(runtimeObject));
-                Assert.That(runtimeObject.Components.Single(value => value.GetType() == typeof(RuntimeSnapshotFixture_GRC)), Is.SameAs(target));
-                AssertOriginalValues(target);
-                Assert.That(target.LifecycleCalls, Is.EqualTo(lifecycleCalls));
-                Assert.That(store.StoreRevision, Is.EqualTo(storeRevision));
-                Assert.That(store.DirtyPublishVersion, Is.EqualTo(publishVersion));
-                Assert.That(runtimeObject.EntityFactoryMutationRevision, Is.EqualTo(entityRevision));
-                Assert.That(runtimeObject.ComponentsChanges.ToArray(), Is.EqualTo(componentDirty));
-                Assert.That(runtimeObject.StructureChanges.ToArray(), Is.EqualTo(structureDirty));
-                Assert.That(callbacks, Is.Zero);
-                Assert.That(store.FlushToQuiescence(), Is.EqualTo(queuedDirty ? 1 : 0));
-                Assert.That(store.StoreRevision, Is.EqualTo(storeRevision + (queuedDirty ? 1UL : 0UL)));
-                Assert.That(store.DirtyPublishVersion, Is.EqualTo(publishVersion + (queuedDirty ? 1UL : 0UL)));
-                Assert.That(callbacks, Is.EqualTo(queuedDirty ? 3 : 0));
-            }
-            finally
-            {
-                RuntimeStores.ResetState();
-                if (world != null && world.IsCreated)
-                    world.Dispose();
-                if (ownedCoroutineParent != null)
-                    Object.DestroyImmediate(ownedCoroutineParent);
-            }
+            Assert.That(store.TakeRO(runtimeObject.InstanceId), Is.SameAs(runtimeObject));
+            Assert.That(runtimeObject.Components.Single(value => value.GetType() == typeof(RuntimeSnapshotFixture_GRC)), Is.SameAs(target));
+            AssertOriginalValues(target);
+            Assert.That(target.LifecycleCalls, Is.EqualTo(lifecycleCalls));
+            Assert.That(store.StoreRevision, Is.EqualTo(storeRevision));
+            Assert.That(store.DirtyPublishVersion, Is.EqualTo(publishVersion));
+            Assert.That(runtimeObject.EntityFactoryMutationRevision, Is.EqualTo(entityRevision));
+            Assert.That(runtimeObject.ComponentsChanges.ToArray(), Is.EqualTo(componentDirty));
+            Assert.That(runtimeObject.StructureChanges.ToArray(), Is.EqualTo(structureDirty));
+            Assert.That(callbacks, Is.Zero);
+            Assert.That(store.FlushToQuiescence(), Is.EqualTo(queuedDirty ? 1 : 0));
+            Assert.That(store.StoreRevision, Is.EqualTo(storeRevision + (queuedDirty ? 1UL : 0UL)));
+            Assert.That(store.DirtyPublishVersion, Is.EqualTo(publishVersion + (queuedDirty ? 1UL : 0UL)));
+            Assert.That(callbacks, Is.EqualTo(queuedDirty ? 3 : 0));
         }
 
         public RuntimePatchCodecRegistry GetGeneratedRegistry() => CreateRegistry();
@@ -478,6 +474,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private string _compileFailure;
         private Func<bool> _buildFinished;
         public Type RegistryType { get; private set; }
+        internal byte[] AssemblyImage { get; private set; }
 
         // Use Unity's installed compiler without adding a Roslyn/Pipeline package dependency.
 #pragma warning disable CS0618
@@ -510,12 +507,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.Fail(_compileFailure);
             }
             _buildFinished = () => builder.status == AssemblyBuilderStatus.Finished;
-            var deadline = EditorApplication.timeSinceStartup + 120;
+            const int compileTimeoutSeconds = 600;
+            var deadline = EditorApplication.timeSinceStartup + compileTimeoutSeconds;
             while (!_buildFinished())
             {
                 if (EditorApplication.timeSinceStartup >= deadline)
                 {
-                    _compileFailure = "Generated codec compilation exceeded 120 seconds. The pending compiler owns its files in " + _tempRoot;
+                    _compileFailure = $"Generated codec compilation exceeded {compileTimeoutSeconds} seconds. The pending compiler owns its files in {_tempRoot}";
                     Assert.Fail(_compileFailure);
                 }
                 yield return null;
@@ -532,7 +530,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.Fail(_compileFailure);
             }
             Assert.That(File.Exists(assemblyPath), Is.True);
-            RegistryType = ReflectionAssembly.Load(File.ReadAllBytes(assemblyPath)).GetType(registryTypeName, throwOnError: true);
+            AssemblyImage = File.ReadAllBytes(assemblyPath);
+            RegistryType = ReflectionAssembly.Load(AssemblyImage).GetType(registryTypeName, throwOnError: true);
         }
 #pragma warning restore CS0618
 

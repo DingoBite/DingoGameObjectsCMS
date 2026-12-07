@@ -1,4 +1,5 @@
 using System;
+using UnityEngine.Scripting.APIUpdating;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
@@ -6,6 +7,7 @@ using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeCommandJournalTestCommand : GameRuntimeComponent, ICommandLogic, IRuntimeCommandJournalScopeProvider
     {
         public int Value;

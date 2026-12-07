@@ -12,8 +12,8 @@ using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
 using Newtonsoft.Json;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
-using Unity.Entities;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -31,10 +31,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private RuntimePatchCodecRegistry _registry;
         private GameObject _coroutineParent;
 
-        [UnitySetUp]
-        public IEnumerator SetUp()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generated.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void SetUp()
         {
-            yield return _generated.CompileGeneratedCodecs();
             _registry = _generated.GetGeneratedRegistry();
             if (CoroutineParent.GetNoCheck() == null)
             {
@@ -46,7 +48,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [TearDown]
         public void TearDown()
         {
-            RuntimeStores.ResetState();
             if (_coroutineParent != null)
                 Object.DestroyImmediate(_coroutineParent);
             _coroutineParent = null;
@@ -208,7 +209,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private readonly RuntimeTemporalReadLease _baseline;
         private readonly RuntimeStore _store;
         private readonly RuntimePatchCodecContext _context;
-        private readonly World _world;
+        private readonly RuntimeSessionTestScope _session;
         private readonly GameRuntimeObject[] _objects;
         private readonly RuntimeTemporalComponentHandle[] _components;
         private readonly Action<RuntimeSnapshotFixture_GRC> _mutate;
@@ -241,64 +242,69 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             _configuration = configuration;
             _allocationBytesCalibration = allocationBytesCalibration;
-            RuntimeStores.ResetState();
-            _world = new World(configuration.Name);
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _store = RuntimeStores.GetOrAddRuntimeStore("temporal-performance");
-            _objects = new GameRuntimeObject[configuration.Components];
-            _components = new RuntimeTemporalComponentHandle[configuration.Components];
-            var typeId = registry.Get(typeof(RuntimeSnapshotFixture_GRC)).ComponentTypeId;
-            for (var i = 0; i < _objects.Length; i++)
+            _session = new RuntimeSessionTestScope(label: configuration.Name, preserveInstalledRuntimeTypes: true);
+            try
             {
-                _objects[i] = _store.Create();
-                _objects[i].AddOrReplaceById(typeId, CreateValue(100 + i, configuration.PayloadIntegers));
-            }
-            _store.FlushToQuiescence();
-            _budget = new RuntimeTemporalHistoryBudget(MAX_RETAINED_BYTES, MAX_READ_LEASES);
-            _history = new RuntimeTemporalHistory(registry, _budget, configuration.RingCapacity, configuration.Components, new RuntimeTemporalStoreSelection(_store, typeof(RuntimeSnapshotFixture_GRC)));
-            for (var i = 0; i < _components.Length; i++)
-            {
-                Require(_history.TryEnrol<RuntimeSnapshotFixture_GRC>(_store, _objects[i].InstanceId, out _components[i]));
-            }
-            Require(_history.CaptureCompleted(++_boundary, out _capture));
-            Require(_history.TryCreateState(_capture, out _state));
-            Require(_state.TryReadHead(_state.Head, out var initial));
-            using (initial)
-            {
-                Require(_state.BeginConfirmed(default, ++_boundary, new[] { new RuntimeTemporalStoreRevision(_store, _store.StoreRevision) }, out var seed));
-                using (seed)
+                _store = _session.Session.Stores.GetOrAddRuntimeStore("temporal-performance");
+                _objects = new GameRuntimeObject[configuration.Components];
+                _components = new RuntimeTemporalComponentHandle[configuration.Components];
+                var typeId = registry.Get(typeof(RuntimeSnapshotFixture_GRC)).ComponentTypeId;
+                for (var i = 0; i < _objects.Length; i++)
                 {
-                    Require(seed.RestoreStructure(initial));
-                    Require(seed.CommitConfirmed(out _));
+                    _objects[i] = _store.Create();
+                    _objects[i].AddOrReplaceById(typeId, CreateValue(100 + i, configuration.PayloadIntegers));
                 }
-            }
-            Require(_state.TryReadConfirmed(_state.Confirmed, out _baseline));
-            for (var i = 1; i < configuration.RingCapacity; i++)
-            {
+                _store.FlushToQuiescence();
+                _budget = new RuntimeTemporalHistoryBudget(MAX_RETAINED_BYTES, MAX_READ_LEASES);
+                _history = new RuntimeTemporalHistory(registry, _budget, configuration.RingCapacity, configuration.Components, new RuntimeTemporalStoreSelection(_store, typeof(RuntimeSnapshotFixture_GRC)));
+                for (var i = 0; i < _components.Length; i++)
+                {
+                    Require(_history.TryEnrol<RuntimeSnapshotFixture_GRC>(_store, _objects[i].InstanceId, out _components[i]));
+                }
                 Require(_history.CaptureCompleted(++_boundary, out _capture));
+                Require(_history.TryCreateState(_capture, out _state));
+                Require(_state.TryReadHead(_state.Head, out var initial));
+                using (initial)
+                {
+                    Require(_state.BeginConfirmed(default, ++_boundary, new[] { new RuntimeTemporalStoreRevision(_store, _store.StoreRevision) }, out var seed));
+                    using (seed)
+                    {
+                        Require(seed.RestoreStructure(initial));
+                        Require(seed.CommitConfirmed(out _));
+                    }
+                }
+                Require(_state.TryReadConfirmed(_state.Confirmed, out _baseline));
+                for (var i = 1; i < configuration.RingCapacity; i++)
+                {
+                    Require(_history.CaptureCompleted(++_boundary, out _capture));
+                }
+                _context = RuntimePersistentPatchCodecContext.ForActiveRealm(_session.Session, _store.Realm);
+                _mutate = value => value.Count = _nextCount;
+                _restoreAction = RestoreClosedWorkspace;
+                _replayAction = ReplayCowWorkspace;
+                _sealAction = SealFrame;
+                _prepareAction = Prepare;
+                _commitAction = Commit;
+                _captureAction = Capture;
+                _readAction = ReadAllIndexed;
+                _noopAction = NoopRoundtrip;
+                AddSeries("restore_closed_workspace");
+                AddSeries("replay_cow_8_steps");
+                AddSeries("seal_sparse_frame");
+                AddSeries("prepare_publication");
+                AddSeries("commit_publication");
+                AddSeries("capture_full_typed_graph");
+                AddSeries("read_pin_and_copy_all_indexed");
+                AddSeries("noop_workspace_seal_prepare_commit");
+                _initialDeclaredBytes = _budget.RetainedBytes;
+                _allocationEventCalibration = RuntimeTemporalPerformanceEventCalibration.Create(ref _allocationRecorder, allocationBytesCalibration.CounterSupported);
+                ObserveBudget();
             }
-            _context = RuntimePersistentPatchCodecContext.ForActiveRealm(_store.Realm);
-            _mutate = value => value.Count = _nextCount;
-            _restoreAction = RestoreClosedWorkspace;
-            _replayAction = ReplayCowWorkspace;
-            _sealAction = SealFrame;
-            _prepareAction = Prepare;
-            _commitAction = Commit;
-            _captureAction = Capture;
-            _readAction = ReadAllIndexed;
-            _noopAction = NoopRoundtrip;
-            AddSeries("restore_closed_workspace");
-            AddSeries("replay_cow_8_steps");
-            AddSeries("seal_sparse_frame");
-            AddSeries("prepare_publication");
-            AddSeries("commit_publication");
-            AddSeries("capture_full_typed_graph");
-            AddSeries("read_pin_and_copy_all_indexed");
-            AddSeries("noop_workspace_seal_prepare_commit");
-            _initialDeclaredBytes = _budget.RetainedBytes;
-            _allocationEventCalibration = RuntimeTemporalPerformanceEventCalibration.Create(ref _allocationRecorder, allocationBytesCalibration.CounterSupported);
-            ObserveBudget();
+            catch
+            {
+                ReleaseResources();
+                throw;
+            }
         }
 
         public RuntimeTemporalPerformanceScenarioResult Run()
@@ -490,19 +496,28 @@ namespace DingoGameObjectsCMS.Tests.Editor
             if (_disposed)
                 return;
             _disposed = true;
-            if (_allocationRecorder.Valid)
-                _allocationRecorder.Dispose();
-            _plan?.Dispose();
-            _candidate?.Dispose();
-            _workspace?.Dispose();
-            _baseline?.Dispose();
-            _state?.Dispose();
-            _history?.Dispose();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            ReleaseResources();
             Assert.That(_budget.RetainedBytes, Is.Zero);
             Assert.That(_budget.ActiveReadLeases, Is.Zero);
+        }
+
+        private void ReleaseResources()
+        {
+            try
+            {
+                if (_allocationRecorder.Valid)
+                    _allocationRecorder.Dispose();
+                _plan?.Dispose();
+                _candidate?.Dispose();
+                _workspace?.Dispose();
+                _baseline?.Dispose();
+                _state?.Dispose();
+                _history?.Dispose();
+            }
+            finally
+            {
+                _session.Dispose();
+            }
         }
 
         private static RuntimeSnapshotFixture_GRC CreateValue(int count, int payloadIntegers)

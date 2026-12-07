@@ -1,0 +1,11 @@
+{
+  "name": "DingoGameObjectsCMS.Transport.UnityTransport",
+  "rootNamespace": "DingoGameObjectsCMS.Transport.UnityTransport",
+  "references": [
+    "DingoGameObjectsCMS",
+    "Unity.Collections",
+    "Unity.Networking.Transport"
+  ],
+  "allowUnsafeCode": true,
+  "autoReferenced": false
+}

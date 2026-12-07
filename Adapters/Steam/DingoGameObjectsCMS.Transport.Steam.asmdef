@@ -1,0 +1,15 @@
+{
+  "name": "DingoGameObjectsCMS.Transport.Steam",
+  "rootNamespace": "DingoGameObjectsCMS.Transport.Steam",
+  "references": [
+    "DingoGameObjectsCMS",
+    "com.rlabrecque.steamworks.net"
+  ],
+  "includePlatforms": [
+    "Editor",
+    "WindowsStandalone32",
+    "WindowsStandalone64"
+  ],
+  "allowUnsafeCode": true,
+  "autoReferenced": false
+}

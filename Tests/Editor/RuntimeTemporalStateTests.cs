@@ -8,8 +8,8 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.RuntimeObjects.Temporal;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
-using Unity.Entities;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
@@ -29,25 +29,24 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private GameRuntimeObject _secondObject;
         private RuntimeTemporalComponentHandle _first;
         private RuntimeTemporalComponentHandle _second;
-        private World _world;
+        private RuntimeSessionTestScope _session;
         private GameObject _ownedCoroutineParent;
 
-        [UnitySetUp]
-        public IEnumerator SetUp()
+        [UnityOneTimeSetUp]
+        public IEnumerator CompileGeneratedCodecs() => _generated.CompileGeneratedCodecs();
+
+        [SetUp]
+        public void SetUp()
         {
-            yield return _generated.CompileGeneratedCodecs();
             _registry = _generated.GetGeneratedRegistry();
             if (CoroutineParent.GetNoCheck() == null)
             {
                 _ownedCoroutineParent = new GameObject(nameof(RuntimeTemporalStateTests));
                 _ownedCoroutineParent.AddComponent<CoroutineParent>();
             }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeTemporalStateTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _firstStore = RuntimeStores.GetOrAddRuntimeStore("state-first");
-            _secondStore = RuntimeStores.GetOrAddRuntimeStore("state-second");
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeTemporalStateTests), preserveInstalledRuntimeTypes: true);
+            _firstStore = _session.Session.Stores.GetOrAddRuntimeStore("state-first");
+            _secondStore = _session.Session.Stores.GetOrAddRuntimeStore("state-second");
         }
 
         [TearDown]
@@ -58,9 +57,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _owned[index].Dispose();
             }
             _owned.Clear();
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
+            _session?.Dispose();
+            _session = null;
             if (_ownedCoroutineParent != null)
                 Object.DestroyImmediate(_ownedCoroutineParent);
             _ownedCoroutineParent = null;
@@ -130,7 +128,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 dependencies[1] = dependencies[0];
             else
             {
-                var unadopted = new RuntimeStore(_firstStore.Id, _firstStore.Realm, _world);
+                var unadopted = _firstStore.Registry.CreateDetachedStore(_firstStore.Id, _firstStore.Realm);
                 dependencies[0] = new RuntimeTemporalStoreRevision(unadopted, 10);
             }
             var before = _budget.RetainedBytes;
@@ -460,7 +458,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 else if (retirement == 1)
                     _history.Reset();
                 else
-                    RuntimeStores.ResetState();
+                    _session.Session.Dispose();
             });
 
             Assert.That(result, Is.EqualTo(RuntimeTemporalHistoryResult.StaleOperation));
@@ -579,14 +577,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
             AssertSuccess(workspace.Mutate<RuntimeSnapshotFixture_GRC>(_first, value => value.Count = 111));
             var candidate = Seal(workspace);
             var issued = ReadCandidate(candidate);
-            RuntimeStores.ResetState();
-            RuntimeStores.SetupWorld(_world);
-            RuntimeStores.SetRuntimeStore(_firstStore);
-            RuntimeStores.SetRuntimeStore(_secondStore);
+            var firstId = _firstStore.Id;
+            var secondId = _secondStore.Id;
+            _session.Session.Dispose();
+            var replacementStores = _session.AddPeer(RuntimeExecutionRole.OfflineAuthoritative).Stores;
+            _firstStore = replacementStores.GetOrAddRuntimeStore(firstId);
+            _secondStore = replacementStores.GetOrAddRuntimeStore(secondId);
             var current = CreateState();
 
-            Assert.That(_first.Epoch, Is.EqualTo(oldFirst.Epoch));
-            Assert.That(_first.StoreGeneration, Is.EqualTo(oldFirst.StoreGeneration));
+            Assert.That(_first.Epoch, Is.GreaterThan(oldFirst.Epoch));
+            Assert.That(_first.StoreGeneration, Is.GreaterThan(oldFirst.StoreGeneration));
             Assert.That(oldState.TryReadHead(oldHead, out _), Is.EqualTo(RuntimeTemporalHistoryResult.StaleOwner));
             Assert.That(oldState.BeginPrediction(oldConfirmed, 9, out _), Is.EqualTo(RuntimeTemporalHistoryResult.StaleOwner));
             Assert.That(candidate.TryRead(out _), Is.Not.EqualTo(RuntimeTemporalHistoryResult.Success));
@@ -609,7 +609,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var changed = old.Copy<RuntimeSnapshotFixture_GRC>(_first);
             changed.Count = 101;
             changed.Numbers[0] = 51;
-            var context = RuntimePersistentPatchCodecContext.ForActiveRealm(_firstStore.Realm);
+            var context = RuntimePersistentPatchCodecContext.ForActiveRealm(_firstStore.Context, _firstStore.Realm);
             var patch = _registry.Get(typeof(RuntimeSnapshotFixture_GRC)).BuildPatch(baseline, changed, context);
             var workspace = BeginConfirmed(state, confirmed, 9, 11);
 
@@ -633,7 +633,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var workspace = BeginConfirmed(state, confirmed, 9, 11);
             var patch = new ComponentPatch(_first.ComponentTypeId, ComponentPatchKind.Custom, new byte[] { 101, 51 });
 
-            AssertSuccess(workspace.ApplyPatch(_first, patch, RuntimePersistentPatchCodecContext.ForActiveRealm(_firstStore.Realm)));
+            AssertSuccess(workspace.ApplyPatch(_first, patch, RuntimePersistentPatchCodecContext.ForActiveRealm(_firstStore.Context, _firstStore.Realm)));
             AssertSuccess(workspace.CommitConfirmed(out _));
 
             Assert.That(ReadConfirmed(state).Copy<RuntimeSnapshotFixture_GRC>(_first).Count, Is.EqualTo(101));

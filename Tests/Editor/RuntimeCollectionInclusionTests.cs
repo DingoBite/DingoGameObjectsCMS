@@ -7,6 +7,7 @@ using DingoGameObjectsCMS.Stores;
 using DingoGameObjectsCMS.View;
 using DingoUnityExtensions;
 using DingoUnityExtensions.UnityViewProviders.Pools;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Entities;
 using UnityEngine;
@@ -56,6 +57,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     {
         private GameObject _root, _scheduler;
         private World _world;
+        private RuntimeSessionTestScope _session;
         private RuntimeStore _store;
         private InclusionTestCollection _collection;
 
@@ -67,11 +69,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 _scheduler = new GameObject("Inclusion test scheduler");
                 _scheduler.AddComponent<CoroutineParent>();
             }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeCollectionInclusionTests));
-            RuntimeStores.SetupWorld(_world);
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeCollectionInclusionTests), preserveInstalledRuntimeTypes: true);
+            _world = _session.World;
             _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            _store = RuntimeStores.GetOrAddRuntimeStore("collection-inclusion-tests");
+            _store = _session.Session.Stores.GetOrAddRuntimeStore("collection-inclusion-tests");
             _root = new GameObject(nameof(RuntimeCollectionInclusionTests));
             _collection = _root.AddComponent<InclusionTestCollection>();
             var prototype = new GameObject("Inclusion prototype");
@@ -85,9 +86,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             _collection?.Unbind();
             Object.DestroyImmediate(_root);
-            RuntimeStores.ResetState();
-            if (_world?.IsCreated == true)
-                _world.Dispose();
+            _session?.Dispose();
             if (_scheduler != null)
                 Object.DestroyImmediate(_scheduler);
         }

@@ -1,5 +1,4 @@
-using DingoGameObjectsCMS.RuntimeObjects;
-using DingoGameObjectsCMS.Stores;
+using DingoGameObjectsCMS.Sessions;
 using Unity.Entities;
 
 namespace DingoGameObjectsCMS.Systems
@@ -10,13 +9,16 @@ namespace DingoGameObjectsCMS.Systems
     {
         protected override void OnUpdate()
         {
-            FlushRealm(StoreRealm.Server);
-            FlushRealm(StoreRealm.Client);
+            if (!RuntimeSessionWorldBinding.TryGetStores(World, out var stores))
+                return;
+
+            FlushRealm(stores, StoreRealm.Server);
+            FlushRealm(stores, StoreRealm.Client);
         }
 
-        private void FlushRealm(StoreRealm realm)
+        private void FlushRealm(RuntimeStoreRegistry stores, StoreRealm realm)
         {
-            foreach (var store in RuntimeStores.EnumerateStores(realm))
+            foreach (var store in stores.EnumerateStores(realm))
             {
                 store.PruneDestroyedEntities(EntityManager);
                 store.FlushEntityHierarchy(EntityManager);

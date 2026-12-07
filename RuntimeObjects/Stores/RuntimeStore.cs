@@ -5,6 +5,7 @@ using Bind;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
+using DingoGameObjectsCMS.Sessions;
 using DingoGameObjectsCMS.Stores;
 using DingoProjectAppStructure.Core.Model;
 using DingoUnityExtensions;
@@ -43,8 +44,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public const long STORE_ROOT_OBJECT_ID = 0;
         public const long FIRST_USER_OBJECT_ID = STORE_ROOT_OBJECT_ID + 1;
 
-        private static readonly ProfilerMarker FLUSH_AND_COLLECTION_MARKER = new("SnakeAndMice.RuntimeStore.FlushAndCollection");
-        private static readonly ProfilerMarker STRUCTURAL_BURST_MARKER = new("SnakeAndMice.RuntimeStore.StructuralBurst");
+        public readonly string InspectionName;
+
+        private static readonly ProfilerMarker FLUSH_AND_COLLECTION_MARKER = new("DingoCMS.RuntimeStore.FlushAndCollection");
+        private static readonly ProfilerMarker STRUCTURAL_BURST_MARKER = new("DingoCMS.RuntimeStore.StructuralBurst");
         
         private readonly SafeMulticast<NativeArray<RuntimeStructureDirty>> _structureChangesDispatcher = new();
         private readonly SafeMulticast<NativeArray<ObjectStructDirty>> _componentStructureChangesDispatcher = new();
@@ -83,6 +86,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         }
 
         
+        private int _collectionObserverCount;
+        private ulong _collectionSequence;
+        private List<long> _collectionDescendantRemovals;
+        private (ulong, NativeArray<RuntimeStructureDirty>, NativeArray<ObjectStructDirty>, NativeArray<ObjectComponentDirty>, List<long>) _collectionChanges;
+        private RuntimeStoreCollectionPublication? _collectionPublication;
+
         public readonly FixedString32Bytes Id;
         public readonly StoreRealm Realm;
 
@@ -112,6 +121,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         private readonly HashSet<PresentationComponentDirtyKey> _presentationComponentChanges = new();
         private bool _scheduled;
         private bool _flushInProgress;
+        private bool _publishingDirtyStreams;
+        private bool _publishingDirtyCompletion;
         private bool _rescheduleRequested;
         private bool _suppressReplicationThisFlush;
         private ulong _netApplyTargetRevision;
@@ -129,7 +140,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public IReadonlyBind<IReadOnlyDictionary<long, GameRuntimeObject>> Parents => _parents;
         public bool ReplicationSuppressed => _suppressReplicationThisFlush;
         public bool IsFlushInProgress => _flushInProgress;
+        internal bool HasUnpublishedChanges => IsPublishingDirty || DirtyPublishVersion != _completedPublication || _netApplyScopeActive || _scheduled || _pendingTouched.Count != 0 || _processingTouched.Count != 0 || _structureChanges.Count != 0 || _presentationComponentChanges.Count != 0;
+        private ulong _completedPublication;
         public World World => _world;
+        public RuntimeStoreRegistry Registry { get; }
+        internal RuntimeSessionContext Context => Registry.Context;
+
         public uint Epoch { get; private set; }
         public uint StoreGeneration { get; private set; }
         public ulong StoreRevision { get; private set; }
@@ -137,17 +153,26 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public ulong DirtyPublishVersion { get; private set; }
         public ulong TotalFullSortCount { get; private set; }
         public bool Retired { get; private set; }
+        internal bool HasFinalizedRestoreSnapshot { get; private set; }
+        internal event Action<RuntimeStore> RetirementStarted;
         public RuntimeStoreTemporalOwnership TemporalOwnership => _temporalOwnership ??= new RuntimeStoreTemporalOwnership(this);
+
+        internal void InvalidateTemporalMembership() => _temporalOwnership?.InvalidateValidation();
         
-        public RuntimeStore(FixedString32Bytes id, StoreRealm realm, World world)
+        // Temporary compatibility for callers that still use the legacy session.
+        internal RuntimeStore(FixedString32Bytes id, StoreRealm realm, World world, RuntimeStoreRegistry registry, string inspectionName = null)
         {
             Id = id;
             Realm = realm;
+            InspectionName = inspectionName;
+            Registry = registry ?? throw new ArgumentNullException(nameof(registry));
             LinkWorld(world);
         }
 
         internal void AdoptSlot(uint epoch, uint storeGeneration)
         {
+            if (Retired)
+                throw new InvalidOperationException($"Retired RuntimeStore '{Id}' cannot adopt a slot.");
             if (epoch == 0)
                 throw new ArgumentOutOfRangeException(nameof(epoch));
             if (storeGeneration == 0)
@@ -158,8 +183,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             Epoch = epoch;
             StoreGeneration = storeGeneration;
             StoreRevision = 0;
-            DirtyPublishVersion = 0;
-            Retired = false;
+            DirtyPublishVersion = _completedPublication = 0;
         }
 
         internal void FinalizeReplicaBaseline(ulong storeRevision)
@@ -172,6 +196,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         internal void FinalizeRestoredSnapshot(ulong storeRevision)
         {
             FinalizeStagedSnapshot(storeRevision);
+            HasFinalizedRestoreSnapshot = true;
         }
 
         internal void RestoreObjectIdAllocator(long nextObjectId)
@@ -201,7 +226,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             _presentationComponentChanges.Clear();
             _order = 0;
             StoreRevision = storeRevision;
-            DirtyPublishVersion = 0;
+            DirtyPublishVersion = _completedPublication = 0;
             _suppressReplicationThisFlush = false;
             _netApplyTargetRevision = 0;
             _netApplyRevisionCommitted = false;
@@ -218,7 +243,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             RequireStoreWrite();
             if (maxPasses <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxPasses));
-            if (_flushInProgress)
+            if (IsPublishingDirty)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' cannot synchronously flush while another flush is in progress.");
 
             var passes = 0;
@@ -241,18 +266,32 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             return passes;
         }
 
-        internal void Retire()
+        internal void Retire() => Retire(cleanupWorldOrphans: true);
+
+        internal void RetireForCohort() => Retire(cleanupWorldOrphans: false);
+
+        private void Retire(bool cleanupWorldOrphans)
         {
             if (Retired)
                 return;
 
+            if (Registry.IsTransferringRestoreStore(this))
+                throw new InvalidOperationException($"Cannot retire Store '{Id}' while it is being transferred to a new life.");
+
             Retired = true;
-            _temporalOwnership?.Retire();
+            var failures = new List<Exception>();
+            var sessionOwnsStore = Context?.SessionId > 0;
+            Registry.ForgetPreparedStore(this);
+            RuntimeSessionCleanup.Run(failures, () => RetirementStarted?.Invoke(this));
+            RetirementStarted = null;
+            RuntimeSessionCleanup.Run(failures, () => _temporalOwnership?.Retire());
             _structureChangesDispatcher.Clear();
             _componentStructureChangesDispatcher.Clear();
             _componentChangesDispatcher.Clear();
             _committedBatchDispatcher.Clear();
             _dirtyPublishCompletedDispatcher.Clear();
+            _collectionObserverCount = 0;
+            _collectionDescendantRemovals = null;
 
             try
             {
@@ -262,27 +301,20 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                     if (obj == null)
                         continue;
 
-                    try
-                    {
-                        obj.Destroy();
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
+                    RuntimeSessionCleanup.Run(failures, () => obj.DestroyForStoreRetirement(sessionOwnsStore ? failures : null, updateEcs: Context?.IsWorldClosing != true));
                 }
 
                 EntityCommandBuffer? destroyBuffer = null;
-                if (_world != null && _world.IsCreated)
+                if (_entityById.Count != 0 && Context?.IsWorldClosing != true && _world != null && _world.IsCreated)
+                    RuntimeSessionCleanup.Run(failures, () => destroyBuffer = _world.TakeGRCEditingECB());
+
+                foreach (var obj in objects)
                 {
-                    try
-                    {
-                        destroyBuffer = _world.TakeGRCEditingECB();
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
+                    if (obj == null)
+                        continue;
+
+                    if (destroyBuffer.HasValue && _entityById.TryGetValue(obj.InstanceId, out var entity))
+                        RuntimeSessionCleanup.Run(failures, () => ScheduleEntityDestroy(entity, destroyBuffer.Value));
                 }
 
                 foreach (var obj in objects)
@@ -290,33 +322,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                     if (obj == null)
                         continue;
 
-                    try
-                    {
-                        if (destroyBuffer.HasValue && _entityById.TryGetValue(obj.InstanceId, out var entity))
-                        {
-                            var buffer = destroyBuffer.Value;
-                            ScheduleEntityDestroy(entity, buffer);
-                        }
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
-                }
-
-                foreach (var obj in objects)
-                {
-                    if (obj == null)
-                        continue;
-
-                    try
-                    {
-                        obj.ClearRuntimeContext();
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
+                    RuntimeSessionCleanup.Run(failures, obj.ClearRuntimeContext);
                 }
             }
             finally
@@ -357,6 +363,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 _committedBatchDispatcher.Clear();
                 _dirtyPublishCompletedDispatcher.Clear();
             }
+            if (cleanupWorldOrphans)
+                RuntimeSessionCleanup.Run(failures, () => Registry.RemoveUnlinkedRetiredEntities(_world, new[] { this }));
+
+            if (sessionOwnsStore)
+                RuntimeSessionCleanup.ThrowIfFailed(failures);
+            else
+            {
+                foreach (var failure in failures)
+                    Debug.LogException(failure);
+            }
         }
 
         public bool IsRuntimeInstanceActive(RuntimeInstance runtimeInstance)
@@ -366,13 +382,20 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         
         public void LinkWorld(World world)
         {
+            ValidateWorldLink(world);
+            _world = world;
+        }
+
+        internal void ValidateWorldLink(World world)
+        {
             if (world == null || !world.IsCreated)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' requires a valid ECS World.");
 
+            if (Context is { SessionId: > 0 } context && !ReferenceEquals(context.World, world))
+                throw new InvalidOperationException($"RuntimeStore '{Id}' requires its session's ECS World.");
+
             if (_world != null && _world != world && _all.V.Count > 0)
                 throw new InvalidOperationException($"RuntimeStore '{Id}' cannot change ECS World after runtime objects have been created.");
-
-            _world = world;
         }
 
         private World RequireWorld()
@@ -445,8 +468,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         private bool RequiresExactGameAssetOrigin =>
             Realm == StoreRealm.Server
             && !Retired
-            && RuntimeStores.GetNetDir(Id) == StoreNetDir.S2C
-            && RuntimeStores.TryGetRuntimeStore(Id, StoreRealm.Server, out var active)
+            && Registry.GetNetDir(Id) == StoreNetDir.S2C
+            && Registry.TryGetRuntimeStore(Id, StoreRealm.Server, out var active)
             && ReferenceEquals(active, this);
 
         private static bool HasExactGameAssetOrigin(GameRuntimeObject runtimeObject)
@@ -671,9 +694,10 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         public bool TryResolveProjectionStore(in RuntimeInstance instance, out RuntimeStore store)
         {
             if (_projectionStores == null)
-                return instance.TryResolveActiveStore(Realm, out store);
+                return instance.TryResolveActiveStore(Registry, Realm, out store);
 
             if (!_projectionStores.TryGetValue(instance.StoreId, out store)
+                || store == null || !ReferenceEquals(store.Registry, Registry)
                 || store.Realm != Realm
                 || !store.IsRuntimeInstanceActive(instance))
             {
@@ -688,9 +712,17 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             IReadOnlyDictionary<FixedString32Bytes, RuntimeStore> projectionStores)
         {
             RequireSubtreeWrite(rootId);
+            if (projectionStores == null)
+                throw new ArgumentNullException(nameof(projectionStores));
+
+            foreach (var candidate in projectionStores.Values)
+            {
+                if (candidate == null || !ReferenceEquals(candidate.Registry, Registry))
+                    throw new ArgumentException("Projection stores must belong to this session.", nameof(projectionStores));
+            }
+
             var previous = _projectionStores;
-            _projectionStores = projectionStores
-                                ?? throw new ArgumentNullException(nameof(projectionStores));
+            _projectionStores = projectionStores;
             try
             {
                 return CreateEntitySubtree(rootId);
@@ -1006,6 +1038,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
             if (recordOp && wasPublished)
                 RecordOp(RuntimeStoreStructureChange.Remove(id, objectGuid, oldParentId, oldIndex, mode, NextOrder()));
+            else if (wasPublished && _collectionObserverCount != 0)
+                (_collectionDescendantRemovals ??= new List<long>()).Add(id);
 
             _parents.V.Remove(id);
             entity = Entity.Null;
@@ -1819,6 +1853,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
         {
             if (_temporalOwnership?.HasClosedWrites == true)
                 return;
+            using var operation = Registry.TrackStoreOperation();
             using var profilerScope = FLUSH_AND_COLLECTION_MARKER.Auto();
             var profileStructuralBurst = _structureChanges.Count > 0;
             if (profileStructuralBurst)
@@ -1829,6 +1864,8 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
             {
                 var replicationSuppressed = _suppressReplicationThisFlush;
                 SwapTouchedBuffers();
+                var collectionRemovals = _collectionDescendantRemovals;
+                _collectionDescendantRemovals = null;
 
                 NativeList<RuntimeStructureDirty> emitStructure = default;
                 NativeList<RuntimeStoreStructureChange> emitCommittedStructure = default;
@@ -1959,6 +1996,18 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                     publicComponentChanges = emitPresentationComp.AsArray();
                 }
 
+                var dirtyKinds = RuntimeStoreDirtyKinds.None;
+                if ((emitStructure.IsCreated && emitStructure.Length > 0) || collectionRemovals != null)
+                    dirtyKinds |= RuntimeStoreDirtyKinds.Structure;
+                if (emitCompStruct.IsCreated && emitCompStruct.Length > 0)
+                    dirtyKinds |= RuntimeStoreDirtyKinds.ComponentStructure;
+                if (publicComponentChanges.IsCreated && publicComponentChanges.Length > 0)
+                    dirtyKinds |= RuntimeStoreDirtyKinds.ComponentData;
+                if (emitPresentationComp.IsCreated && emitPresentationComp.Length > 0)
+                    dirtyKinds |= RuntimeStoreDirtyKinds.Presentation;
+
+                _publishingDirtyStreams = dirtyKinds != RuntimeStoreDirtyKinds.None;
+                var collectionSequence = _publishingDirtyStreams ? ++_collectionSequence : 0;
                 if (emitStructure.IsCreated && emitStructure.Length > 0)
                 {
                     _all.V = _all.V;
@@ -2006,23 +2055,16 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                         emitAuthoritativeComp.IsCreated ? emitAuthoritativeComp.AsArray() : default));
                 }
 
-                var dirtyKinds = RuntimeStoreDirtyKinds.None;
-                if (emitStructure.IsCreated && emitStructure.Length > 0)
-                    dirtyKinds |= RuntimeStoreDirtyKinds.Structure;
-                if (emitCompStruct.IsCreated && emitCompStruct.Length > 0)
-                    dirtyKinds |= RuntimeStoreDirtyKinds.ComponentStructure;
-                if (publicComponentChanges.IsCreated && publicComponentChanges.Length > 0)
-                    dirtyKinds |= RuntimeStoreDirtyKinds.ComponentData;
-                if (emitPresentationComp.IsCreated && emitPresentationComp.Length > 0)
-                    dirtyKinds |= RuntimeStoreDirtyKinds.Presentation;
-
+                _publishingDirtyStreams = false;
                 if (dirtyKinds != RuntimeStoreDirtyKinds.None)
                 {
                     if (DirtyPublishVersion == ulong.MaxValue)
                         throw new InvalidOperationException($"RuntimeStore '{Id}' generation {StoreGeneration} exhausted its dirty publish version range.");
 
                     DirtyPublishVersion++;
-                    _dirtyPublishCompletedDispatcher.Invoke(new RuntimeStoreDirtyPublish(StoreGeneration, DirtyPublishVersion, dirtyKinds, hasMutationBatch));
+                    NotifyDirtyPublishCompleted(new RuntimeStoreDirtyPublish(StoreGeneration, DirtyPublishVersion, dirtyKinds, hasMutationBatch),
+                        collectionSequence, emitStructure.IsCreated ? emitStructure.AsArray() : default,
+                        emitCompStruct.IsCreated ? emitCompStruct.AsArray() : default, publicComponentChanges, collectionRemovals);
                 }
 
                 if (emitStructure.IsCreated)
@@ -2043,6 +2085,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                 try
                 {
                     _flushInProgress = false;
+                    _publishingDirtyStreams = false;
 
                     _suppressReplicationThisFlush = false;
                     _netApplyTargetRevision = 0;
@@ -2063,6 +2106,190 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
                     if (profileStructuralBurst)
                         STRUCTURAL_BURST_MARKER.End();
                 }
+            }
+        }
+
+        internal bool IsDirtyCompletionPending(ulong lastCompletedVersion) => _publishingDirtyStreams || (_publishingDirtyCompletion && DirtyPublishVersion != lastCompletedVersion);
+
+        /// <summary>Observe distinct candidate IDs after a dirty publication. Read Entries or Parents to seed membership.</summary>
+        public IDisposable ObserveCollection(Action<IReadOnlyCollection<long>> onCompleted, params Type[] componentTypes)
+        {
+            if (onCompleted == null)
+                throw new ArgumentNullException(nameof(onCompleted));
+
+            var types = new HashSet<uint>();
+            foreach (var type in componentTypes)
+                types.Add(type.GetId());
+
+            return SubscribeCollection(_ =>
+            {
+                var (_, structure, componentStructure, components, removals) = _collectionChanges;
+                var ids = removals == null ? null : new HashSet<long>(removals);
+                if (structure.IsCreated)
+                    foreach (var change in structure)
+                        (ids ??= new HashSet<long>()).Add(change.Id);
+                if (componentStructure.IsCreated)
+                    foreach (var change in componentStructure)
+                        if (types.Contains(change.Dirty.CompTypeId))
+                            (ids ??= new HashSet<long>()).Add(change.Id);
+                if (components.IsCreated)
+                    foreach (var change in components)
+                        if (types.Contains(change.Dirty.CompTypeId))
+                            (ids ??= new HashSet<long>()).Add(change.Id);
+
+                if (ids != null)
+                    onCompleted(ids);
+            });
+        }
+
+        /// <summary>Observe all recorded causes of a completed publication. The managed batch can be retained after the callback.</summary>
+        public IDisposable ObserveCollectionChanges(Action<RuntimeStoreCollectionPublication> onCompleted)
+        {
+            if (onCompleted == null)
+                throw new ArgumentNullException(nameof(onCompleted));
+
+            return SubscribeCollection(publish => onCompleted(TakeCollectionPublication(publish)));
+        }
+
+        /// <summary>Accumulate facts from the dirty streams in their existing registration order and deliver them with the completed batch.</summary>
+        /// <remarks>Each publication starts with default T. Implicit descendant removals are available in the completed batch.</remarks>
+        public IDisposable ObserveCollectionChanges<T>(Func<T, RuntimeStoreCollectionChange, T> capture, Action<RuntimeStoreCollectionPublication, T> onCompleted)
+        {
+            if (capture == null || onCompleted == null)
+                throw new ArgumentNullException(capture == null ? nameof(capture) : nameof(onCompleted));
+
+            T captured = default;
+            ulong capturedSequence = 0;
+            return SubscribeCollection(publish => onCompleted(TakeCollectionPublication(publish), capturedSequence == _collectionChanges.Item1 ? captured : default), change =>
+            {
+                var sequence = _collectionSequence;
+                captured = capture(capturedSequence == sequence ? captured : default, change);
+                capturedSequence = sequence;
+            });
+        }
+
+        private RuntimeStoreCollectionPublication TakeCollectionPublication(RuntimeStoreDirtyPublish publish)
+        {
+            var batch = _collectionPublication ?? CaptureCollectionPublication(publish);
+            _collectionPublication = batch;
+            return batch;
+        }
+
+        private RuntimeStoreCollectionPublication CaptureCollectionPublication(RuntimeStoreDirtyPublish publish)
+        {
+            var (_, structure, componentStructure, components, removals) = _collectionChanges;
+            var capacity = (structure.IsCreated ? structure.Length : 0) + (componentStructure.IsCreated ? componentStructure.Length : 0) + (components.IsCreated ? components.Length : 0) + (removals?.Count ?? 0);
+            var changes = new List<RuntimeStoreCollectionChange>(capacity);
+            if (structure.IsCreated)
+            {
+                foreach (var change in structure)
+                {
+                    changes.Add(new RuntimeStoreCollectionChange(change));
+                }
+            }
+            if (removals != null)
+            {
+                foreach (var id in removals)
+                {
+                    changes.Add(new RuntimeStoreCollectionChange(id, RuntimeStoreCollectionChangeKind.Remove));
+                }
+            }
+            if (componentStructure.IsCreated)
+            {
+                foreach (var change in componentStructure)
+                {
+                    changes.Add(new RuntimeStoreCollectionChange(change));
+                }
+            }
+            if (components.IsCreated)
+            {
+                foreach (var change in components)
+                {
+                    changes.Add(new RuntimeStoreCollectionChange(change));
+                }
+            }
+            return new RuntimeStoreCollectionPublication(this, publish, changes.AsReadOnly());
+        }
+
+        private IDisposable SubscribeCollection(Action<RuntimeStoreDirtyPublish> onCompleted, Action<RuntimeStoreCollectionChange> capture = null)
+        {
+            var life = Context?.CurrentLife;
+            var joinedSequence = _collectionSequence;
+            var disposed = false;
+            bool IsCurrent(ulong sequence) => !disposed && !Retired && sequence > joinedSequence && life?.IsCurrent != false && ReferenceEquals(life, Context?.CurrentLife);
+            void Capture<TChange>(NativeArray<TChange> changes, Func<TChange, RuntimeStoreCollectionChange> convert) where TChange : struct
+            {
+                foreach (var change in changes)
+                {
+                    if (!IsCurrent(_collectionSequence))
+                        return;
+                    capture(convert(change));
+                }
+            }
+            void CaptureStructure(NativeArray<RuntimeStructureDirty> changes) => Capture(changes, static change => new RuntimeStoreCollectionChange(change));
+            void CaptureComponentStructure(NativeArray<ObjectStructDirty> changes) => Capture(changes, static change => new RuntimeStoreCollectionChange(change));
+            void CaptureComponents(NativeArray<ObjectComponentDirty> changes) => Capture(changes, static change => new RuntimeStoreCollectionChange(change));
+            void Observe(RuntimeStoreDirtyPublish publish)
+            {
+                if (IsCurrent(_collectionChanges.Item1))
+                    onCompleted(publish);
+            }
+            if (!Retired)
+            {
+                if (capture != null)
+                {
+                    StructureChanges += CaptureStructure;
+                    ComponentStructureChanges += CaptureComponentStructure;
+                    ComponentChanges += CaptureComponents;
+                }
+                DirtyPublishCompleted += Observe;
+                _collectionObserverCount++;
+            }
+            return new CollectionSubscription(() =>
+            {
+                disposed = true;
+                if (Retired)
+                    return;
+                if (capture != null)
+                {
+                    StructureChanges -= CaptureStructure;
+                    ComponentStructureChanges -= CaptureComponentStructure;
+                    ComponentChanges -= CaptureComponents;
+                }
+                DirtyPublishCompleted -= Observe;
+                _collectionObserverCount--;
+            });
+        }
+
+        private sealed class CollectionSubscription : IDisposable
+        {
+            private Action _unsubscribe;
+
+            public CollectionSubscription(Action unsubscribe) => _unsubscribe = unsubscribe;
+
+            public void Dispose() => System.Threading.Interlocked.Exchange(ref _unsubscribe, null)?.Invoke();
+        }
+
+        private void NotifyDirtyPublishCompleted(RuntimeStoreDirtyPublish publish, ulong collectionSequence,
+            NativeArray<RuntimeStructureDirty> structure,
+            NativeArray<ObjectStructDirty> componentStructure, NativeArray<ObjectComponentDirty> components, List<long> removals = null)
+        {
+            var wasPublishing = _publishingDirtyCompletion;
+            var previous = _collectionChanges;
+            var previousPublication = _collectionPublication;
+            _collectionChanges = (collectionSequence, structure, componentStructure, components, removals);
+            _collectionPublication = null;
+            _publishingDirtyCompletion = true;
+            try
+            {
+                _dirtyPublishCompletedDispatcher.Invoke(publish);
+            }
+            finally
+            {
+                _collectionChanges = previous;
+                _collectionPublication = previousPublication;
+                _publishingDirtyCompletion = wasPublishing;
+                _completedPublication = publish.Version;
             }
         }
 

@@ -6,19 +6,23 @@ using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.Stores;
 using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Entities;
 using Unity.Collections;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeProjectionPendingTestComponent :
         GameRuntimeComponent<RuntimeProjectionPendingTestComponent>
     {
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeProjectionReferenceTestComponent : GameRuntimeComponent
     {
         public RuntimeInstance Target;
@@ -43,6 +47,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public class RuntimeProjectionPendingTests
     {
         private World _world;
+        private RuntimeSessionTestScope _session;
         private EntityManager _entityManager;
         private RuntimeStore _store;
         private GameObject _ownedCoroutineParent;
@@ -51,20 +56,17 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void SetUp()
         {
             EnsureCoroutineParent();
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeProjectionPendingTests));
+            _session = new RuntimeSessionTestScope(label: nameof(RuntimeProjectionPendingTests), preserveInstalledRuntimeTypes: true);
+            _world = _session.World;
             _entityManager = _world.EntityManager;
-            RuntimeStores.SetupWorld(_world);
-            _store = RuntimeStores.GetOrAddRuntimeStore(
+            _store = _session.Session.Stores.GetOrAddRuntimeStore(
                 "projection-pending-tests");
         }
 
         [TearDown]
         public void TearDown()
         {
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            RuntimeStores.ResetState();
+            _session?.Dispose();
             if (_ownedCoroutineParent != null)
                 Object.DestroyImmediate(_ownedCoroutineParent);
         }
@@ -124,10 +126,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [TestCase(true)]
         public void StagedProjectionResolvesOnlyItsCohortAndAlwaysReleasesScope(bool failProjection)
         {
-            var published = RuntimeStores.GetOrAddRuntimeStore("projection-target");
-            var outside = RuntimeStores.GetOrAddRuntimeStore("projection-outside");
-            var stagedTarget = RuntimeStores.PrepareRestoreStore(published.Id, published.Realm);
-            var stagedRoot = RuntimeStores.PrepareRestoreStore(_store.Id, _store.Realm);
+            var published = _session.Session.Stores.GetOrAddRuntimeStore("projection-target");
+            var outside = _session.Session.Stores.GetOrAddRuntimeStore("projection-outside");
+            var stagedTarget = _session.Session.Stores.PrepareRestoreStore(published.Id, published.Realm);
+            var stagedRoot = _session.Session.Stores.PrepareRestoreStore(_store.Id, _store.Realm);
             try
             {
                 var component = new RuntimeProjectionReferenceTestComponent
@@ -156,7 +158,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
                 Assert.That(component.Resolved, Is.SameAs(stagedTarget));
                 Assert.That(component.OutsideRejected, Is.True);
-                Assert.That(RuntimeStores.GetRuntimeStore(published.Id, published.Realm),
+                Assert.That(_session.Session.Stores.GetRuntimeStore(published.Id, published.Realm),
                     Is.SameAs(published));
                 Assert.That(stagedRoot.TryResolveProjectionStore(component.Target, out _), Is.False);
                 Assert.That(stagedRoot.TryResolveProjectionStore(component.Outside, out var restored), Is.True);
@@ -164,10 +166,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
             finally
             {
-                var retire = typeof(RuntimeStore).GetMethod("Retire",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                retire.Invoke(stagedRoot, null);
-                retire.Invoke(stagedTarget, null);
+                stagedRoot.Retire();
+                stagedTarget.Retire();
             }
         }
 

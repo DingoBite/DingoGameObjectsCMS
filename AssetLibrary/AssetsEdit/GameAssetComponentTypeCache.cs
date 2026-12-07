@@ -3,6 +3,11 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using DingoGameObjectsCMS.AssetObjects;
+#if UNITY_EDITOR
+using UnityEditor;
+#else
+using DingoGameObjectsCMS.Serialization;
+#endif
 
 namespace DingoGameObjectsCMS.AssetLibrary.AssetsEdit
 {
@@ -45,34 +50,25 @@ namespace DingoGameObjectsCMS.AssetLibrary.AssetsEdit
             var result = new List<Type>();
             _menuNameByType.Clear();
 
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+#if UNITY_EDITOR
+            var types = TypeCache.GetTypesDerivedFrom<GameAssetComponent>();
+#else
+            var types = ContentTypeCatalog.Entries
+                .Where(entry => entry.Kind == ContentTypeKind.Component)
+                .Select(entry => entry.Type);
+#endif
+            foreach (var type in types)
             {
-                Type[] types;
-                try
-                {
-                    types = assembly.GetTypes();
-                }
-                catch
+                if (type.IsAbstract
+                    || type.ContainsGenericParameters
+                    || Attribute.IsDefined(type, typeof(HideInTypeMenuAttribute), inherit: false)
+                    || type.GetConstructor(Type.EmptyTypes) == null)
                 {
                     continue;
                 }
 
-                foreach (var type in types)
-                {
-                    if (type == null
-                        || type.IsAbstract
-                        || type.IsInterface
-                        || type == typeof(GameAssetComponent)
-                        || !typeof(GameAssetComponent).IsAssignableFrom(type)
-                        || Attribute.IsDefined(type, typeof(HideInTypeMenuAttribute), inherit: false)
-                        || type.GetConstructor(Type.EmptyTypes) == null)
-                    {
-                        continue;
-                    }
-
-                    _menuNameByType[type] = type.GetCustomAttribute<AddTypeMenuAttribute>()?.MenuName ?? type.Name;
-                    result.Add(type);
-                }
+                _menuNameByType[type] = type.GetCustomAttribute<AddTypeMenuAttribute>()?.MenuName ?? type.Name;
+                result.Add(type);
             }
 
             return result

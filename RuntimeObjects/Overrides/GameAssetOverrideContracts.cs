@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using DingoGameObjectsCMS.AssetObjects;
+using DingoGameObjectsCMS.RuntimeObjects.Stores;
+using DingoGameObjectsCMS.Sessions;
 using Newtonsoft.Json;
 using UnityEngine;
 using UnityEngine.Scripting;
@@ -67,10 +69,7 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             Hash128 instanceGuid = default,
             RuntimeObjectPatch patch = null)
         {
-            return new GameAssetInstance(
-                instanceGuid.isValid ? instanceGuid : RuntimeInstanceIdentity.Next(),
-                asset,
-                patch);
+            return new GameAssetInstance(instanceGuid.isValid ? instanceGuid : IdUtils.NewHash128FromGuid(), asset, patch);
         }
 
         public static GameAssetInstance Create(
@@ -83,6 +82,30 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
 
             return Create(new GameAssetReference(asset.Key), instanceGuid, patch);
         }
+
+        public static GameAssetInstance CreateForStore(RuntimeStore store, GameAssetReference asset, Hash128 instanceGuid = default, RuntimeObjectPatch patch = null)
+        {
+            if (store == null)
+                throw new ArgumentNullException(nameof(store));
+
+            var context = store.Context;
+            var identity = context.Identity;
+            if (context.IsDisposed)
+                throw new ObjectDisposedException(nameof(RuntimeSessionContext));
+            if (store.Retired || context.CurrentLife?.IsCurrent != true)
+                throw new InvalidOperationException($"RuntimeStore '{store.Id}' cannot allocate an instance outside its current session life.");
+
+            return new GameAssetInstance(instanceGuid.isValid ? instanceGuid : identity.Next(), asset, patch);
+        }
+
+        public static GameAssetInstance CreateForStore(RuntimeStore store, GameAssetScriptableObject asset, Hash128 instanceGuid = default, RuntimeObjectPatch patch = null)
+        {
+            if (asset == null)
+                throw new ArgumentNullException(nameof(asset));
+
+            return CreateForStore(store, new GameAssetReference(asset.Key), instanceGuid, patch);
+        }
+
     }
 
     [Serializable, Preserve]

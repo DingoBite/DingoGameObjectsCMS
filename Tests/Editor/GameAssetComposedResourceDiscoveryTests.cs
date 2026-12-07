@@ -1,19 +1,26 @@
 #if NEWTONSOFT_EXISTS
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetLibrary.Manifest;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.Modding;
 using DingoGameObjectsCMS.RuntimeObjects;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.Serialization;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
+using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.discovery-resource", FormerNames = new[] { nameof(DiscoveryResourceFixture_GAC) })]
     public class DiscoveryResourceFixture_GAC : GameAssetComponent
     {
         public GameAssetResourceRef Sprite;
@@ -24,11 +31,16 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private const string MODULE = "base";
         private const string BASE_SPRITE = "gameplay_sprites/plain.png";
         private const string VARIANT_SPRITE = "gameplay_sprites/variant.png";
+        private const string UNKNOWN_SPRITE = "gameplay_sprites/unknown.png";
+        private const string UNKNOWN_TYPE = "fixtures.unknown";
+        private const string UNKNOWN_ARRAY_SELECTOR = "/tests.discovery-resource/Items/" + UNKNOWN_TYPE + "/Value";
 
         private static readonly GameAssetKey PLAIN = new(MODULE, "static", "plain", "1.0.0");
         private static readonly GameAssetKey VARIANT = new(MODULE, "static", "variant", "1.0.0");
+        private static readonly GameAssetKey UNKNOWN = new(MODULE, "static", "unknown", "1.0.0");
 
         private string _root;
+        private IDisposable _catalogScope;
 
         [SetUp]
         public void SetUp()
@@ -37,13 +49,21 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Path.GetTempPath(),
                 $"{nameof(GameAssetComposedResourceDiscoveryTests)}-{Guid.NewGuid():N}");
             Directory.CreateDirectory(_root);
+            _catalogScope = ContentTypeCatalogTestScope.Push(typeof(DiscoveryResourceFixture_GAC));
         }
 
         [TearDown]
         public void TearDown()
         {
-            if (Directory.Exists(_root))
-                Directory.Delete(_root, recursive: true);
+            try
+            {
+                if (Directory.Exists(_root))
+                    Directory.Delete(_root, recursive: true);
+            }
+            finally
+            {
+                _catalogScope?.Dispose();
+            }
         }
 
         [Test]
@@ -99,7 +119,68 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(authored["Prefab"], Is.Not.Null);
         }
 
-        private ModPackage WriteModule()
+        [TestCase(false, TestName = nameof(MountedLibraryAndDiscoverySkipOnlyTheDocumentWithAnUnknownType))]
+        [TestCase(true, TestName = "MountedLibraryAndDiscoverySkipOnlyTheDocumentWithAnUnknownNestedArraySelector")]
+        public void MountedLibraryAndDiscoverySkipOnlyTheDocumentWithAnUnknownType(bool useNestedArraySelector)
+        {
+            var package = WriteModule(includeUnknown: true, useNestedArraySelector: useNestedArraySelector);
+            var templates = new GameAssetTemplateCache(new RuntimePatchCodecRegistry("content-type-skip-test"), RuntimeTemplatePatchCodecContext.Instance);
+            var warnings = new List<string>();
+            Application.LogCallback capture = (message, stackTrace, type) =>
+            {
+                if (type == LogType.Warning)
+                    warnings.Add(message);
+            };
+
+            Application.logMessageReceived += capture;
+            try
+            {
+                GameAssetLibraryManifest.BindSelectedPackageResolvers(new[] { package });
+                var resources = GameAssetModuleResourceDiscovery.CollectLocalResources(package, "sprite").Select(resource => resource.RelativePath).ToArray();
+                var library = GameAssetLibraryLockBuilder.Build(templates, new[] { package });
+
+                Assert.That(resources, Is.EquivalentTo(new[] { BASE_SPRITE, VARIANT_SPRITE }));
+                Assert.That(library.TryGet(PLAIN, out _), Is.True);
+                Assert.That(library.TryGet(VARIANT, out _), Is.True);
+                Assert.That(library.TryGet(UNKNOWN, out _), Is.False);
+                Assert.That(package.TryGet(UNKNOWN, out _), Is.False);
+                Assert.That(package.TryGetDocument(PLAIN, out var authored), Is.True);
+                Assert.That(authored.Value<string>("$type"), Is.EqualTo(nameof(GameAsset)));
+
+                var unknown = warnings.Single(message => message.Contains("unknown content type name"));
+                var sourcePath = useNestedArraySelector
+                    ? $"Prefab.OverrideFields['{UNKNOWN_ARRAY_SELECTOR}']"
+                    : "Components[0].$type";
+                Assert.That(unknown, Does.Contain(UNKNOWN.ToString())
+                    .And.Contain("module 'base'")
+                    .And.Contain("static/unknown/unknown@1.0.0.json")
+                    .And.Contain(UNKNOWN_TYPE)
+                    .And.Contain($"at JSON path '{sourcePath}'."));
+                Assert.That(warnings.Count(message => message.Contains("former content type name 'GameAsset'")), Is.EqualTo(1));
+                Assert.That(warnings.Count(message => message.Contains("former content type name 'DiscoveryResourceFixture_GAC'")), Is.EqualTo(1));
+
+                warnings.Clear();
+                var nextSession = new ModPackage(package.ContentSnapshot);
+                try
+                {
+                    GameAssetLibraryManifest.BindSelectedPackageResolvers(new[] { nextSession });
+                    Assert.That(nextSession.TryGetComposedDocument(PLAIN, out _), Is.True);
+                    Assert.That(warnings.Count(message => message.Contains("former content type name 'GameAsset'")), Is.EqualTo(1));
+                }
+                finally
+                {
+                    nextSession.ReleaseRuntimeAssets();
+                }
+            }
+            finally
+            {
+                Application.logMessageReceived -= capture;
+                templates.Clear();
+                package.ReleaseRuntimeAssets();
+            }
+        }
+
+        private ModPackage WriteModule(bool includeUnknown = false, bool useNestedArraySelector = false)
         {
             var moduleRoot = Path.Combine(_root, MODULE);
             WriteSprite(moduleRoot, BASE_SPRITE);
@@ -138,8 +219,34 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 ["GUID"] = Guid.NewGuid().ToString("N"),
             };
 
+            var documents = new List<(GameAssetKey, JObject)> { (PLAIN, plain), (VARIANT, variant) };
+            if (includeUnknown)
+            {
+                JObject unknown;
+                if (useNestedArraySelector)
+                {
+                    plain["Components"][0]["Items"] = new JArray(new JObject
+                    {
+                        ["$type"] = "tests.discovery-resource",
+                        ["Value"] = 1,
+                    });
+                    unknown = (JObject)variant.DeepClone();
+                    unknown["Prefab"]["OverrideFields"] = new JObject { [UNKNOWN_ARRAY_SELECTOR] = 2 };
+                }
+                else
+                {
+                    WriteSprite(moduleRoot, UNKNOWN_SPRITE);
+                    unknown = (JObject)plain.DeepClone();
+                    unknown["Components"][0]["$type"] = UNKNOWN_TYPE;
+                    unknown["Components"][0]["Sprite"]["RelativePath"] = UNKNOWN_SPRITE;
+                }
+                unknown["Key"] = JObject.FromObject(UNKNOWN, GameAssetJson.JsonSerializer);
+                unknown["GUID"] = Guid.NewGuid().ToString("N");
+                documents.Add((UNKNOWN, unknown));
+            }
+
             var manifestAssets = new JArray();
-            foreach (var (key, document) in new[] { (PLAIN, plain), (VARIANT, variant) })
+            foreach (var (key, document) in documents)
             {
                 var relativeJsonPath = $"{key.Type}/{key.Key}/{key.Key}@{key.Version}.json";
                 var assetPath = Path.Combine(

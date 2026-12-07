@@ -1,18 +1,17 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using DingoGameObjectsCMS.AssetLibrary;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
-using DingoUnityExtensions;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using NUnit.Framework;
 using Unity.Collections;
-using Unity.Entities;
 using UnityEngine;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -31,8 +30,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
     public class RuntimeStoreRootReplicationTests
     {
-        private World _world;
-        private GameObject _ownedCoroutineParent;
+        private RuntimeSessionTestScope _scope;
+        private RuntimeSessionTestScope Scope => _scope ??= new RuntimeSessionTestScope(RuntimeExecutionRole.ServerAuthoritative, preserveInstalledRuntimeTypes: true);
         private IDisposable _registryInitializationScope;
         private bool _originalRegistryInitialized;
         private string _originalRegistryHash;
@@ -43,12 +42,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [SetUp]
         public void SetUp()
         {
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _ownedCoroutineParent = new GameObject(nameof(RuntimeStoreRootReplicationTests));
-                _ownedCoroutineParent.AddComponent<CoroutineParent>();
-            }
-            RuntimeStores.ResetState();
             _originalRegistryInitialized = RuntimeComponentTypeRegistry.IsInitialized;
             _originalRegistryHash = RuntimeComponentTypeRegistry.RegistryHash;
             _originalRegistryTypes = RuntimeComponentTypeRegistry.TypesById.ToArray();
@@ -64,9 +57,6 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 });
             }
             Assert.That(RuntimeComponentTypeRegistry.TryGetId(typeof(NetworkOwner_GRC), out _), Is.True);
-            _world = new World(nameof(RuntimeStoreRootReplicationTests));
-            RuntimeStores.SetupWorld(_world);
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
         }
 
         [TearDown]
@@ -74,35 +64,20 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             try
             {
-                RuntimeStores.ResetState();
+                _scope?.Dispose();
             }
             finally
             {
-                try
-                {
-                    if (_world != null && _world.IsCreated)
-                        _world.Dispose();
-                }
-                finally
-                {
-                    try
-                    {
-                        if (_ownedCoroutineParent != null)
-                            UnityEngine.Object.DestroyImmediate(_ownedCoroutineParent);
-                    }
-                    finally
-                    {
-                        var scope = _registryInitializationScope;
-                        _registryInitializationScope = null;
-                        scope?.Dispose();
-                        Assert.That(RuntimeComponentTypeRegistry.IsInitialized, Is.EqualTo(_originalRegistryInitialized));
-                        Assert.That(RuntimeComponentTypeRegistry.RegistryHash, Is.EqualTo(_originalRegistryHash));
-                        Assert.That(RuntimeComponentTypeRegistry.TypesById, Is.EqualTo(_originalRegistryTypes));
-                        Assert.That(RuntimeComponentTypeRegistry.Count, Is.EqualTo(_originalRegistryCount));
-                        if (scope != null)
-                            Assert.That(RuntimeComponentTypeRegistry.InitializationVersion, Is.GreaterThan(_originalRegistryEpoch));
-                    }
-                }
+                _scope = null;
+                var scope = _registryInitializationScope;
+                _registryInitializationScope = null;
+                scope?.Dispose();
+                Assert.That(RuntimeComponentTypeRegistry.IsInitialized, Is.EqualTo(_originalRegistryInitialized));
+                Assert.That(RuntimeComponentTypeRegistry.RegistryHash, Is.EqualTo(_originalRegistryHash));
+                Assert.That(RuntimeComponentTypeRegistry.TypesById, Is.EqualTo(_originalRegistryTypes));
+                Assert.That(RuntimeComponentTypeRegistry.Count, Is.EqualTo(_originalRegistryCount));
+                if (scope != null)
+                    Assert.That(RuntimeComponentTypeRegistry.InitializationVersion, Is.GreaterThan(_originalRegistryEpoch));
             }
         }
 
@@ -111,7 +86,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void ServerCoordinator_SynchronousRejectionPreservesHealthyPeersAndCannotRetireReplacement(bool replace)
         {
             Assert.That(RuntimeComponentTypeRegistry.TryGetId(typeof(NetworkOwner_GRC), out var componentTypeId), Is.True);
-            var store = RuntimeStores.GetOrAddRuntimeStore(new FixedString32Bytes("map"));
+            var store = Scope.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes("map"));
             var reference = new NetStoreRef(store.Id, store.StoreGeneration);
             store.TakeRootRW().AddOrReplace(new NetworkOwner_GRC { ConnectionId = 0 });
             store.FlushToQuiescence();
@@ -124,9 +99,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var catalog = RuntimeSessionAssetCatalog.FromLock(assetLock);
             var templates = new GameAssetTemplateCache(codecs, RuntimeTemplatePatchCodecContext.Instance);
             var streams = RuntimeStateStreamProfileRegistry.CreateEmptySealed();
-            var descriptor = new RuntimeSessionDescriptor { ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "reentrant-delivery-test", RuntimeSchemaHash = codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), ResourceCatalogHash = "resources", StateStreamCatalogHash = streams.CatalogHash };
+            var descriptor = new RuntimeSessionDescriptor { ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash, ProtocolVersion = RuntimeProtocol.VERSION, BuildId = "reentrant-delivery-test", RuntimeSchemaHash = codecs.SchemaHash, AssetCatalogHash = RuntimeSessionCatalogHasher.CalculateAssets(catalog.ManifestEntries), ResourceCatalogHash = "resources", StateStreamCatalogHash = streams.CatalogHash };
             var manifestTemplate = new RuntimeSessionManifestTemplate(descriptor, catalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = reference.StoreId, StoreGeneration = reference.StoreGeneration } });
-            var context = new RuntimeProtocolContext(manifestTemplate, catalog, assetLock, templates, codecs, policies, _world, streams);
+            var context = new RuntimeProtocolContext(manifestTemplate, catalog, assetLock, templates, codecs, policies, Scope.World, streams, life: Scope.Life);
             var failedDelivery = false;
             var manifests = new Dictionary<int, RuntimeSessionManifestSnapshot>();
             var rejected = new List<int>();
@@ -274,7 +249,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void ProjectedRootChildren_KeepParentAndVisibleSiblingIndexes()
         {
-            var store = RuntimeStores.GetOrAddRuntimeStore(new FixedString32Bytes("root-topology-test"));
+            var store = Scope.Session.Stores.GetOrAddRuntimeStore(new FixedString32Bytes("root-topology-test"));
             store.TakeRootRW();
             var hidden = store.Create();
             var first = store.Create();
@@ -306,8 +281,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void RootChildReparentAndMove_ApplyAsStructuralDelta()
         {
             var storeId = new FixedString32Bytes("root-topology-delta");
-            var server = RuntimeStores.GetOrAddRuntimeStore(storeId);
-            var client = RuntimeStores.GetOrAddRuntimeStore(storeId, realm: StoreRealm.Client);
+            var server = Scope.Session.Stores.GetOrAddRuntimeStore(storeId);
+            var replicaContext = Scope.AddPeer(RuntimeExecutionRole.ClientReplica);
+            var client = replicaContext.Stores.PrepareReplicaStore(storeId, server.StoreGeneration);
+            replicaContext.Stores.PublishPreparedReplicaStore(client, StoreNetDir.None);
             client.TakeRootRW();
             var moved = client.Create();
             var existing = client.Create();
@@ -323,6 +300,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var streams = RuntimeStateStreamProfileRegistry.CreateEmptySealed();
             var descriptor = new RuntimeSessionDescriptor
             {
+                ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash,
                 ProtocolVersion = RuntimeProtocol.VERSION,
                 BuildId = "root-topology-delta",
                 RuntimeSchemaHash = codecs.SchemaHash,
@@ -331,7 +309,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 StateStreamCatalogHash = streams.CatalogHash,
             };
             var manifest = new RuntimeSessionManifestTemplate(descriptor, assetCatalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = storeId, StoreGeneration = server.StoreGeneration } });
-            var context = new RuntimeProtocolContext(manifest, assetCatalog, assetLock, templates, codecs, policies, _world, streams);
+            var context = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(manifest), assetCatalog, assetLock, templates, codecs, policies, replicaContext.World, streams, life: replicaContext.CurrentLife);
             var reference = new NetStoreRef(storeId, client.StoreGeneration);
             var delta = new RuntimeStoreDeltaPayload
             {
@@ -348,8 +326,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             };
             var baselineCodec = new RuntimeStoreBaselineCodec(codecs);
             var spawnFactory = new RuntimeReplicaBaselineSpawnFactory(assetCatalog, assetLock, templates, policies);
-            var stagingRealms = new RuntimeReplicaStagingRealms();
-            var stager = new RuntimeReplicaBaselineStager(_world, baselineCodec, spawnFactory, stagingRealms);
+            var stagingRealms = new RuntimeReplicaStagingRealms(replicaContext);
+            var stager = RuntimeReplicaBaselineStager.ForSession(replicaContext, baselineCodec, spawnFactory, stagingRealms);
             var transaction = new RuntimeReplicaDeltaTransaction(context, stager, spawnFactory, stagingRealms);
             var payload = new RuntimeStoreDeltaCodec(codecs).Encode(delta);
             var envelope = new RuntimeClientDeltaEnvelope(1, reference, delta.BaselineId, delta.DeliverySequence, delta.FromRevision, delta.ToRevision, payload);
@@ -366,7 +344,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(RuntimeComponentTypeRegistry.TryGetId(typeof(NetworkOwner_GRC), out var componentTypeId), Is.True);
 
             var storeId = new FixedString32Bytes("root-replication-test");
-            var server = RuntimeStores.GetOrAddRuntimeStore(storeId);
+            var server = Scope.Session.Stores.GetOrAddRuntimeStore(storeId);
             if (initialConnectionId.HasValue)
             {
                 server.TakeRootRW().AddOrReplace(new NetworkOwner_GRC { ConnectionId = initialConnectionId.Value });
@@ -385,6 +363,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var storeReference = new NetStoreRef(storeId, server.StoreGeneration);
             var descriptor = new RuntimeSessionDescriptor
             {
+                ContentTypeCatalogHash = RuntimeSessionDescriptorTestData.ContentTypeCatalogHash,
                 ProtocolVersion = RuntimeProtocol.VERSION,
                 BuildId = "root-replication-test",
                 RuntimeSchemaHash = codecs.SchemaHash,
@@ -393,7 +372,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 StateStreamCatalogHash = streams.CatalogHash,
             };
             var manifest = new RuntimeSessionManifestTemplate(descriptor, assetCatalog.ManifestEntries, new[] { new RuntimeStoreCatalogEntry { StoreId = storeId, StoreGeneration = server.StoreGeneration } });
-            var context = new RuntimeProtocolContext(manifest, assetCatalog, assetLock, templates, codecs, policies, _world, streams);
+            var context = new RuntimeProtocolContext(manifest, assetCatalog, assetLock, templates, codecs, policies, Scope.World, streams, life: Scope.Life);
             var projection = new RuntimeServerStoreProjection(context);
             var shadow = new RuntimeConnectionStoreShadow();
             var state = new RuntimeConnectionStoreReplicationState(storeReference, server.StoreRevision);
@@ -402,9 +381,11 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var baselineBytes = baselineCodec.Encode(baseline);
             state.BeginBaseline(baseline.StoreRevision, baselineBytes, membership);
 
+            var replicaContext = Scope.AddPeer(RuntimeExecutionRole.ClientReplica);
+            var clientContext = new RuntimeProtocolContext(RuntimeSessionClientExpectation.FromServerTemplate(manifest), assetCatalog, assetLock, templates, codecs, policies, replicaContext.World, streams, life: replicaContext.CurrentLife);
             var spawnFactory = new RuntimeReplicaBaselineSpawnFactory(assetCatalog, assetLock, templates, policies);
-            var stagingRealms = new RuntimeReplicaStagingRealms();
-            var stager = new RuntimeReplicaBaselineStager(_world, baselineCodec, spawnFactory, stagingRealms);
+            var stagingRealms = new RuntimeReplicaStagingRealms(replicaContext);
+            var stager = RuntimeReplicaBaselineStager.ForSession(replicaContext, baselineCodec, spawnFactory, stagingRealms);
             var stage = stager.Prepare(baselineBytes);
             stage.Build();
             var replica = stage.Publish();
@@ -432,7 +413,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
             var deltaBytes = new RuntimeStoreDeltaCodec(codecs).Encode(delta);
             var envelope = new RuntimeClientDeltaEnvelope(1, storeReference, delta.BaselineId, delta.DeliverySequence, delta.FromRevision, delta.ToRevision, deltaBytes);
-            var transaction = new RuntimeReplicaDeltaTransaction(context, stager, spawnFactory, stagingRealms);
+            var transaction = new RuntimeReplicaDeltaTransaction(clientContext, stager, spawnFactory, stagingRealms);
             Assert.That(transaction.TryApply(envelope), Is.True, transaction.LastFailure?.ToString());
             Assert.That(replica.TakeRootRO().TakeRO<NetworkOwner_GRC>().ConnectionId, Is.EqualTo(73));
             Assert.That(replica.StoreRevision, Is.EqualTo(delta.ToRevision));

@@ -1,7 +1,6 @@
-#if UNITY_EDITOR && MIRROR
+#if UNITY_EDITOR
 using System;
-using DingoGameObjectsCMS.Mirror.Protocol;
-using Mirror;
+using DingoGameObjectsCMS.Protocol;
 using NUnit.Framework;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -25,10 +24,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(output.CopyPayload()[0], Is.EqualTo(4));
         }
 
-        [TestCase(200)]
+        [TestCase(240)]
         [TestCase(1200)]
         [TestCase(65536)]
-        public void ExplicitPacketBudgetIncludesWovenAndBatchHeadersAndIsMaximal(int packetBytes)
+        public void ExplicitPacketBudgetIncludesCmsDatagramHeaderAndIsMaximal(int packetBytes)
         {
             var capacity = RuntimeCoherentSampleTransportBudget.GetPayloadBudget(packetBytes);
             Assert.That(capacity, Is.GreaterThan(0));
@@ -46,20 +45,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
         [Test]
         public void MissingTransportAndInsufficientEnvelopeBudgetDoNotInventGameLimits()
         {
-            var previous = Transport.active;
-            try
-            {
-                Transport.active = null;
-                Assert.Throws<InvalidOperationException>(() => RuntimeCoherentSampleTransportBudget.Split(Sample(), Hash(), new byte[] { 1 }));
-                Assert.That(RuntimeCoherentSampleTransportBudget.GetPayloadBudget(1), Is.Zero);
-                Assert.That(RuntimeCoherentSampleTransportBudget.GetPayloadBudget(0), Is.Zero);
-                Assert.Throws<ArgumentException>(() => RuntimeCoherentSampleTransportBudget.Split(Sample(), Hash(), new byte[] { 1 }, 1));
-                Assert.That(RuntimeCoherentSampleTransportBudget.Fits(null, 1200), Is.False);
-            }
-            finally
-            {
-                Transport.active = previous;
-            }
+            Assert.That(RuntimeCoherentSampleTransportBudget.GetPayloadBudget(1), Is.Zero);
+            Assert.That(RuntimeCoherentSampleTransportBudget.GetPayloadBudget(0), Is.Zero);
+            Assert.Throws<ArgumentException>(() => RuntimeCoherentSampleTransportBudget.Split(Sample(), Hash(), new byte[] { 1 }, 1));
+            Assert.That(RuntimeCoherentSampleTransportBudget.Fits(null, 1200), Is.False);
         }
 
         [TestCase(0, 1, 0)]
@@ -80,31 +69,34 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.Throws<FormatException>(() => Read(Raw(3, 2, 1, Array.Empty<byte>())));
             Assert.Throws<FormatException>(() => Read(Raw(3, 2, 1, new byte[] { 1, 2 })));
             Assert.Throws<FormatException>(() => Read(Raw(3, 2, 1, new byte[] { 1 }, "invalid")));
-            Assert.Throws<FormatException>(() => Read(Raw(3, 2, 1, new byte[] { 1 }, declaredLength: (1ul << 32) + 2)));
-            Assert.Throws<FormatException>(() => Read(Raw(3, 2, 1, Array.Empty<byte>(), declaredLength: 2)));
+            Assert.Throws<FormatException>(() => Read(Raw(3, 2, 1, new byte[] { 1 }, declaredLength: int.MaxValue)));
+            Assert.Throws<FormatException>(() => Read(Raw(3, 2, 1, Array.Empty<byte>(), declaredLength: 1)));
         }
 
         public static RuntimeCoherentSampleFragment RoundTrip(RuntimeCoherentSampleFragment value)
         {
-            using var writer = NetworkWriterPool.Get();
-            NetworkMessages.Pack(new RtCoherentSampleFragment { Value = value }, writer);
+            using var writer = new RuntimeWireWriter();
+            RuntimeWireCodec.Pack(new RtCoherentSampleFragment { Value = value }, writer);
             return Read(writer.ToArray());
         }
 
         private static RuntimeCoherentSampleFragment Read(byte[] bytes)
         {
-            using var reader = NetworkReaderPool.Get(bytes);
-            Assert.That(NetworkMessages.UnpackId(reader, out var id), Is.True);
-            Assert.That(id, Is.EqualTo(NetworkMessageId<RtCoherentSampleFragment>.Id));
+            var reader = new RuntimeWireReader(bytes);
+            Assert.That(RuntimeWireCodec.UnpackId(reader, out var id), Is.True);
+            Assert.That(id, Is.EqualTo(RuntimeWireCodec.GetMessageId<RtCoherentSampleFragment>()));
             var result = reader.Read<RtCoherentSampleFragment>().Value;
             Assert.That(reader.Remaining, Is.Zero);
             return result;
         }
 
-        private static byte[] Raw(int total, int partition, int index, byte[] payload, string manifestHash = null, ulong? declaredLength = null)
+        private static byte[] Raw(int total, int partition, int index, byte[] payload, string manifestHash = null, int? declaredLength = null)
         {
-            using var writer = NetworkWriterPool.Get();
-            writer.WriteUShort(NetworkMessageId<RtCoherentSampleFragment>.Id);
+            using var writer = new RuntimeWireWriter();
+            writer.WriteUShort(RuntimeWireCodec.VERSION);
+            writer.WriteUShort(RuntimeWireCodec.GetMessageId<RtCoherentSampleFragment>());
+            writer.WriteGuid(Guid.Empty);
+            writer.WriteULong(0);
             var sample = Sample();
             writer.WriteULong(sample.Stream.SessionId);
             writer.WriteULong(sample.Stream.CohortId);
@@ -118,7 +110,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             writer.WriteInt(index);
             if (declaredLength.HasValue)
             {
-                Compression.CompressVarUInt(writer, declaredLength.Value);
+                writer.WriteInt(declaredLength.Value);
                 writer.WriteBytes(payload, 0, payload.Length);
             }
             else

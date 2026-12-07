@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetLibrary.Manifest;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.Modding;
@@ -12,11 +13,14 @@ using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.mount-prefab", FormerNames = new[] { nameof(PrefabMountFixture_GAC) })]
     public class PrefabMountFixture_GAC : GameAssetComponent
     {
         public int Value;
@@ -32,16 +36,22 @@ namespace DingoGameObjectsCMS.Tests.Editor
     }
 
     [Serializable, Preserve, GameAssetSetupOrder(100)]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.mount-late", FormerNames = new[] { nameof(PrefabMountLateFixture_GAC) })]
     public class PrefabMountLateFixture_GAC : GameAssetComponent
     {
     }
 
     [Serializable, Preserve, GameAssetSetupOrder(-100)]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.mount-early", FormerNames = new[] { nameof(PrefabMountEarlyFixture_GAC) })]
     public class PrefabMountEarlyFixture_GAC : GameAssetComponent
     {
     }
 
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
+    [ContentTypeName("tests.mount-inherited-order", FormerNames = new[] { nameof(PrefabMountInheritedOrderFixture_GAC) })]
     public class PrefabMountInheritedOrderFixture_GAC : PrefabMountEarlyFixture_GAC
     {
     }
@@ -53,19 +63,28 @@ namespace DingoGameObjectsCMS.Tests.Editor
         private const string LEAF_MODULE = "playground";
 
         private string _root;
+        private IDisposable _catalogScope;
 
         [SetUp]
         public void SetUp()
         {
             _root = Path.Combine(Path.GetTempPath(), $"{nameof(GameAssetPrefabMountTests)}-{Guid.NewGuid():N}");
             Directory.CreateDirectory(_root);
+            _catalogScope = ContentTypeCatalogTestScope.Push(typeof(PrefabMountFixture_GAC), typeof(PrefabMountLateFixture_GAC), typeof(PrefabMountEarlyFixture_GAC), typeof(PrefabMountInheritedOrderFixture_GAC));
         }
 
         [TearDown]
         public void TearDown()
         {
-            if (Directory.Exists(_root))
-                Directory.Delete(_root, recursive: true);
+            try
+            {
+                if (Directory.Exists(_root))
+                    Directory.Delete(_root, recursive: true);
+            }
+            finally
+            {
+                _catalogScope?.Dispose();
+            }
         }
 
         [Test]
@@ -85,6 +104,36 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(component.Value, Is.EqualTo(1));
             Assert.That(component.Label, Is.EqualTo("tavern"));
             Assert.That(derived.Key, Is.EqualTo(LeafKey()));
+        }
+
+        [Test]
+        public void MountedVariantSkipsUnknownBaseTypeAndNamesTheBaseDocument()
+        {
+            const string missingType = "fixtures.missing-base";
+            var root = WriteRootModule(missingType);
+            var leaf = WriteModule(LEAF_MODULE, LeafKey(), Derived(LeafKey(), RootKey(), _ => { }), root);
+            var warnings = new List<string>();
+            Application.LogCallback capture = (message, stackTrace, type) =>
+            {
+                if (type == LogType.Warning && message.Contains("unknown content type name"))
+                    warnings.Add(message);
+            };
+
+            Application.logMessageReceived += capture;
+            try
+            {
+                GameAssetLibraryManifest.BindSelectedPackageResolvers(new[] { root, leaf });
+                Assert.That(leaf.TryGetComposedDocument(LeafKey(), out _), Is.False);
+                Assert.That(leaf.TryGet(LeafKey(), out _), Is.False);
+                Assert.That(root.TryGet(RootKey(), out _), Is.False);
+                Assert.That(warnings.Single(), Does.Contain(RootKey().ToString()).And.Contain("module 'base'").And.Contain("static/tavern/tavern@1.0.0.json").And.Contain(missingType).And.Contain("Components[0].$type"));
+            }
+            finally
+            {
+                Application.logMessageReceived -= capture;
+                root.ReleaseRuntimeAssets();
+                leaf.ReleaseRuntimeAssets();
+            }
         }
 
         [Test]
@@ -275,7 +324,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             };
         }
 
-        private ModPackage WriteRootModule()
+        private ModPackage WriteRootModule(string componentTypeName = nameof(PrefabMountFixture_GAC))
         {
             var key = RootKey();
             var document = new JObject
@@ -285,7 +334,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 {
                     new JObject
                     {
-                        ["$type"] = nameof(PrefabMountFixture_GAC),
+                        ["$type"] = componentTypeName,
                         ["Value"] = 90,
                         ["Label"] = "tavern",
                         ["Visual"] = new JObject
@@ -301,7 +350,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             return WriteModule(ROOT_MODULE, key, document);
         }
 
-        private ModPackage WriteModule(string moduleId, GameAssetKey key, JObject document)
+        private ModPackage WriteModule(string moduleId, GameAssetKey key, JObject document, ModPackage dependency = null)
         {
             var relativeJsonPath = $"{key.Type}/{key.Key}/{key.Key}@{key.Version}.json";
             var moduleRoot = Path.Combine(_root, moduleId);
@@ -325,6 +374,19 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 },
             };
             File.WriteAllText(Path.Combine(moduleRoot, "manifest.json"), manifest.ToString());
+
+            if (dependency != null)
+            {
+                File.WriteAllText(Path.Combine(moduleRoot, ModDependencies.FILE_NAME), new JObject
+                {
+                    ["DependsOn"] = new JArray(new JObject
+                    {
+                        ["Mod"] = dependency.ModuleId,
+                        ["ContentHash"] = dependency.AssetContentHash,
+                        ["ManifestVersion"] = dependency.ManifestVersion
+                    })
+                }.ToString());
+            }
 
             return new ModPackage(GameAssetModuleContentScanner.Scan(moduleRoot, moduleId));
         }

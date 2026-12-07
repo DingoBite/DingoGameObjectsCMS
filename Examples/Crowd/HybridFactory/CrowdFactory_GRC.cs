@@ -6,10 +6,12 @@ using Unity.Entities;
 using Unity.Mathematics;
 using Unity.Transforms;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Examples.Crowd.HybridFactory
 {
     [Serializable, Preserve]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp")]
     public class CrowdFactory_GRC : GameRuntimeEntityFactoryComponent
     {
         public int Count = 1000;

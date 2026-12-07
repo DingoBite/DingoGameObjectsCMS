@@ -9,16 +9,23 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
     {
         [SerializeReference, SubclassSelector] private List<GameAssetComponent> _components = new();
         [SerializeField] private List<GameAssetAuthoringConverterBinding> _converters = new();
+        [SerializeField] private string _readablePrefabKey;
         [SerializeField, HideInInspector] private string _sourceDefinitionGuid;
         [SerializeField, HideInInspector] private string _runtimeOverrideId;
+        [SerializeField, HideInInspector] private string _runtimePlacementId;
 
         public IReadOnlyList<GameAssetComponent> Components => _components;
         public IReadOnlyList<GameAssetAuthoringConverterBinding> Converters => _converters;
+        public string ReadablePrefabKey => _readablePrefabKey;
         public string SourceDefinitionGuid => _sourceDefinitionGuid;
         public string RuntimeOverrideId => _runtimeOverrideId;
+        public string PlacementId => _runtimePlacementId;
 
 #if UNITY_EDITOR
         public static event Action<GameAssetAuthoring> ValidationRequested;
+        public static event Action<GameAssetAuthoring> ResetRequested;
+
+        private void Reset() => ResetRequested?.Invoke(this);
 
         private void OnValidate() => ValidationRequested?.Invoke(this);
 #endif
@@ -31,6 +38,15 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
                 return false;
             _sourceDefinitionGuid = guid;
             _runtimeOverrideId = overrideId;
+            return true;
+        }
+
+        public bool SetRuntimePlacementId(string placementId)
+        {
+            placementId ??= string.Empty;
+            if ((_runtimePlacementId ?? string.Empty) == placementId)
+                return false;
+            _runtimePlacementId = placementId;
             return true;
         }
 

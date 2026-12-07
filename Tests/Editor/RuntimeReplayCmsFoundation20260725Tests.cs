@@ -7,9 +7,11 @@ using DingoGameObjectsCMS.RuntimeObjects.Replay;
 using NUnit.Framework;
 using Unity.Collections;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeReplayCmsValueCommand20260725 : GameRuntimeComponent, ICommandLogic
     {
         public int Value;
@@ -24,6 +26,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeReplayCmsAlternateCommand20260725 : GameRuntimeComponent, ICommandLogic
     {
         public int ExecutionCount;
@@ -34,6 +37,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeReplayCmsScopedCommand20260725 :
         GameRuntimeComponent,
         ICommandLogic,

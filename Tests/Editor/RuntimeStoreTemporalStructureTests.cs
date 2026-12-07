@@ -3,10 +3,12 @@ using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
 using DingoGameObjectsCMS.Stores;
+using DingoGameObjectsCMS.Tests.Fixtures;
 using DingoUnityExtensions;
 using NUnit.Framework;
 using Unity.Entities;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Tests.Editor
@@ -14,34 +16,18 @@ namespace DingoGameObjectsCMS.Tests.Editor
     public class RuntimeStoreTemporalStructureTests
     {
         private const uint COMPONENT_TYPE = 900001;
-        private World _world;
+        private RuntimeSessionTestScope _scope;
         private RuntimeStore _store;
-        private GameObject _coroutineParent;
 
         [SetUp]
         public void SetUp()
         {
-            if (CoroutineParent.GetNoCheck() == null)
-            {
-                _coroutineParent = new GameObject(nameof(RuntimeStoreTemporalStructureTests));
-                _coroutineParent.AddComponent<CoroutineParent>();
-            }
-            RuntimeStores.ResetState();
-            _world = new World(nameof(RuntimeStoreTemporalStructureTests));
-            _world.GetOrCreateSystemManaged<EndSimulationEntityCommandBufferSystem>();
-            RuntimeStores.SetupWorld(_world);
-            _store = RuntimeStores.GetOrAddRuntimeStore("temporal-structure");
+            _scope = new RuntimeSessionTestScope(preserveInstalledRuntimeTypes: true);
+            _store = _scope.Session.Stores.GetOrAddRuntimeStore("temporal-structure");
         }
 
         [TearDown]
-        public void TearDown()
-        {
-            RuntimeStores.ResetState();
-            if (_world != null && _world.IsCreated)
-                _world.Dispose();
-            if (_coroutineParent != null)
-                Object.DestroyImmediate(_coroutineParent);
-        }
+        public void TearDown() => _scope?.Dispose();
 
         [Test]
         public void WholeObjectIndexReplacementAndUndoPreserveGuidTopologyAndLifecycle()
@@ -124,9 +110,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _store.FlushToQuiescence();
             var parentEntity = parent.CreateEntity();
             child.CreateEntity();
-            _world.GetExistingSystemManaged<EndSimulationEntityCommandBufferSystem>().Update();
-            _store.FlushEntityHierarchy(_world.EntityManager);
-            Assert.That(_world.EntityManager.GetBuffer<RuntimeChildEntity>(parentEntity).Length, Is.EqualTo(1));
+            var world = _scope.World;
+            world.GetExistingSystemManaged<EndSimulationEntityCommandBufferSystem>().Update();
+            _store.FlushEntityHierarchy(world.EntityManager);
+            Assert.That(world.EntityManager.GetBuffer<RuntimeChildEntity>(parentEntity).Length, Is.EqualTo(1));
             var owner = Claim(parent, child);
             var committed = 0;
             _store.CommittedBatch += _ => committed++;
@@ -136,15 +123,15 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_store.TemporalOwnership.TryCloseWrites(owner), Is.True);
 
             plan.Apply();
-            _store.FlushEntityHierarchy(_world.EntityManager);
+            _store.FlushEntityHierarchy(world.EntityManager);
 
             Assert.That(_store.TryTakeParentRO(child.InstanceId, out _), Is.False);
-            Assert.That(_world.EntityManager.GetBuffer<RuntimeChildEntity>(parentEntity).Length, Is.EqualTo(1), "Temporal native/projection changes belong to the prepared lifecycle participant.");
+            Assert.That(world.EntityManager.GetBuffer<RuntimeChildEntity>(parentEntity).Length, Is.EqualTo(1), "Temporal native/projection changes belong to the prepared lifecycle participant.");
             plan.Undo();
             _store.TemporalOwnership.OpenWrites(owner);
             Assert.That(_store.FlushToQuiescence(), Is.Zero);
-            _store.FlushEntityHierarchy(_world.EntityManager);
-            Assert.That(_world.EntityManager.GetBuffer<RuntimeChildEntity>(parentEntity).Length, Is.EqualTo(1));
+            _store.FlushEntityHierarchy(world.EntityManager);
+            Assert.That(world.EntityManager.GetBuffer<RuntimeChildEntity>(parentEntity).Length, Is.EqualTo(1));
             Assert.That(committed, Is.Zero);
             Assert.That(_store.StoreRevision, Is.EqualTo(revision));
             Assert.That(_store.DirtyPublishVersion, Is.EqualTo(publish));
@@ -189,8 +176,8 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(_store.TryAdmitWrite(independent.InstanceId, COMPONENT_TYPE), Is.EqualTo(RuntimeStoreWriteResult.Success));
             Assert.That(resource.DisposeCalls, Is.Zero);
 
-            var replacement = new RuntimeStore(_store.Id, _store.Realm, _world);
-            RuntimeStores.SetRuntimeStore(replacement);
+            var replacement = _scope.Session.Stores.CreateDetachedStore(_store.Id, _store.Realm);
+            _scope.Session.Stores.SetRuntimeStore(replacement);
 
             Assert.That(resource.DisposeCalls, Is.EqualTo(1));
             Assert.That(replacement.Create(), Is.Not.Null);
@@ -218,6 +205,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
     }
 
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class RuntimeTemporalStructureFixture_GRC : GameRuntimeComponent, IDisposable
     {
         public int DestroyCalls;

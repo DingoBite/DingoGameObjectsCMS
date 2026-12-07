@@ -1,6 +1,4 @@
 #if NEWTONSOFT_EXISTS
-using System;
-using System.Linq;
 using DingoGameObjectsCMS.AssetObjects;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -17,27 +15,25 @@ namespace DingoGameObjectsCMS.Serialization
         {
             ConfigureBaseSettings(Settings);
             Settings.TypeNameHandling = TypeNameHandling.Auto;
-
-            var known = AppDomain.CurrentDomain.GetAssemblies().SelectMany(a =>
-            {
-                try
-                {
-                    return a.GetTypes();
-                }
-                catch
-                {
-                    return Array.Empty<Type>();
-                }
-            }).Where(t => t != null && !t.IsAbstract && (typeof(GameAssetScriptableObject).IsAssignableFrom(t) || typeof(GameAssetComponent).IsAssignableFrom(t)));
-
-            Settings.SerializationBinder = new TypeAliasBinder(knownTypes: known, aliasSelector: t => t.Name);
+            Settings.SerializationBinder = new TypeAliasBinder();
             ConfigureBaseSettings(DataSettings);
             DataSettings.TypeNameHandling = TypeNameHandling.None;
             DataSettings.SerializationBinder = Settings.SerializationBinder;
             JsonSerializer = JsonSerializer.Create(Settings);
         }
 
-        public static string ToJson(this GameAssetScriptableObject asset, bool pretty = true) => JsonConvert.SerializeObject(asset, typeof(GameAssetScriptableObject), pretty ? Formatting.Indented : Formatting.None, Settings);
+        public static string ToJson(this GameAssetScriptableObject asset, bool pretty = true)
+        {
+            var formatting = pretty ? Formatting.Indented : Formatting.None;
+            if (asset is null)
+                return JsonConvert.SerializeObject(asset, typeof(GameAssetScriptableObject), formatting, Settings);
+
+            using var writer = new JTokenWriter();
+            JsonSerializer.CreateDefault(Settings).Serialize(writer, asset, typeof(GameAssetScriptableObject));
+            var document = GameAssetDocumentComposer.NormalizeTypeNames((JObject)writer.Token);
+            return document.ToString(formatting);
+        }
+
         public static GameAssetScriptableObject FromJson(string json) => JsonConvert.DeserializeObject<GameAssetScriptableObject>(json, Settings);
         public static GameAssetScriptableObject FromJObject(JObject json) => json?.ToObject<GameAssetScriptableObject>(JsonSerializer);
 

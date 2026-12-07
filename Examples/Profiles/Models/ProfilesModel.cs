@@ -1,15 +1,16 @@
+using System;
 using System.Linq;
 using Bind;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using DingoGameObjectsCMS.RuntimeObjects.Stores;
-using DingoGameObjectsCMS.Stores;
+using DingoGameObjectsCMS.Sessions;
 using DingoProjectAppStructure.Core.Model;
 using DingoGameObjectsCMS.Examples.Profiles.Components;
 using UnityEngine;
 
 namespace DingoGameObjectsCMS.Examples.Profiles.Models
 {
-    public sealed class ProfilesModel : AppModelBase
+    public sealed class ProfilesModel : AppModelBase, IRuntimeSessionDomain
     {
         private readonly IReadonlyBind<RuntimeStore> _store;
         private readonly Bind<Hash128> _activeProfile = new(true);
@@ -17,10 +18,27 @@ namespace DingoGameObjectsCMS.Examples.Profiles.Models
         public IReadonlyBind<Hash128> ActiveProfile => _activeProfile;
         public IReadonlyBind<RuntimeStore> Store => _store;
 
-        public ProfilesModel()
+        public ProfilesModel(RuntimeSessionContext context)
         {
-            _store = RS.Bind("profiles");
-            _store.SafeSubscribeAndSet(OnStoreChanged);
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            _store = context.Stores.ActiveBind("profiles");
+            try
+            {
+                _store.SafeSubscribeAndSet(OnStoreChanged);
+                context.Domains.Attach(this);
+            }
+            catch
+            {
+                _store.UnSubscribe(OnStoreChanged);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            _store.UnSubscribe(OnStoreChanged);
+            _activeProfile.RemoveAllListeners();
         }
 
         private void OnStoreChanged(RuntimeStore runtimeStore)

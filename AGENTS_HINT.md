@@ -47,3 +47,25 @@
   ensure callers can use the default. The fallback must not require authoring
   another GA asset. An asset-content problem alone must not throw or fail a
   player build; reserve build failure for faults outside GA content.
+
+## Runtime sessions
+
+- Keep mutable session state in its RuntimeSessionContext or RuntimeSessionLife.
+- Resolve a Store through the owning context, through the World binding in ECS,
+  or through a handle captured from the originating life.
+- Register work that outlives a frame with the life. Check the captured life and
+  handle again before applying an asynchronous result.
+- Keep startup tables immutable while contexts are alive. Process counters,
+  single-owner transport guards and the diagnostic session directory carry a
+  `// static: category — reason` comment. Use the categories in C5.2.
+- Create an isolated RuntimeSessionTestScope for tests that need a World and
+  content. Close the scope and verify its sessions detach from World.
+
+## Content type names
+
+- Give every concrete content type in the generator scope a `[ContentTypeName]`.
+- Keep active names stable. Use `FormerNames` for historical content aliases.
+- When moving a serialized class to another assembly or namespace, add
+  `[MovedFrom]` with its previous CLR identity before the first import.
+- Regenerate the content type table through the project binding. Keep the
+  generated file under version control and edit its declarations at the source.

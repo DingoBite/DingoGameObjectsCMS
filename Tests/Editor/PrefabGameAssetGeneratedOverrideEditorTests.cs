@@ -6,11 +6,13 @@ using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.AssetObjects.Authoring;
 using DingoGameObjectsCMS.Editor.Authoring;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using DingoGameObjectsCMS.Modding;
 using DingoGameObjectsCMS.RuntimeObjects;
 using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using DingoGameObjectsCMS.Serialization;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -150,6 +152,46 @@ namespace DingoGameObjectsCMS.Tests.Editor
         }
 
         [Test]
+        public void SparseCaptureRecordsZeroAndEscapedLeavesButKeepsArraysAndResourcesAtomic()
+        {
+            var source = JObject.Parse("{\"$type\":\"tests.prefab-alpha\",\"Value\":10,\"Nested\":{\"x/y~\":1,\"Inherited\":3},\"Values\":[1,2],\"Resource\":{\"UnityAssetGuid\":\"old\",\"LocalFileId\":1}}");
+            var instance = JObject.Parse("{\"$type\":\"tests.prefab-alpha\",\"Value\":0,\"Nested\":{\"x/y~\":2,\"Inherited\":3},\"Values\":[1,4],\"Resource\":{\"UnityAssetGuid\":\"new\",\"LocalFileId\":1}}");
+            var overrides = new GameAssetOverrides();
+            PrefabGameAssetSparseOverrides.Collect(source, instance, overrides);
+
+            Assert.That(overrides.OverrideComponents, Is.Null);
+            Assert.That(overrides.OverrideFields.Keys, Is.EquivalentTo(new[] { "/tests.prefab-alpha/Value", "/tests.prefab-alpha/Nested/x~1y~0", "/tests.prefab-alpha/Values", "/tests.prefab-alpha/Resource" }));
+            Assert.That(overrides.OverrideFields["/tests.prefab-alpha/Value"].Value<int>(), Is.Zero);
+            var document = new JObject { [GameAssetDocumentComposer.COMPONENTS_PROPERTY] = new JArray(instance) };
+            Assert.That(GameAssetDocumentComposer.ReadOverrideField(default, document, "/tests.prefab-alpha/Nested/x~1y~0").Value<int>(), Is.EqualTo(2));
+        }
+
+        [Test]
+        public void CapturedResourceSurvivesNativeMergeAndRejectsTheSameJsonWithoutProvenance()
+        {
+            var texture = CreateTexture(_assets.Folder + "/captured-resource.asset", Color.white);
+            var codec = new NativePrefabValueDocument();
+            var source = codec.Capture(new GameAssetComponent[] { new PrefabAuthoringAlpha_GAC { Value = 10 } });
+            var instance = codec.Capture(new GameAssetComponent[] { new PrefabAuthoringAlpha_GAC { Value = 0, Resource = texture } });
+            const string resourcePath = "/tests.prefab-alpha/Resource";
+            var capturedResource = GameAssetDocumentComposer.ReadOverrideField(default, instance, resourcePath);
+            Assert.That(NativePrefabValueDocument.IsResourceToken(capturedResource), Is.True);
+            var changes = new GameAssetOverrides { OverrideFields = new Dictionary<string, JToken> { [resourcePath] = capturedResource } };
+
+            var merged = GameAssetDocumentComposer.ApplyOverrides(default, source, changes);
+            var result = (PrefabAuthoringAlpha_GAC)codec.Read(merged).Single();
+            Assert.That(result.Value, Is.EqualTo(10));
+            Assert.That(result.Resource, Is.SameAs(texture));
+
+            var untrusted = JObject.Parse(merged.ToString(Formatting.None));
+            Assert.Throws<JsonSerializationException>(() => codec.Read(untrusted));
+
+            changes.OverrideFields[resourcePath] = GameAssetDocumentComposer.ReadOverrideField(default, source, resourcePath);
+            var cleared = (PrefabAuthoringAlpha_GAC)codec.Read(GameAssetDocumentComposer.ApplyOverrides(default, merged, changes)).Single();
+            Assert.That(cleared.Resource, Is.Null);
+        }
+
+        [Test]
         public void ResourceOnlyOverrideInSavedSceneGeneratesDerivedDefinitionAndIsRemovedWithScene()
         {
             var firstPath = _assets.Folder + "/original-resource.asset";
@@ -175,6 +217,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(record.OverridesJson, Does.Contain(AssetDatabase.AssetPathToGUID(secondPath)));
             Assert.That(record.OverridesJson, Does.Contain("UnityAssetGuid"));
             Assert.That(record.OverridesJson, Does.Contain("LocalFileId"));
+            var previousIdentity = (JArray)JObject.Parse(record.OverridesJson)[nameof(GameAssetOverrides.OverrideComponents)];
+            Assert.That(previousIdentity.Single()[nameof(PrefabAuthoringAlpha_GAC.Value)].Value<int>(), Is.EqualTo(5));
+            var fields = (JObject)JObject.Parse(record.SparseOverridesJson)[nameof(GameAssetOverrides.OverrideFields)];
+            Assert.That(fields.Properties().Select(property => property.Name), Is.EqualTo(new[] { "/tests.prefab-alpha/Resource" }));
             var effective = (PrefabAuthoringAlpha_GAC)record.Components.Single();
             Assert.That(effective.Value, Is.EqualTo(5));
             Assert.That(AssetDatabase.GetAssetPath(effective.Resource), Is.EqualTo(secondPath));
@@ -270,10 +316,12 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 var record = index.Overrides.Single(entry => entry.Id.StartsWith(AssetDatabase.AssetPathToGUID(path) + ":", StringComparison.Ordinal));
                 Assert.That(savedAuthoring.SourceDefinitionGuid, Is.EqualTo(sourceGuid));
                 Assert.That(savedAuthoring.RuntimeOverrideId, Is.EqualTo(record.Id), "Generated fields must be serialized as nested prefab instance overrides.");
+                Assert.That(savedAuthoring.PlacementId, Is.EqualTo(record.Id));
                 var instance = UnityEngine.Object.Instantiate(savedContainer);
                 try
                 {
                     var authoring = instance.GetComponentInChildren<GameAssetAuthoring>(true);
+                    Assert.That(authoring.PlacementId, Is.EqualTo(savedAuthoring.PlacementId));
                     Assert.That(definitions.TryResolveReference(authoring, out var reference), Is.True);
                     Assert.That(GameAssetDerivedIdentity.IsDerived(reference.RequestedKey), Is.True);
                     Assert.That(definitions.TryGetAsset(authoring, out var derived), Is.True);
@@ -341,12 +389,14 @@ namespace DingoGameObjectsCMS.Tests.Editor
             }
             var index = PrefabGameAssetIndexEditorUtility.Reconcile();
             Assert.That(index.Entries, Has.Count.EqualTo(3));
+            var originalPlacement = AssetDatabase.LoadAssetAtPath<GameObject>(originalPath).GetComponent<GameAssetAuthoring>().PlacementId;
             foreach (var path in new[] { originalPath, copyPath, variantPath })
             {
                 var authoring = AssetDatabase.LoadAssetAtPath<GameObject>(path).GetComponent<GameAssetAuthoring>();
                 var guid = AssetDatabase.AssetPathToGUID(path);
                 Assert.That(authoring.SourceDefinitionGuid, Is.EqualTo(guid));
                 Assert.That(authoring.RuntimeOverrideId, Is.Null.Or.Empty);
+                Assert.That(authoring.PlacementId, Does.StartWith(guid + ":"));
                 Assert.That(new PrefabGameAssetReference(authoring).TryResolveAuthoredKey(out var reference), Is.True);
                 Assert.That(reference.RequestedKey.Key, Is.EqualTo(guid));
                 Assert.That(index.Entries.Single(entry => entry.GUID == guid).Authoring.GetEntityId(), Is.EqualTo(authoring.GetEntityId()));
@@ -355,7 +405,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
             var movedPath = _assets.Folder + "/metadata-renamed.prefab";
             Assert.That(AssetDatabase.MoveAsset(originalPath, movedPath), Is.Empty);
             PrefabGameAssetIndexEditorUtility.Reconcile();
-            Assert.That(AssetDatabase.LoadAssetAtPath<GameObject>(movedPath).GetComponent<GameAssetAuthoring>().SourceDefinitionGuid, Is.EqualTo(originalGuid));
+            var moved = AssetDatabase.LoadAssetAtPath<GameObject>(movedPath).GetComponent<GameAssetAuthoring>();
+            Assert.That(moved.SourceDefinitionGuid, Is.EqualTo(originalGuid));
+            Assert.That(moved.PlacementId, Is.EqualTo(originalPlacement));
         }
 
         [Test]

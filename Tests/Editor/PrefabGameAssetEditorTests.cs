@@ -14,11 +14,13 @@ using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.Scripting;
+using UnityEngine.Scripting.APIUpdating;
 using UnityEngine.TestTools;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
     [Serializable, Preserve, HideInTypeMenu]
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class PrefabAuthoringCountingConverter : GameAssetAuthoringConverter
     {
         public static int PrepareCount, ConvertCount;
@@ -96,6 +98,53 @@ namespace DingoGameObjectsCMS.Tests.Editor
             {
                 UnityEngine.Object.DestroyImmediate(instance);
             }
+        }
+
+        [Test]
+        public void IndexPublishesOnlyAliasesAuthoredOnTheCorrespondingPrefabRoot()
+        {
+            var source = _assets.CreatePrefab("aliased-source");
+            var sourcePath = AssetDatabase.GetAssetPath(source);
+            using (var authoring = new SerializedObject(source))
+            {
+                authoring.FindProperty("_readablePrefabKey").stringValue = "source-name";
+                authoring.ApplyModifiedPropertiesWithoutUndo();
+            }
+            PrefabUtility.SavePrefabAsset(source.gameObject);
+
+            var inheritedPath = _assets.Folder + "/inherited-alias.prefab";
+            var explicitPath = _assets.Folder + "/explicit-alias.prefab";
+            var instance = (GameObject)PrefabUtility.InstantiatePrefab(source.gameObject);
+            try
+            {
+                Assert.That(PrefabUtility.SaveAsPrefabAsset(instance, inheritedPath), Is.Not.Null);
+                Assert.That(PrefabUtility.SaveAsPrefabAsset(instance, explicitPath), Is.Not.Null);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(instance);
+            }
+
+            var explicitRoot = PrefabUtility.LoadPrefabContents(explicitPath);
+            try
+            {
+                var authoring = explicitRoot.GetComponent<GameAssetAuthoring>();
+                using var serialized = new SerializedObject(authoring);
+                serialized.FindProperty("_readablePrefabKey").stringValue = "variant-name";
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                PrefabUtility.RecordPrefabInstancePropertyModifications(authoring);
+                Assert.That(PrefabUtility.SaveAsPrefabAsset(explicitRoot, explicitPath), Is.Not.Null);
+            }
+            finally
+            {
+                PrefabUtility.UnloadPrefabContents(explicitRoot);
+            }
+
+            var entries = PrefabGameAssetIndexEditorUtility.CollectEntries().ToDictionary(entry => AssetDatabase.GetAssetPath(entry.Authoring));
+            Assert.That(entries[sourcePath].ReadablePrefabKey, Is.EqualTo("source-name"));
+            Assert.That(entries[inheritedPath].Authoring.ReadablePrefabKey, Is.EqualTo("source-name"));
+            Assert.That(entries[inheritedPath].ReadablePrefabKey, Is.Null.Or.Empty);
+            Assert.That(entries[explicitPath].ReadablePrefabKey, Is.EqualTo("variant-name"));
         }
 
         [Test]

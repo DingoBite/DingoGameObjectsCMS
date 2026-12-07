@@ -1,5 +1,5 @@
 using System;
-using DingoGameObjectsCMS.Mirror.Protocol;
+using DingoGameObjectsCMS.Protocol;
 using NUnit.Framework;
 using Unity.Collections;
 

@@ -1,10 +1,12 @@
 #if NEWTONSOFT_EXISTS
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.RuntimeObjects;
+using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -27,12 +29,224 @@ namespace DingoGameObjectsCMS.Serialization
             TYPE_PROPERTY, KEY_PROPERTY, GUID_PROPERTY, PREFAB_PROPERTY, SOURCE_ASSET_KEY_PROPERTY, COMPONENTS_PROPERTY,
         };
 
+        public static JObject NormalizeTypeNames(JObject document, Action<string, string> onFormerName = null)
+        {
+            if (document == null)
+                throw new ArgumentNullException(nameof(document));
+
+            var result = (JObject)document.DeepClone();
+            NormalizeTypeNamesIn(result, onFormerName);
+            if (result[PREFAB_PROPERTY] is JObject prefab)
+                NormalizeOverrideSelectors(prefab, onFormerName);
+
+            return result;
+        }
+
+        private static void NormalizeTypeNamesIn(JContainer container, Action<string, string> onFormerName)
+        {
+            if (container is JObject owner)
+            {
+                if (owner.Property(TYPE_PROPERTY) is { } type)
+                    type.Value = ResolveTypeName(type.Value, onFormerName);
+
+                foreach (var property in owner.Properties())
+                {
+                    if (property.Value is JContainer child)
+                        NormalizeTypeNamesIn(child, onFormerName);
+                }
+
+                if (owner[nameof(GameAssetInstance.Overrides)] is JObject overrides
+                    && owner.Property(nameof(GameAssetInstance.InstanceGuid)) != null
+                    && owner[nameof(GameAssetInstance.Asset)] is JObject asset
+                    && asset.Property(nameof(GameAssetReference.RequestedKey)) != null)
+                {
+                    NormalizeOverrideSelectors(overrides, onFormerName);
+                }
+            }
+            else if (container is JArray array)
+            {
+                foreach (var child in array.OfType<JContainer>())
+                    NormalizeTypeNamesIn(child, onFormerName);
+            }
+        }
+
+        private static void NormalizeOverrideSelectors(JObject overrides, Action<string, string> onFormerName)
+        {
+            if (overrides["RemovedComponents"] is JArray removedComponents)
+            {
+                for (var index = 0; index < removedComponents.Count; index++)
+                    removedComponents[index] = ResolveTypeName(removedComponents[index], onFormerName);
+            }
+
+            if (overrides["RemovedFields"] is JArray removedFields)
+            {
+                for (var index = 0; index < removedFields.Count; index++)
+                {
+                    var token = removedFields[index];
+                    if (token.Type == JTokenType.String)
+                        removedFields[index] = NormalizeFieldPath(token.Value<string>(), token, onFormerName);
+                }
+            }
+
+            if (overrides["OverrideFields"] is JObject overrideFields)
+            {
+                foreach (var property in overrideFields.Properties().ToArray())
+                {
+                    var path = NormalizeFieldPath(property.Name, property, onFormerName);
+                    if (TargetsTypeName(path))
+                        property.Value = ResolveTypeName(property.Value, onFormerName);
+                    if (path == property.Name)
+                        continue;
+                    if (overrideFields.Property(path) != null)
+                        throw new InvalidDataException($"Prefab field override '{property.Path}' resolves to the same path as another override, '{path}'.");
+
+                    var replacement = new JProperty(path, property.Value);
+                    replacement.AddAnnotation(SourceJsonPath(property));
+                    property.Replace(replacement);
+                }
+            }
+        }
+
+        private static string ResolveTypeName(JToken token, Action<string, string> onFormerName)
+        {
+            if (token.Type != JTokenType.String || string.IsNullOrWhiteSpace(token.Value<string>()))
+                throw new JsonSerializationException($"A non-empty content type name is required at JSON path '{token.Path}'.");
+
+            return ResolveTypeName(token.Value<string>(), token, onFormerName);
+        }
+
+        private static string ResolveTypeName(string name, JToken address, Action<string, string> onFormerName)
+        {
+            // Direct composition can compare raw documents without an installed catalog.
+            if (address == null && !ContentTypeCatalog.IsInstalled)
+                return name;
+
+            if (!ContentTypeCatalog.TryResolve(name, out var entry, out var isFormerName))
+            {
+                if (address != null)
+                    throw new UnknownContentTypeNameException(name, SourceJsonPath(address));
+
+                return name;
+            }
+
+            if (isFormerName && onFormerName != null)
+                onFormerName(name, SourceJsonPath(address));
+
+            return entry.Name;
+        }
+
+        private static string SourceJsonPath(JToken address) => address.Annotation<string>() ?? address.Path;
+
+        internal static string CanonicalTypeName(string name) => ResolveTypeName(name, null, null);
+
+        private static string NormalizeFieldPath(string path, JToken address = null, Action<string, string> onFormerName = null)
+        {
+            if (string.IsNullOrEmpty(path) || path[0] != '/')
+                return path;
+
+            var segments = path[1..].Split('/');
+            var depth = 1;
+            var inComponents = true;
+            var changed = false;
+            for (var index = 0; index < segments.Length; index++)
+            {
+                var segment = DecodePathSegment(segments[index]);
+                if (segment == PARENT_SEGMENT)
+                {
+                    if (--depth < 0)
+                        break;
+                    continue;
+                }
+
+                // A prefab path starts at the root component array and can return
+                // to it via '..' or the root's Components property.
+                if (depth == 0)
+                    inComponents = segment == COMPONENTS_PROPERTY;
+
+                if (depth == 1 && inComponents && !int.TryParse(segment, out _)
+                    && (index != 0 || Array.IndexOf(NON_COMPONENT_SEGMENTS, segment) < 0))
+                {
+                    var canonical = ResolveTypeName(segment, address, onFormerName);
+                    if (canonical != segment)
+                    {
+                        segments[index] = canonical.Replace("~", "~0").Replace("/", "~1");
+                        changed = true;
+                    }
+                }
+
+                depth++;
+            }
+
+            return changed ? "/" + string.Join("/", segments) : path;
+        }
+
         public static JObject Compose(GameAssetKey key, JObject document, Func<GameAssetKey, JObject> resolveBaseDocument)
         {
-            return Compose(key, document, resolveBaseDocument, new List<GameAssetKey>());
+            return Compose(key, document, resolveBaseDocument, new List<GameAssetKey>(), null);
+        }
+
+        internal static JObject Compose(GameAssetKey key, JObject document, Func<GameAssetKey, JObject> resolveBaseDocument, Func<GameAssetKey, JObject, JObject> applyVariants)
+        {
+            return Compose(key, document, resolveBaseDocument, new List<GameAssetKey>(), applyVariants);
         }
 
         public static JObject ApplyOverrides(GameAssetKey context, JObject baseDocument, GameAssetOverrides overrides)
+        {
+            return ApplyOverrides(context, baseDocument, overrides, null);
+        }
+
+        public static JToken ReadOverrideField(GameAssetKey context, JObject document, string path)
+        {
+            var segments = RequireFieldPath(context, path);
+            var parent = ResolveParent(context, document, segments, path, null, out var leaf);
+            return ResolveSegment(context, parent, leaf, path, null).DeepClone();
+        }
+
+        public static string ResolveOverrideFieldAddress(GameAssetKey key, JObject document, string path, Func<JToken, bool> isAtomic = null)
+        {
+            var components = RequireComponents(key, document);
+            var segments = RequireFieldPath(key, path);
+            var parent = ResolveParent(key, document, segments, path, null, out var leaf, isAtomic);
+            var address = new Stack<string>();
+            var current = ResolveSegment(key, parent, leaf, path, null, isAtomic);
+            while (!ReferenceEquals(current, components))
+            {
+                if (ReferenceEquals(current, document))
+                    throw NotAComponentField(key, path);
+
+                switch (current.Parent)
+                {
+                    case JProperty property when property.Name != TYPE_PROPERTY:
+                        address.Push(EncodePathSegment(property.Name));
+                        current = property.Parent;
+                        break;
+
+                    case JArray array:
+                        var segment = ReferenceEquals(array, components)
+                            ? CanonicalTypeName((current as JObject)?.Value<string>(TYPE_PROPERTY))
+                            : array.IndexOf(current).ToString(CultureInfo.InvariantCulture);
+                        if (string.IsNullOrEmpty(segment))
+                            throw NotAComponentField(key, path);
+                        address.Push(EncodePathSegment(segment));
+                        current = array;
+                        break;
+
+                    default:
+                        throw NotAComponentField(key, path);
+                }
+            }
+
+            if (address.Count < 2)
+                throw NotAComponentField(key, path);
+
+            return "/" + string.Join("/", address);
+        }
+
+        private static InvalidDataException NotAComponentField(GameAssetKey key, string path) =>
+            new($"GameAsset '{key}' field path '{path}' must address a value inside a native component.");
+
+        private static JObject ApplyOverrides(
+            GameAssetKey context, JObject baseDocument, GameAssetOverrides overrides, JObject sourcePrefab)
         {
             var result = (JObject)baseDocument.DeepClone();
             if (overrides == null)
@@ -40,8 +254,8 @@ namespace DingoGameObjectsCMS.Serialization
 
             RemoveComponents(context, result, overrides.RemovedComponents);
             OverrideComponents(context, result, overrides.OverrideComponents);
-            RemoveFields(context, result, overrides.RemovedFields);
-            OverrideFields(context, result, overrides.OverrideFields);
+            RemoveFields(context, result, overrides.RemovedFields, sourcePrefab?["RemovedFields"] as JArray);
+            OverrideFields(context, result, overrides.OverrideFields, sourcePrefab?["OverrideFields"] as JObject);
             return result;
         }
 
@@ -54,25 +268,30 @@ namespace DingoGameObjectsCMS.Serialization
             if (overrides.RemovedComponents is { Count: > 0 })
             {
                 canonical["RemovedComponents"] = new JArray(
-                    overrides.RemovedComponents.OrderBy(value => value, StringComparer.Ordinal));
+                    overrides.RemovedComponents.Select(CanonicalTypeName).OrderBy(value => value, StringComparer.Ordinal));
             }
             if (overrides.OverrideComponents is { Count: > 0 })
             {
                 canonical["OverrideComponents"] = new JArray(overrides.OverrideComponents
-                    .OrderBy(value => value[TYPE_PROPERTY]?.Value<string>(), StringComparer.Ordinal)
-                    .Select(CanonicalizeToken));
+                    .Select(CanonicalizeToken)
+                    .OrderBy(value => value[TYPE_PROPERTY]?.Value<string>(), StringComparer.Ordinal));
             }
             if (overrides.RemovedFields is { Count: > 0 })
             {
                 canonical["RemovedFields"] = new JArray(
-                    overrides.RemovedFields.OrderBy(value => value, StringComparer.Ordinal));
+                    overrides.RemovedFields.Select(path => NormalizeFieldPath(path)).OrderBy(value => value, StringComparer.Ordinal));
             }
             if (overrides.OverrideFields is { Count: > 0 })
             {
                 var fields = new JObject();
-                foreach (var path in overrides.OverrideFields.Keys.OrderBy(value => value, StringComparer.Ordinal))
+                foreach (var field in overrides.OverrideFields
+                    .Select(pair => (Path: NormalizeFieldPath(pair.Key), pair.Value))
+                    .OrderBy(pair => pair.Path, StringComparer.Ordinal))
                 {
-                    fields[path] = CanonicalizeToken(overrides.OverrideFields[path]);
+                    var value = TargetsTypeName(field.Path) && field.Value?.Type == JTokenType.String
+                        ? new JValue(CanonicalTypeName(field.Value.Value<string>()))
+                        : CanonicalizeToken(field.Value);
+                    fields.Add(field.Path, value);
                 }
                 canonical["OverrideFields"] = fields;
             }
@@ -80,7 +299,7 @@ namespace DingoGameObjectsCMS.Serialization
             return canonical.ToString(Formatting.None);
         }
 
-        private static JToken CanonicalizeToken(JToken token)
+        internal static JToken CanonicalizeToken(JToken token)
         {
             if (token is not JObject owner)
                 return token is JArray array ? new JArray(array.Select(CanonicalizeToken)) : token;
@@ -88,7 +307,9 @@ namespace DingoGameObjectsCMS.Serialization
             var result = new JObject();
             foreach (var property in owner.Properties().OrderBy(value => value.Name, StringComparer.Ordinal))
             {
-                result[property.Name] = CanonicalizeToken(property.Value);
+                result[property.Name] = property.Name == TYPE_PROPERTY && property.Value.Type == JTokenType.String
+                    ? new JValue(CanonicalTypeName(property.Value.Value<string>()))
+                    : CanonicalizeToken(property.Value);
             }
 
             return result;
@@ -111,17 +332,19 @@ namespace DingoGameObjectsCMS.Serialization
             return false;
         }
 
-        private static JObject Compose(GameAssetKey key, JObject document, Func<GameAssetKey, JObject> resolveBaseDocument, List<GameAssetKey> chain)
+        private static JObject Compose(GameAssetKey key, JObject document, Func<GameAssetKey, JObject> resolveBaseDocument, List<GameAssetKey> chain, Func<GameAssetKey, JObject, JObject> applyVariants)
         {
             if (!TryReadPrefab(document, out var prefab))
-                return document;
+                return applyVariants?.Invoke(key, document) ?? document;
+            if (prefab.Mode == GameAssetPrefab.NATIVE_OVERRIDE_MODE)
+                throw new InvalidDataException($"Native prefab override '{key}' is a module directive and cannot be loaded as a separate GameAsset.");
 
             if (!prefab.HasBase)
             {
                 if (prefab.HasAny)
                     throw new InvalidDataException($"GameAsset '{key}' declares prefab overrides without a base to apply them to.");
 
-                return document;
+                return applyVariants?.Invoke(key, document) ?? document;
             }
 
             var baseKey = RequireExactBaseKey(key, prefab.Base);
@@ -140,24 +363,48 @@ namespace DingoGameObjectsCMS.Serialization
             JObject baseDocument;
             try
             {
-                baseDocument = Compose(baseKey, rawBaseDocument, resolveBaseDocument, chain);
+                baseDocument = Compose(baseKey, rawBaseDocument, resolveBaseDocument, chain, applyVariants);
             }
             finally
             {
                 chain.RemoveAt(chain.Count - 1);
             }
 
-            var result = ApplyOverrides(key, baseDocument, prefab);
+            var diagnostics = document.Annotation<MountedTypeDiagnostics>();
+            var sourcePrefab = diagnostics == null ? null : (JObject)document[PREFAB_PROPERTY];
+            JObject result;
+            try
+            {
+                result = ApplyOverrides(key, baseDocument, prefab, sourcePrefab);
+            }
+            catch (UnknownContentTypeNameException exception) when (diagnostics != null)
+            {
+                diagnostics.OnUnknownName(exception);
+                throw;
+            }
+
             ApplyRootType(key, result, document);
             ApplyIdentity(result, document);
 
             result.Remove(PREFAB_PROPERTY);
-            return result;
+            return applyVariants?.Invoke(key, result) ?? result;
+        }
+
+        internal sealed class MountedTypeDiagnostics
+        {
+            public readonly Action<string, string> OnFormerName;
+            public readonly Action<UnknownContentTypeNameException> OnUnknownName;
+
+            public MountedTypeDiagnostics(Action<string, string> onFormerName, Action<UnknownContentTypeNameException> onUnknownName)
+            {
+                OnFormerName = onFormerName;
+                OnUnknownName = onUnknownName;
+            }
         }
 
         private static readonly string[] PREFAB_MEMBERS =
         {
-            "Base", "RemovedComponents", "OverrideComponents", "RemovedFields", "OverrideFields",
+            "Base", "Mode", "RemovedComponents", "OverrideComponents", "RemovedFields", "OverrideFields",
         };
 
         private static bool TryReadPrefab(JObject document, out GameAssetPrefab prefab)
@@ -214,11 +461,11 @@ namespace DingoGameObjectsCMS.Serialization
 
         private static void ApplyRootType(GameAssetKey key, JObject result, JObject document)
         {
-            var derivedType = document[TYPE_PROPERTY]?.Value<string>();
+            var derivedType = CanonicalTypeName(document[TYPE_PROPERTY]?.Value<string>());
             if (string.IsNullOrWhiteSpace(derivedType))
                 return;
 
-            var baseType = result[TYPE_PROPERTY]?.Value<string>();
+            var baseType = CanonicalTypeName(result[TYPE_PROPERTY]?.Value<string>());
             if (string.IsNullOrWhiteSpace(baseType))
             {
                 result[TYPE_PROPERTY] = derivedType;
@@ -226,6 +473,8 @@ namespace DingoGameObjectsCMS.Serialization
             }
             if (derivedType != baseType)
                 throw new InvalidDataException($"GameAsset '{key}' is '{derivedType}' but its prefab base is '{baseType}'. A derived asset must declare the same concrete type as its base.");
+
+            result[TYPE_PROPERTY] = baseType;
         }
 
         private static void ApplyIdentity(JObject result, JObject document)
@@ -253,7 +502,7 @@ namespace DingoGameObjectsCMS.Serialization
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (var index = 0; index < removed.Count; index++)
             {
-                var alias = removed[index];
+                var alias = CanonicalTypeName(removed[index]);
                 if (string.IsNullOrWhiteSpace(alias))
                     throw new InvalidDataException($"GameAsset '{key}' removed component {index} has no type alias.");
 
@@ -285,7 +534,7 @@ namespace DingoGameObjectsCMS.Serialization
             {
                 var component = overrides[index]
                     ?? throw new InvalidDataException($"GameAsset '{key}' component override {index} is null.");
-                var alias = component[TYPE_PROPERTY]?.Value<string>();
+                var alias = CanonicalTypeName(component[TYPE_PROPERTY]?.Value<string>());
                 if (string.IsNullOrWhiteSpace(alias))
                     throw new InvalidDataException($"GameAsset '{key}' component override {index} has no '{TYPE_PROPERTY}'.");
 
@@ -293,6 +542,7 @@ namespace DingoGameObjectsCMS.Serialization
                     throw new InvalidDataException($"GameAsset '{key}' overrides component '{alias}' more than once.");
 
                 var replacement = (JObject)component.DeepClone();
+                replacement[TYPE_PROPERTY] = alias;
                 if (byType.TryGetValue(alias, out var existing))
                 {
                     components[components.IndexOf(existing)] = replacement;
@@ -305,7 +555,7 @@ namespace DingoGameObjectsCMS.Serialization
             }
         }
 
-        private static void RemoveFields(GameAssetKey key, JObject result, IReadOnlyList<string> removed)
+        private static void RemoveFields(GameAssetKey key, JObject result, IReadOnlyList<string> removed, JArray sourceFields)
         {
             if (removed == null || removed.Count == 0)
                 return;
@@ -315,10 +565,11 @@ namespace DingoGameObjectsCMS.Serialization
             {
                 var path = removed[index];
                 var segments = RequireFieldPath(key, path);
-                if (!seen.Add(path))
+                if (!seen.Add(NormalizeFieldPath(path)))
                     throw new InvalidDataException($"GameAsset '{key}' removes field '{path}' more than once.");
 
-                var parent = ResolveParent(key, result, segments, path, out var leaf);
+                var source = sourceFields?[index];
+                var parent = ResolveParent(key, result, segments, path, source, out var leaf);
                 if (parent is JObject owner)
                 {
                     if (!owner.Remove(leaf))
@@ -327,26 +578,31 @@ namespace DingoGameObjectsCMS.Serialization
                 else
                 {
                     var array = (JArray)parent;
-                    array.Remove(ResolveArrayElement(key, array, leaf, path));
+                    array.Remove(ResolveArrayElement(key, array, leaf, path, source));
                 }
             }
         }
 
-        private static void OverrideFields(GameAssetKey key, JObject result, Dictionary<string, JToken> overrides)
+        private static void OverrideFields(GameAssetKey key, JObject result, Dictionary<string, JToken> overrides, JObject sourceFields)
         {
             if (overrides == null || overrides.Count == 0)
                 return;
 
-            var paths = overrides.Keys.OrderBy(path => path, StringComparer.Ordinal).ToArray();
+            var paths = overrides.Keys.OrderBy(path => NormalizeFieldPath(path), StringComparer.Ordinal).ToArray();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             for (var index = 0; index < paths.Length; index++)
             {
                 var path = paths[index];
                 var segments = RequireFieldPath(key, path);
+                if (!seen.Add(NormalizeFieldPath(path)))
+                    throw new InvalidDataException($"GameAsset '{key}' overrides field '{path}' more than once.");
+
                 var value = overrides[path]
                     ?? throw new InvalidDataException(
                         $"GameAsset '{key}' sets field '{path}' to null. Use RemovedFields to fall back to the declared default.");
 
-                var parent = ResolveParent(key, result, segments, path, out var leaf);
+                var source = sourceFields?.Property(path);
+                var parent = ResolveParent(key, result, segments, path, source, out var leaf);
                 if (parent is JObject owner)
                 {
                     owner[leaf] = value.DeepClone();
@@ -354,7 +610,7 @@ namespace DingoGameObjectsCMS.Serialization
                 else
                 {
                     var array = (JArray)parent;
-                    array[array.IndexOf(ResolveArrayElement(key, array, leaf, path))] = value.DeepClone();
+                    array[array.IndexOf(ResolveArrayElement(key, array, leaf, path, source))] = value.DeepClone();
                 }
             }
         }
@@ -381,7 +637,7 @@ namespace DingoGameObjectsCMS.Serialization
             return segments;
         }
 
-        private static JContainer ResolveParent(GameAssetKey key, JObject root, string[] segments, string path, out string leaf)
+        private static JContainer ResolveParent(GameAssetKey key, JObject root, string[] segments, string path, JToken source, out string leaf, Func<JToken, bool> isAtomic = null)
         {
             leaf = segments[^1];
             JToken current = RequireComponents(key, root);
@@ -389,7 +645,7 @@ namespace DingoGameObjectsCMS.Serialization
             {
                 current = segments[index] == PARENT_SEGMENT
                     ? MoveUp(key, current, path)
-                    : ResolveSegment(key, current, segments[index], path);
+                    : ResolveSegment(key, current, segments[index], path, source, isAtomic);
             }
 
             var parent = current as JContainer
@@ -407,8 +663,11 @@ namespace DingoGameObjectsCMS.Serialization
                    ?? throw new InvalidDataException($"GameAsset '{key}' field path '{path}' walks above the document root.");
         }
 
-        private static JToken ResolveSegment(GameAssetKey key, JToken current, string segment, string path)
+        private static JToken ResolveSegment(GameAssetKey key, JToken current, string segment, string path, JToken source, Func<JToken, bool> isAtomic = null)
         {
+            if (isAtomic?.Invoke(current) == true)
+                throw new InvalidDataException($"GameAsset '{key}' field path '{path}' passes through an atomic value at '{segment}'.");
+
             switch (current)
             {
                 case JObject owner:
@@ -416,14 +675,14 @@ namespace DingoGameObjectsCMS.Serialization
                            ?? throw new InvalidDataException($"GameAsset '{key}' field path '{path}' does not exist in its prefab base at '{segment}'.");
 
                 case JArray array:
-                    return ResolveArrayElement(key, array, segment, path);
+                    return ResolveArrayElement(key, array, segment, path, source);
 
                 default:
                     throw new InvalidDataException($"GameAsset '{key}' field path '{path}' passes through a value that has no members at '{segment}'.");
             }
         }
 
-        private static JToken ResolveArrayElement(GameAssetKey key, JArray array, string segment, string path)
+        private static JToken ResolveArrayElement(GameAssetKey key, JArray array, string segment, string path, JToken source)
         {
             if (int.TryParse(segment, out var arrayIndex))
             {
@@ -433,10 +692,13 @@ namespace DingoGameObjectsCMS.Serialization
                 return array[arrayIndex];
             }
 
+            var alias = source != null && !string.IsNullOrWhiteSpace(segment)
+                ? ResolveTypeName(segment, source, source.Root.Annotation<MountedTypeDiagnostics>()?.OnFormerName)
+                : CanonicalTypeName(segment);
             for (var index = 0; index < array.Count; index++)
             {
                 if (array[index] is JObject element
-                    && element[TYPE_PROPERTY]?.Value<string>() == segment)
+                    && CanonicalTypeName(element[TYPE_PROPERTY]?.Value<string>()) == alias)
                 {
                     return element;
                 }
@@ -450,11 +712,19 @@ namespace DingoGameObjectsCMS.Serialization
             var segments = path.Substring(1).Split('/');
             for (var index = 0; index < segments.Length; index++)
             {
-                segments[index] = segments[index].Replace("~1", "/").Replace("~0", "~");
+                segments[index] = DecodePathSegment(segments[index]);
             }
 
             return segments;
         }
+
+        private static bool TargetsTypeName(string path)
+        {
+            return path.EndsWith("/" + TYPE_PROPERTY, StringComparison.Ordinal);
+        }
+
+        private static string EncodePathSegment(string segment) => segment.Replace("~", "~0").Replace("/", "~1");
+        private static string DecodePathSegment(string segment) => segment.Replace("~1", "/").Replace("~0", "~");
 
         private static JArray RequireComponents(GameAssetKey key, JObject result)
         {
@@ -470,7 +740,7 @@ namespace DingoGameObjectsCMS.Serialization
                 if (components[index] is not JObject component)
                     throw new InvalidDataException($"GameAsset '{key}' prefab base contains a non-object component at index {index}.");
 
-                var alias = component[TYPE_PROPERTY]?.Value<string>();
+                var alias = CanonicalTypeName(component[TYPE_PROPERTY]?.Value<string>());
                 if (string.IsNullOrWhiteSpace(alias))
                     throw new InvalidDataException($"GameAsset '{key}' prefab base contains a component at index {index} without '{TYPE_PROPERTY}', so it cannot be overridden.");
 

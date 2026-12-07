@@ -1,0 +1,35 @@
+{
+  "name": "DingoGameObjectsCMS.Tests.Editor",
+  "references": [
+    "DingoGameObjectsCMS",
+    "DingoGameObjectsCMS.Transport.UnityTransport",
+    "DingoGameObjectsCMS.Transport.Steam",
+    "DingoGameObjectsCMS.Editor",
+    "DingoGameObjectsCMS.Benchmarks",
+    "DingoGameObjectsCMS.Tests.Fixtures",
+    "MackySoft.SerializeReferenceExtensions",
+    "Dingo.UnityExtensions",
+    "BindAssembly",
+    "DingoProjectAppStructure",
+    "DingoECSUtils",
+    "UniTask",
+    "Unity.Collections",
+    "Unity.Entities",
+    "Unity.Mathematics",
+    "Unity.Burst",
+    "UnityEngine.TestRunner",
+    "UnityEditor.TestRunner"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": false,
+  "overrideReferences": true,
+  "precompiledReferences": [
+    "nunit.framework.dll",
+    "Newtonsoft.Json.dll"
+  ],
+  "defineConstraints": [
+    "UNITY_INCLUDE_TESTS"
+  ]
+}

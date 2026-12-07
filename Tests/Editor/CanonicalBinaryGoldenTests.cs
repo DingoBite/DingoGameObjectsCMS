@@ -5,9 +5,11 @@ using DingoGameObjectsCMS.RuntimeObjects.Overrides;
 using NUnit.Framework;
 using Unity.Collections;
 using UnityEngine;
+using UnityEngine.Scripting.APIUpdating;
 
 namespace DingoGameObjectsCMS.Tests.Editor
 {
+    [MovedFrom(true, sourceAssembly: "Assembly-CSharp-Editor")]
     public class CanonicalGoldenComponent_GRC : GameRuntimeComponent { }
 
     public class CanonicalGoldenComponentPatchCodec : RuntimeComponentPatchCodec

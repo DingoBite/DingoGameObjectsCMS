@@ -81,46 +81,4 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Overrides
             _sha.Dispose();
         }
     }
-
-    public static class RuntimeInstanceIdentity
-    {
-        private static RuntimeDeterministicIdentityAllocator _allocator;
-
-        public static bool HasDeterministicSession => _allocator != null;
-
-        public static RuntimeDeterministicIdentityState State =>
-            _allocator?.State
-            ?? throw new InvalidOperationException("No deterministic runtime identity session is active.");
-
-        public static void BeginDeterministicSession(int seed, string scope, ulong nextSequence = 0)
-        {
-            var next = new RuntimeDeterministicIdentityAllocator(seed, scope, nextSequence);
-            var previous = _allocator;
-            _allocator = next;
-            previous?.Dispose();
-        }
-
-        public static void Restore(in RuntimeDeterministicIdentityState state)
-        {
-            BeginDeterministicSession(state.Seed, state.Scope, state.NextSequence);
-        }
-
-        public static void EndDeterministicSession()
-        {
-            var previous = _allocator;
-            _allocator = null;
-            previous?.Dispose();
-        }
-
-        public static Hash128 Next()
-        {
-            return _allocator?.Next() ?? IdUtils.NewHash128FromGuid();
-        }
-
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetOnSubsystemRegistration()
-        {
-            EndDeterministicSession();
-        }
-    }
 }

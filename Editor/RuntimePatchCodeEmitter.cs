@@ -358,6 +358,17 @@ namespace DingoGameObjectsCMS.Editor
 
     public static class RuntimePatchCodeEmitter
     {
+        public static void AppendCanonicalWrite(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedTypeDescriptor descriptor, string value, ref int index)
+        {
+            EmitWriteValue(builder, descriptor, value, ref index);
+        }
+
+        public static void AppendCanonicalRead(RuntimePatchSourceBuilder builder, RuntimePatchGeneratedTypeDescriptor descriptor, string target, ref int index)
+        {
+            ValidateReadonlyConstructors(descriptor);
+            EmitReadAssignments(builder, descriptor, target, ref index);
+        }
+
         public static string Generate(
             RuntimePatchSchemaManifest manifest,
             IReadOnlyList<RuntimePatchGeneratedComponentDescriptor> components,
