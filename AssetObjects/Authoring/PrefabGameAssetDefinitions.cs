@@ -18,12 +18,11 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
     public class PrefabGameAssetDefinitions : IDisposable
     {
         public const string MOD = "_p_unity";
-        public const string TYPE = "prefab";
         public const string VERSION = "0.0.0";
 
         private readonly Dictionary<GameAssetAuthoring, GameAsset> _assets = new();
         private readonly Dictionary<string, GameAssetAuthoring> _sourcesByGuid = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, GameAssetKey> _aliases = new(StringComparer.Ordinal);
+        private readonly Dictionary<GameAssetKey, GameAssetKey> _aliases = new();
         private readonly Dictionary<GameAssetKey, GameAssetKey> _readableKeysByCanonical = new();
         private readonly List<PrefabPreparedGameAssetOverride> _overrides = new();
         private readonly Dictionary<string, GameAsset> _overrideAssets = new(StringComparer.Ordinal);
@@ -50,9 +49,21 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
         public static bool TryGetAuthoredReference(GameAssetAuthoring authoring, out GameAssetReference reference)
         {
             reference = default;
-            if (authoring == null || !TryParseGuid(authoring.SourceDefinitionGuid, out _))
+            if (authoring == null || !IsValidAssetType(authoring.AssetType) || !TryParseGuid(authoring.SourceDefinitionGuid, out _))
                 return false;
-            reference = new GameAssetReference(new GameAssetKey(MOD, TYPE, authoring.SourceDefinitionGuid, VERSION));
+            reference = new GameAssetReference(new GameAssetKey(MOD, authoring.AssetType, authoring.SourceDefinitionGuid, VERSION));
+            return true;
+        }
+
+        public static bool IsValidAssetType(string type)
+        {
+            if (string.IsNullOrEmpty(type) || type == "prefab" || type[0] is < 'a' or > 'z' || type[^1] == '-' || type.Contains("--", StringComparison.Ordinal))
+                return false;
+            foreach (var character in type)
+            {
+                if (character is not (>= 'a' and <= 'z' or >= '0' and <= '9' or '-'))
+                    return false;
+            }
             return true;
         }
 
@@ -68,6 +79,7 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
 
             var prepared = new PrefabGameAssetDefinitions();
             var guids = new HashSet<string>(StringComparer.Ordinal);
+            var authorings = new HashSet<GameAssetAuthoring>();
             try
             {
                 for (var entryIndex = 0; entryIndex < index.Entries.Count; entryIndex++)
@@ -83,12 +95,17 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
                         error = $"Prefab GameAsset index entry '{entry.Authoring.name}' has an invalid prefab GUID '{entry.GUID}'.";
                         return false;
                     }
-                    if (!guids.Add(entry.GUID) || prepared._assets.ContainsKey(entry.Authoring))
+                    if (!guids.Add(entry.GUID) || !authorings.Add(entry.Authoring))
                     {
                         error = $"Prefab GameAsset index entry '{entry.Authoring.name}' repeats GUID '{entry.GUID}' or its authoring reference.";
                         return false;
                     }
-                    var key = new GameAssetKey(MOD, TYPE, entry.GUID, VERSION);
+                    if (!IsValidAssetType(entry.Authoring.AssetType))
+                    {
+                        Debug.LogError($"Prefab '{entry.Authoring.name}' ({entry.GUID}) needs a semantic GameAsset Type. Its definition was skipped.", entry.Authoring);
+                        continue;
+                    }
+                    var key = new GameAssetKey(MOD, entry.Authoring.AssetType, entry.GUID, VERSION);
                     if (!GameAssetAuthoringCollector.TryCollect(entry.Authoring, out var collection, out var collectionError))
                     {
                         Debug.LogError($"Prefab '{entry.Authoring.name}' ({entry.GUID}): {collectionError} Using an empty GameAsset definition.", entry.Authoring);
@@ -102,11 +119,13 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
                 var overrideIds = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var entry in index.Overrides ?? Array.Empty<PrefabGameAssetOverrideEntry>())
                 {
-                    if (entry == null || string.IsNullOrWhiteSpace(entry.Id) || !overrideIds.Add(entry.Id) || entry.Source == null || !prepared._assets.TryGetValue(entry.Source, out var source))
+                    if (entry == null || string.IsNullOrWhiteSpace(entry.Id) || !overrideIds.Add(entry.Id) || entry.Source == null || !authorings.Contains(entry.Source))
                     {
                         error = "A prefab GameAsset override requires a unique instance id and an indexed source prefab.";
                         return false;
                     }
+                    if (!prepared._assets.TryGetValue(entry.Source, out var source))
+                        continue;
                     prepared._overrideSourceKeys.Add(entry.Id, source.Key);
                     if (!TryReadOverride(entry, source, out var overrides, out var overrideError) || !TryReadSparseOverrides(entry, source, out var sparse, out overrideError))
                     {
@@ -181,16 +200,17 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
         public bool TryResolveRootKey(GameAssetKey request, out GameAssetKey canonical)
         {
             canonical = default;
-            if (_disposed || !string.Equals(request.Mod?.Trim(), MOD, StringComparison.OrdinalIgnoreCase) || !string.Equals(request.Type?.Trim(), TYPE, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(request.Version) && request.Version.Trim() != VERSION || string.IsNullOrWhiteSpace(request.Key))
+            if (_disposed || !string.Equals(request.Mod?.Trim(), MOD, StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(request.Type) || !string.IsNullOrWhiteSpace(request.Version) && request.Version.Trim() != VERSION || string.IsNullOrWhiteSpace(request.Key))
                 return false;
 
             var name = request.Key.Trim().ToLowerInvariant();
-            if (_sourcesByGuid.TryGetValue(name, out var source))
+            var type = request.Type.Trim().ToLowerInvariant();
+            if (_sourcesByGuid.TryGetValue(name, out var source) && _assets[source].Key.Type == type)
             {
                 canonical = _assets[source].Key;
                 return true;
             }
-            return _aliases.TryGetValue(name, out canonical);
+            return _aliases.TryGetValue(new GameAssetKey(MOD, type, name, VERSION), out canonical);
         }
 
         internal bool TryGetReadableRootKey(GameAssetKey key, out GameAssetKey readable) => _readableKeysByCanonical.TryGetValue(key, out readable);
@@ -202,21 +222,20 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
 
             foreach (var alias in _aliases)
             {
-                assetLock.RegisterAlias(new GameAssetKey(MOD, TYPE, alias.Key, VERSION), alias.Value);
-                assetLock.RegisterAlias(new GameAssetKey(MOD, TYPE, alias.Key, string.Empty), alias.Value);
+                assetLock.RegisterAlias(alias.Key, alias.Value);
+                assetLock.RegisterAlias(new GameAssetKey(MOD, alias.Key.Type, alias.Key.Key, string.Empty), alias.Value);
             }
         }
 
         private void PrepareAliases(IReadOnlyList<PrefabGameAssetIndexEntry> entries)
         {
-            var aliases = entries.Where(entry => !string.IsNullOrWhiteSpace(entry.ReadablePrefabKey)).GroupBy(entry => entry.ReadablePrefabKey.Trim().ToLowerInvariant(), StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal);
+            var aliases = entries.Where(entry => _assets.ContainsKey(entry.Authoring) && !string.IsNullOrWhiteSpace(entry.ReadablePrefabKey)).GroupBy(entry => new GameAssetKey(MOD, entry.Authoring.AssetType, entry.ReadablePrefabKey, VERSION)).OrderBy(group => group.Key.Type, StringComparer.Ordinal).ThenBy(group => group.Key.Key, StringComparer.Ordinal);
             foreach (var group in aliases)
             {
                 var members = group.OrderBy(entry => entry.GUID, StringComparer.Ordinal).ToArray();
-                var name = group.Key;
-                var alias = new GameAssetKey(MOD, TYPE, name, VERSION);
+                var alias = group.Key;
                 var sources = string.Join(", ", members.Select(entry => entry.GUID));
-                if (_sourcesByGuid.ContainsKey(name) || GameAssetDerivedIdentity.IsDerived(alias) || name == GameAssetKey.NONE)
+                if (_sourcesByGuid.ContainsKey(alias.Key) || GameAssetDerivedIdentity.IsDerived(alias) || alias.Key == GameAssetKey.NONE)
                 {
                     Debug.LogError($"Readable prefab key '{alias}' from prefab GUID(s) {sources} conflicts with a reserved GameAsset address. The readable key was not registered.", members[0].Authoring);
                     continue;
@@ -227,7 +246,7 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
                     continue;
                 }
                 var canonical = _assets[members[0].Authoring].Key;
-                _aliases.Add(name, canonical);
+                _aliases.Add(alias, canonical);
                 _readableKeysByCanonical.Add(canonical, alias);
             }
         }
@@ -650,7 +669,7 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
             return guid.isValid;
         }
 
-        private static string CalculateNativeContentHash(IReadOnlyList<PrefabGameAssetIndexEntry> entries, IReadOnlyList<PrefabGameAssetOverrideEntry> overrides, IReadOnlyDictionary<string, GameAssetKey> aliases)
+        private static string CalculateNativeContentHash(IReadOnlyList<PrefabGameAssetIndexEntry> entries, IReadOnlyList<PrefabGameAssetOverrideEntry> overrides, IReadOnlyDictionary<GameAssetKey, GameAssetKey> aliases)
         {
             using var writer = new CanonicalPatchBinaryWriter();
             writer.WriteString(MOD);
@@ -660,6 +679,7 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
                 if (string.IsNullOrWhiteSpace(entry.ContentHash))
                     return null;
                 writer.WriteString(entry.GUID);
+                writer.WriteString(entry.Authoring.AssetType);
                 writer.WriteString(entry.ContentHash);
             }
             writer.WriteInt32(overrides?.Count ?? 0);
@@ -674,9 +694,10 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
             if (aliases.Count != 0)
             {
                 writer.WriteInt32(aliases.Count);
-                foreach (var alias in aliases.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                foreach (var alias in aliases.OrderBy(pair => pair.Key.Type, StringComparer.Ordinal).ThenBy(pair => pair.Key.Key, StringComparer.Ordinal))
                 {
-                    writer.WriteString(alias.Key);
+                    writer.WriteString(alias.Key.Type);
+                    writer.WriteString(alias.Key.Key);
                     writer.WriteString(alias.Value.Key);
                 }
             }

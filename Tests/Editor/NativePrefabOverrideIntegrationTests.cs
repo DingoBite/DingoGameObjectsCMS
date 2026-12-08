@@ -638,7 +638,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(decision.ConflictingPaths, Is.EquivalentTo(conflicts));
         }
 
-        private static GameAssetKey NativeKey(string key) => new(PrefabGameAssetDefinitions.MOD, PrefabGameAssetDefinitions.TYPE, key, PrefabGameAssetDefinitions.VERSION);
+        private static GameAssetKey NativeKey(string key) => new(PrefabGameAssetDefinitions.MOD, "training-prop", key, PrefabGameAssetDefinitions.VERSION);
 
         private static GameAssetKey ModDocumentKey(string module) => new(module, "data", "overlay", "1.0.0");
     }

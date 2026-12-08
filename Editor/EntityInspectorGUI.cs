@@ -34,7 +34,7 @@ namespace DingoGameObjectsCMS.Editor
         private bool _showGrc = true;
         private static bool _editGrc;
         private const string SCENE_GIZMOS_KEY = "DingoCMS.Inspector.SceneGizmos";
-        public static bool ShowSceneGizmos { get; private set; } = SessionState.GetBool(SCENE_GIZMOS_KEY, false);
+        public static bool ShowSceneGizmos { get; private set; }
         private const string DIRECT_EDIT_WARNING = "Enable the available GRC actions for the selected runtime object. Actions may affect the running simulation.";
         private string _message;
         private double _refreshAfter;
@@ -44,6 +44,7 @@ namespace DingoGameObjectsCMS.Editor
         [InitializeOnLoadMethod]
         private static void RegisterSceneInspector()
         {
+            ShowSceneGizmos = SessionState.GetBool(SCENE_GIZMOS_KEY, false);
             UnityEditor.Editor.finishedDefaultHeaderGUI += DrawSceneHeader;
             AssemblyReloadEvents.beforeAssemblyReload += ReleaseInspectorResources;
             EditorApplication.playModeStateChanged += change =>
@@ -208,10 +209,7 @@ namespace DingoGameObjectsCMS.Editor
                     if (!ShowComponent(component.GetType(), "_GAC", GameRuntimeComponentDrawer.Fields(property).Any(), ref first))
                         continue;
                     using (new EditorGUI.IndentLevelScope())
-                    using (new EditorGUI.DisabledScope(true))
-                    {
-                        GameAssetAuthoringInspectorGUI.DrawFields(property);
-                    }
+                        GameAssetAuthoringInspectorGUI.DrawFields(property, readOnly: true);
                 }
             }
         }
@@ -226,9 +224,9 @@ namespace DingoGameObjectsCMS.Editor
             return library.TryGet(value.Origin.Asset.ExactKey, out var entry) ? entry.ResolvedAsset as GameAsset : null;
         }
 
-        internal void DrawAuthoringToolbar(GameAssetAuthoring authoring, Action drawActions = null) => DrawToolbar(FindSourcePrefab(authoring, authoring.gameObject), null, false, drawActions);
+        internal void DrawAuthoringToolbar(GameAssetAuthoring authoring, Action drawActions = null, bool showGizmos = true) => DrawToolbar(FindSourcePrefab(authoring, authoring.gameObject), null, false, drawActions, showGizmos);
 
-        private void DrawToolbar(GameObject prefab, JObject address, bool editable, Action drawActions = null)
+        private void DrawToolbar(GameObject prefab, JObject address, bool editable, Action drawActions = null, bool showGizmos = true)
         {
             using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
             {
@@ -259,12 +257,15 @@ namespace DingoGameObjectsCMS.Editor
                     UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
                 }
 
-                var showSceneGizmos = GUILayout.Toggle(ShowSceneGizmos, Icon("GizmosToggle", "Gizmo", "Show editing handles for the selected entity in Scene View"), EditorStyles.toolbarButton, GUILayout.Width(38f));
-                if (showSceneGizmos != ShowSceneGizmos)
+                if (showGizmos)
                 {
-                    ShowSceneGizmos = showSceneGizmos;
-                    SessionState.SetBool(SCENE_GIZMOS_KEY, showSceneGizmos);
-                    SceneView.RepaintAll();
+                    var showSceneGizmos = GUILayout.Toggle(ShowSceneGizmos, Icon("GizmosToggle", "Gizmo", "Show editing handles for the selected entity in Scene View"), EditorStyles.toolbarButton, GUILayout.Width(38f));
+                    if (showSceneGizmos != ShowSceneGizmos)
+                    {
+                        ShowSceneGizmos = showSceneGizmos;
+                        SessionState.SetBool(SCENE_GIZMOS_KEY, showSceneGizmos);
+                        SceneView.RepaintAll();
+                    }
                 }
 
                 using (new EditorGUI.DisabledScope(address == null))

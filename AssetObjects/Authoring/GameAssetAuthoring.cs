@@ -9,6 +9,7 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
     {
         [SerializeReference, SubclassSelector] private List<GameAssetComponent> _components = new();
         [SerializeField] private List<GameAssetAuthoringConverterBinding> _converters = new();
+        [SerializeField] private string _assetType;
         [SerializeField] private string _readablePrefabKey;
         [SerializeField, HideInInspector] private string _sourceDefinitionGuid;
         [SerializeField, HideInInspector] private string _runtimeOverrideId;
@@ -16,6 +17,7 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
 
         public IReadOnlyList<GameAssetComponent> Components => _components;
         public IReadOnlyList<GameAssetAuthoringConverterBinding> Converters => _converters;
+        public string AssetType => _assetType;
         public string ReadablePrefabKey => _readablePrefabKey;
         public string SourceDefinitionGuid => _sourceDefinitionGuid;
         public string RuntimeOverrideId => _runtimeOverrideId;
@@ -40,6 +42,8 @@ namespace DingoGameObjectsCMS.AssetObjects.Authoring
             _runtimeOverrideId = overrideId;
             return true;
         }
+
+        public void SetAssetType(string assetType) => _assetType = assetType;
 
         public bool SetRuntimePlacementId(string placementId)
         {

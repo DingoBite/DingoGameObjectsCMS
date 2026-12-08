@@ -130,8 +130,9 @@ namespace DingoGameObjectsCMS.Editor.Authoring
 
         private static JObject ReadPrepared(PrefabGameAssetIndexEntry source, string placementId, string overrideId, GameAssetRuntimeEnvironment environment, JObject response)
         {
-            var key = new GameAssetKey(PrefabGameAssetDefinitions.MOD, PrefabGameAssetDefinitions.TYPE, source.GUID, PrefabGameAssetDefinitions.VERSION);
-            environment.TryReadPreparedNativePrefab(key, placementId, overrideId, out var content);
+            if (!PrefabGameAssetDefinitions.TryGetAuthoredReference(source.Authoring, out var reference))
+                return Failure($"Prefab '{source.GUID}' has no valid GameAsset key.");
+            environment.TryReadPreparedNativePrefab(reference.RequestedKey, placementId, overrideId, out var content);
             response.Merge(PreparedNativePrefabInspection.Describe(content, environment));
             return response;
         }
@@ -141,7 +142,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             ["guid"] = entry.GUID,
             ["sourcePrefab"] = AssetDatabase.GetAssetPath(entry.Authoring),
             ["readableKey"] = entry.ReadablePrefabKey,
-            ["canonicalKey"] = JObject.FromObject(new GameAssetKey(PrefabGameAssetDefinitions.MOD, PrefabGameAssetDefinitions.TYPE, entry.GUID, PrefabGameAssetDefinitions.VERSION))
+            ["canonicalKey"] = PrefabGameAssetDefinitions.TryGetAuthoredReference(entry.Authoring, out var reference) ? JObject.FromObject(reference.RequestedKey) : null
         };
 
         private static JObject Failure(string reason) => new() { ["ok"] = false, ["reason"] = reason };

@@ -5,12 +5,33 @@ using DingoGameObjectsCMS.AssetObjects.Authoring;
 using MackySoft.SerializeReferenceExtensions.Editor;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.AddressableAssets;
+using Object = UnityEngine.Object;
 
 namespace DingoGameObjectsCMS.Editor.Authoring
 {
     public static class GameAssetAuthoringInspectorGUI
     {
-        public static void DrawFields(SerializedProperty property)
+        internal static void DrawComponents(GameAsset asset, IReadOnlyList<GameAssetAuthoringSource> sources = null)
+        {
+            using var fields = new SerializedObject(asset);
+            var components = fields.FindProperty("_components");
+            for (var i = 0; i < components.arraySize; i++)
+            {
+                var component = components.GetArrayElementAtIndex(i);
+                var type = asset.Components[i]?.GetType();
+                var header = EditorGUILayout.GetControlRect();
+                if (type != null)
+                    ComponentScriptMenu.Handle(header, type);
+                EditorGUI.LabelField(header, type?.Name ?? "Missing GAC", EditorStyles.boldLabel);
+                if (sources != null)
+                    EditorGUILayout.LabelField("Source", sources[i].Description);
+                if (type != null)
+                    DrawFields(component, readOnly: true);
+            }
+        }
+
+        public static void DrawFields(SerializedProperty property, bool readOnly = false)
         {
             var iterator = property.Copy();
             var end = iterator.GetEndProperty();
@@ -18,10 +39,67 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 return;
             while (!SerializedProperty.EqualContents(iterator, end))
             {
-                EditorGUILayout.PropertyField(iterator, true);
+                if (readOnly)
+                    DrawReadOnlyField(iterator);
+                else
+                    EditorGUILayout.PropertyField(iterator, true);
                 if (!iterator.NextVisible(false))
                     break;
             }
+        }
+
+        private static void DrawReadOnlyField(SerializedProperty property)
+        {
+            if (!TryResolveProjectReference(property, out var asset))
+            {
+                using (new EditorGUI.DisabledScope(true))
+                    EditorGUILayout.PropertyField(property, true);
+                return;
+            }
+
+            if (EditorGUI.GetPropertyHeight(property, true) <= 0)
+                return;
+            var rect = EditorGUI.PrefixLabel(EditorGUILayout.GetControlRect(), new GUIContent(property.displayName, property.tooltip));
+            var content = asset != null
+                ? new GUIContent(EditorGUIUtility.ObjectContent(asset, asset.GetType())) { tooltip = "Select in Project" }
+                : new GUIContent("None");
+            using (new EditorGUI.DisabledScope(asset == null))
+            {
+                if (GUI.Button(rect, content, EditorStyles.objectField))
+                {
+                    EditorUtility.FocusProjectWindow();
+                    Selection.activeObject = asset;
+                    EditorGUIUtility.PingObject(asset);
+                }
+            }
+        }
+
+        private static bool TryResolveProjectReference(SerializedProperty property, out Object asset)
+        {
+            asset = null;
+            if (property.propertyType == SerializedPropertyType.ObjectReference)
+            {
+                asset = property.objectReferenceValue;
+                return asset != null && EditorUtility.IsPersistent(asset);
+            }
+            if (property.propertyType != SerializedPropertyType.Generic || property.isArray)
+                return false;
+
+            object value;
+            try
+            {
+                value = property.boxedValue;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+            if (value is not AssetReference reference)
+                return false;
+
+            if (!string.IsNullOrEmpty(AssetDatabase.GUIDToAssetPath(reference.AssetGUID)))
+                asset = reference.editorAsset;
+            return true;
         }
 
         public static void DrawFields(Rect position, SerializedProperty property)

@@ -31,12 +31,13 @@ namespace DingoGameObjectsCMS.Tests.Editor
             _catalogScope = ContentTypeCatalogTestScope.Push(typeof(PrefabAuthoringEarly_GAC), typeof(PrefabAuthoringAlpha_GAC), typeof(PrefabAuthoringBeta_GAC), typeof(PrefabAuthoringDerivedAlpha_GAC));
         }
 
-        public GameAssetAuthoring CreatePrefab(string name, IEnumerable<GameAssetComponent> components = null, bool withConverter = false)
+        public GameAssetAuthoring CreatePrefab(string name, IEnumerable<GameAssetComponent> components = null, bool withConverter = false, string assetType = "training-prop")
         {
             var root = new GameObject(name);
             try
             {
                 var authoring = root.AddComponent<GameAssetAuthoring>();
+                authoring.SetAssetType(assetType);
                 authoring.SetComponents(components ?? new GameAssetComponent[] { new PrefabAuthoringBeta_GAC() });
                 if (withConverter)
                     authoring.SetConverters(new[] { new GameAssetAuthoringConverterBinding(root.transform, new PrefabAuthoringTransformConverter { Offset = 5 }) });
@@ -107,7 +108,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(PrefabGameAssetDefinitions.TryPrepare(_index, out _definitions, out var error), Is.True, error);
             Assert.That(_definitions.TryResolveReference(reference, out var resolved), Is.True);
             Assert.That(resolved.RequestedKey.Mod, Is.EqualTo("_p_unity"));
-            Assert.That(resolved.RequestedKey.Type, Is.EqualTo("prefab"));
+            Assert.That(resolved.RequestedKey.Type, Is.EqualTo("training-prop"));
             Assert.That(resolved.RequestedKey.Key, Is.EqualTo(guid));
             Assert.That(resolved.RequestedKey.Version, Is.EqualTo("0.0.0"));
             Assert.That(_definitions.TryGetAsset(reference, out var asset), Is.True);
@@ -220,7 +221,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
             Assert.That(PrefabGameAssetDefinitions.TryPrepare(_index, out _definitions, out var error), Is.True, error);
             Assert.That(error, Is.Null);
             Assert.That(_definitions.TryGetAsset(broken, out var fallback), Is.True);
-            Assert.That(fallback.Key, Is.EqualTo(new GameAssetKey(PrefabGameAssetDefinitions.MOD, PrefabGameAssetDefinitions.TYPE, brokenGuid, PrefabGameAssetDefinitions.VERSION)));
+            Assert.That(fallback.Key, Is.EqualTo(new GameAssetKey(PrefabGameAssetDefinitions.MOD, "training-prop", brokenGuid, PrefabGameAssetDefinitions.VERSION)));
             Assert.That(fallback.GUID, Is.EqualTo(Hash128.Parse(brokenGuid)));
             Assert.That(fallback.Components, Is.Empty);
             Assert.That(_definitions.TryGetAsset(healthy, out var healthyAsset), Is.True);

@@ -419,7 +419,7 @@ namespace DingoGameObjectsCMS.Editor
             return technical ? $"{name} · {value.InstanceId}" : name;
         }
 
-        private static bool IsNativePrefab(GameAssetKey key) => key.Mod == PrefabGameAssetDefinitions.MOD && key.Type == PrefabGameAssetDefinitions.TYPE;
+        private static bool IsNativePrefab(GameAssetKey key) => key.Mod == PrefabGameAssetDefinitions.MOD;
 
         private static string PrefabName(GameAssetKey key)
         {

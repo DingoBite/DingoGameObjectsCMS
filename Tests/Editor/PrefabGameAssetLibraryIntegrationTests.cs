@@ -72,10 +72,10 @@ namespace DingoGameObjectsCMS.Tests.Editor
         {
             var authoring = _assets.CreatePrefab("readable-root");
             var guid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(authoring));
-            var canonical = new GameAssetKey("_p_unity", "prefab", guid, "0.0.0");
-            var readable = new GameAssetKey("_p_unity", "prefab", "Training-Crate", "0.0.0");
-            var latest = new GameAssetKey("_p_unity", "prefab", "training-crate", string.Empty);
-            var unknown = new GameAssetKey("_p_unity", "prefab", "training-crate", "9.0.0");
+            var canonical = new GameAssetKey("_p_unity", "training-prop", guid, "0.0.0");
+            var readable = new GameAssetKey("_p_unity", "training-prop", "Training-Crate", "0.0.0");
+            var latest = new GameAssetKey("_p_unity", "training-prop", "training-crate", string.Empty);
+            var unknown = new GameAssetKey("_p_unity", "training-prop", "training-crate", "9.0.0");
             _index.ReplaceEntries(new[] { new PrefabGameAssetIndexEntry(guid, authoring, "native-content-hash", " training-crate ") });
 
             Assert.That(PrefabGameAssetDefinitions.TryPrepare(_index, out _definitions, out var error), Is.True, error);
@@ -118,7 +118,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
 
             Assert.That(PrefabGameAssetDefinitions.TryPrepare(_index, out _definitions, out var error), Is.True, error);
             var library = GameAssetLibraryLockBuilder.Build(_templates, Array.Empty<ModPackage>(), _definitions);
-            var alias = new GameAssetKey("_p_unity", "prefab", readable, "0.0.0");
+            var alias = new GameAssetKey("_p_unity", "training-prop", readable, "0.0.0");
             Assert.That(GameAssetLibraryLockBuilder.TryResolve(alias, library, out var resolved), Is.EqualTo(collidesWithGuid));
             if (collidesWithGuid)
             {
@@ -126,11 +126,36 @@ namespace DingoGameObjectsCMS.Tests.Editor
                 Assert.That(_definitions.TryResolveRootKey(alias, out var canonical), Is.True);
                 Assert.That(canonical, Is.EqualTo(alias));
             }
-            var firstCanonical = new GameAssetKey("_p_unity", "prefab", firstGuid, "0.0.0");
+            var firstCanonical = new GameAssetKey("_p_unity", "training-prop", firstGuid, "0.0.0");
             Assert.That(GameAssetLibraryLockBuilder.TryResolve(firstCanonical, library, out _), Is.True);
-            Assert.That(GameAssetLibraryLockBuilder.TryResolve(new GameAssetKey("_p_unity", "prefab", secondGuid, "0.0.0"), library, out _), Is.True);
+            Assert.That(GameAssetLibraryLockBuilder.TryResolve(new GameAssetKey("_p_unity", "training-prop", secondGuid, "0.0.0"), library, out _), Is.True);
             Assert.That(_definitions.TryReadPreparedNativePrefab(firstCanonical, null, null, null, out var rejectedAlias), Is.True);
             Assert.That(rejectedAlias.ReadableKey, Is.Null);
+        }
+
+        [Test]
+        public void ReadablePrefabKeysAreScopedBySemanticType()
+        {
+            var prop = _assets.CreatePrefab("typed-prop");
+            var door = _assets.CreatePrefab("typed-door", assetType: "door");
+            var propGuid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(prop));
+            var doorGuid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(door));
+            const string alias = "training";
+            _index.ReplaceEntries(new[]
+            {
+                new PrefabGameAssetIndexEntry(propGuid, prop, "prop-hash", alias),
+                new PrefabGameAssetIndexEntry(doorGuid, door, "door-hash", alias)
+            });
+
+            Assert.That(PrefabGameAssetDefinitions.TryPrepare(_index, out _definitions, out var error), Is.True, error);
+            var library = GameAssetLibraryLockBuilder.Build(_templates, Array.Empty<ModPackage>(), _definitions);
+            var propAlias = new GameAssetKey("_p_unity", "training-prop", alias, "0.0.0");
+            var doorAlias = new GameAssetKey("_p_unity", "door", alias, "0.0.0");
+            Assert.That(library.TryGet(propAlias, out var propEntry), Is.True);
+            Assert.That(library.TryGet(doorAlias, out var doorEntry), Is.True);
+            Assert.That(propEntry.ResolvedKey, Is.EqualTo(new GameAssetKey("_p_unity", "training-prop", propGuid, "0.0.0")));
+            Assert.That(doorEntry.ResolvedKey, Is.EqualTo(new GameAssetKey("_p_unity", "door", doorGuid, "0.0.0")));
+            Assert.That(_definitions.TryResolveRootKey(new GameAssetKey("_p_unity", "door", propGuid, "0.0.0"), out _), Is.False);
         }
 
         [Test]
@@ -139,9 +164,9 @@ namespace DingoGameObjectsCMS.Tests.Editor
             using var componentTypes = RuntimeComponentTypeRegistry.InitializeScoped(new Manifest { Version = RuntimeComponentTypeRegistry.CURRENT_MANIFEST_VERSION, Types = new List<Entry>() });
             var authoring = _assets.CreatePrefab("prepared-readable-root");
             var guid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(authoring));
-            var canonical = new GameAssetKey("_p_unity", "prefab", guid, "0.0.0");
-            var original = new GameAssetKey("_p_unity", "prefab", "reading-original", "0.0.0");
-            var renamed = new GameAssetKey("_p_unity", "prefab", "reading-renamed", string.Empty);
+            var canonical = new GameAssetKey("_p_unity", "training-prop", guid, "0.0.0");
+            var original = new GameAssetKey("_p_unity", "training-prop", "reading-original", "0.0.0");
+            var renamed = new GameAssetKey("_p_unity", "training-prop", "reading-renamed", string.Empty);
             var codecs = new RuntimePatchCodecRegistry("prepared-readable-root");
             _index.ReplaceEntries(new[] { new PrefabGameAssetIndexEntry(guid, authoring, "same-native-content-hash", original.Key) });
 
@@ -613,7 +638,7 @@ namespace DingoGameObjectsCMS.Tests.Editor
         public void ExplicitCatalogComparisonChecksPackagedAndDerivedMaterializedHashesAndGuidChanges()
         {
             var rootKey = new GameAssetKey("package", "data", "root", "1.0.0");
-            var derivedKey = new GameAssetKey(PrefabGameAssetDefinitions.MOD, "prefab", "definition#snapshot", "0.0.0");
+            var derivedKey = new GameAssetKey(PrefabGameAssetDefinitions.MOD, "training-prop", "definition#snapshot", "0.0.0");
             var rootGuid = Hash128.Compute("comparison-root");
             var derivedGuid = Hash128.Compute("comparison-derived");
             var locked = new GameAssetLibraryLock();
