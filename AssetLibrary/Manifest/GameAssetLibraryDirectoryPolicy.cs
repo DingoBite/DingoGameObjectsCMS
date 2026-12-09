@@ -1,11 +1,27 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace DingoGameObjectsCMS.AssetLibrary.Manifest
 {
     public static class GameAssetLibraryDirectoryPolicy
     {
+        public static IEnumerable<(string Id, string Root)> EnumerateModuleRoots(string basePackageRoot, string assetsRoot)
+        {
+            var baseModule = GameAssetLibraryManifest.BASE_MOD;
+            yield return (baseModule, string.IsNullOrWhiteSpace(basePackageRoot) ? Path.Combine(assetsRoot, baseModule) : basePackageRoot);
+            if (!Directory.Exists(assetsRoot))
+                yield break;
+
+            foreach (var root in EnumerateModuleDirectories(assetsRoot).OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+            {
+                var id = Path.GetFileName(root);
+                if (!string.Equals(id, baseModule, StringComparison.OrdinalIgnoreCase))
+                    yield return (id, root);
+            }
+        }
+
         public static bool IsIgnoredLibraryDirectory(string directoryPath)
         {
             if (string.IsNullOrWhiteSpace(directoryPath))

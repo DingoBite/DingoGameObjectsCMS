@@ -901,6 +901,12 @@ namespace DingoGameObjectsCMS.RuntimeObjects.Stores
 
         public bool TryTakeRO(long id, out GameRuntimeObject gameRuntimeObject) => _all.V.TryGetValue(id, out gameRuntimeObject);
 
+        public bool TryTakeRO(RuntimeInstance instance, out GameRuntimeObject gameRuntimeObject)
+        {
+            gameRuntimeObject = null;
+            return instance.Id > 0 && IsRuntimeInstanceActive(instance) && TryTakeRO(instance.Id, out gameRuntimeObject);
+        }
+
         public bool TryTakeRW(Hash128 guid, out GameRuntimeObject gameRuntimeObject)
         {
             if (!TryGetId(guid, out var id))

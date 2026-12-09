@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using DingoGameObjectsCMS.AssetObjects;
 using DingoGameObjectsCMS.AssetObjects.Authoring;
 using DingoGameObjectsCMS.RuntimeObjects;
@@ -14,6 +15,11 @@ namespace DingoGameObjectsCMS.Editor.Authoring
         private GameAsset _packagedAsset;
         private bool _refresh = true;
         private string _message;
+        private GameAssetBrowserEntry? _source;
+        private bool _showSource;
+        private GameAssetKey? _effectiveKey;
+        private IReadOnlyList<NativePrefabFieldDecision> _fieldOrigins;
+        private string _inspectionMessage;
 
         public GameAssetKey Key => _key;
 
@@ -96,6 +102,9 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 }
                 else if (_message != null)
                     EditorGUILayout.HelpBox(_message, MessageType.Warning);
+
+                if (_source is { } source)
+                    DrawSource(source);
             }
             finally
             {
@@ -103,30 +112,97 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             }
         }
 
+        private void DrawSource(GameAssetBrowserEntry source)
+        {
+            EditorGUILayout.Space();
+            _showSource = EditorGUILayout.Foldout(_showSource, "Source", true);
+            if (!_showSource)
+                return;
+
+            EditorGUILayout.SelectableLabel(source.Key.ToString(), EditorStyles.textField, GUILayout.Height(EditorGUIUtility.singleLineHeight));
+            EditorGUILayout.SelectableLabel(source.SourcePath, EditorStyles.textField, GUILayout.Height(EditorGUIUtility.singleLineHeight));
+            if (source.Authoring == null)
+                return;
+
+            using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode))
+            {
+                if (GUILayout.Button("Resolve Native Overrides"))
+                    InspectNative(source.Key);
+            }
+            if (_inspectionMessage != null)
+                EditorGUILayout.HelpBox(_inspectionMessage, MessageType.Warning);
+            if (_effectiveKey is not { } effective)
+                return;
+
+            EditorGUILayout.LabelField("Effective key");
+            EditorGUILayout.SelectableLabel(effective.ToString(), EditorStyles.textField, GUILayout.Height(EditorGUIUtility.singleLineHeight));
+            if (_fieldOrigins is not { Count: > 0 })
+            {
+                EditorGUILayout.LabelField("No root overrides in this profile.");
+                return;
+            }
+
+            foreach (var field in _fieldOrigins)
+            {
+                var origin = field.Origin == NativePrefabFieldOrigin.Mod ? field.ModDocument.ToString() : field.Origin.ToString();
+                if (!field.Applied)
+                    origin += " (skipped)";
+                EditorGUILayout.LabelField(new GUIContent(field.Path, field.AuthoredValueJson), new GUIContent(origin, origin));
+            }
+        }
+
+        private void InspectNative(GameAssetKey key)
+        {
+            _effectiveKey = null;
+            _fieldOrigins = null;
+            if (!NativeCatalogPreview.TryOpen(out _, out var environment, out _, out _inspectionMessage))
+                return;
+
+            using (environment)
+            {
+                environment.TryReadPreparedNativePrefab(key, null, null, out var content);
+                _inspectionMessage = content.FallbackReason;
+                if (content.Effective == null)
+                    return;
+
+                _effectiveKey = environment.LibraryLock.TryGet(content.Effective.Key, out var entry) ? entry.ResolvedKey : content.Effective.Key;
+                _fieldOrigins = content.Provenance?.Fields;
+            }
+        }
+
         private void RefreshPreview()
         {
             _refresh = false;
+            _message = null;
+            _effectiveKey = null;
+            _fieldOrigins = null;
+            _inspectionMessage = null;
             if (!GameAssetEditorCatalog.HasName(_key))
                 return;
-            var path = GameAssetEditorCatalog.PrefabPath(_key);
-            var prefab = string.IsNullOrEmpty(path) ? null : AssetDatabase.LoadAssetAtPath<GameObject>(path);
-            if (prefab != null && prefab.TryGetComponent<GameAssetAuthoring>(out var authoring) &&
-                PrefabGameAssetDefinitions.TryGetAuthoredReference(authoring, out var reference) && reference.RequestedKey == _key)
+
+            var entries = GameAssetEditorCatalog.Read(out var diagnostics);
+            _source = GameAssetEditorCatalog.Resolve(entries, _key);
+            if (_source is not { } source)
             {
-                _message = null;
-                if (_inspector != null && _inspector.target == authoring)
+                ReleasePreview();
+                _message = $"No Game Asset source was found for {_key}.";
+                if (!string.IsNullOrEmpty(diagnostics))
+                    _message += $"\n{diagnostics}";
+                return;
+            }
+
+            if (source.Authoring != null)
+            {
+                if (_inspector != null && _inspector.target == source.Authoring)
                     return;
                 ReleasePreview();
-                _inspector = (GameAssetAuthoringInspector)UnityEditor.Editor.CreateEditor(authoring, typeof(GameAssetAuthoringInspector));
+                _inspector = (GameAssetAuthoringInspector)UnityEditor.Editor.CreateEditor(source.Authoring, typeof(GameAssetAuthoringInspector));
                 _inspector.ConfigureForPreview();
                 return;
             }
 
             ReleasePreview();
-            if (_key.Mod == PrefabGameAssetDefinitions.MOD)
-                _message = $"No prefab authoring definition was found for {_key}.";
-            else
-                _packagedAsset = GameAssetEditorCatalog.ReadPackagedAsset(_key, out _message);
+            _packagedAsset = GameAssetEditorCatalog.ReadDocument(source, out _message);
         }
 
         private void ReleasePreview()

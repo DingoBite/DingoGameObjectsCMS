@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using DingoGameObjectsCMS.RuntimeObjects.Commands;
 using DingoGameObjectsCMS.RuntimeObjects.Objects;
 using UnityEngine.Scripting;
+#if UNITY_EDITOR
+using DingoGameObjectsCMS.AssetObjects.Authoring;
+#endif
 
 namespace DingoGameObjectsCMS.AssetObjects
 {
@@ -52,5 +55,8 @@ namespace DingoGameObjectsCMS.AssetObjects
     {
         public virtual void SetupRuntimeComponent(GameRuntimeObject g) {}
         public virtual void SetupRuntimeCommand(GameRuntimeCommand g) {}
+#if UNITY_EDITOR
+        public virtual void CollectUnityResources(GameAssetUnityResources resources) {}
+#endif
     }
 }

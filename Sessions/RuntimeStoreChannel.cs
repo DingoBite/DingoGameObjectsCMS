@@ -163,6 +163,10 @@ namespace DingoGameObjectsCMS.Sessions
             return true;
         }
 
+        public bool OwnsAuthoritativeStore(RuntimeStore store) => OwnsCurrentAuthoritativeStore(store, _attemptVersion) && store.StoreGeneration == _generation;
+
+        public bool IsAuthoritativeReadyFor(RuntimeStore store) => IsAuthoritativeReady && ReferenceEquals(_authoritativeStore, store);
+
         public void SeedAuthoritativeStore()
         {
             if (_authoritativeStore?.HasFinalizedRestoreSnapshot == true)

@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Linq;
+using DingoGameObjectsCMS.AssetLibrary;
 using DingoGameObjectsCMS.AssetLibrary.Manifest;
 using DingoGameObjectsCMS.AssetObjects.Authoring;
 using DingoGameObjectsCMS.RuntimeObjects;
@@ -14,10 +16,10 @@ namespace DingoGameObjectsCMS.Editor.Authoring
 {
     public static class NativeCatalogPreview
     {
-        private static Func<PrefabGameAssetIndex, GameAssetRuntimeEnvironment> _openProfile;
+        private static Func<PrefabGameAssetIndex, string, string, GameAssetRuntimeEnvironment> _openProfile;
         private static string _profileName;
 
-        public static void Configure(string name, Func<PrefabGameAssetIndex, GameAssetRuntimeEnvironment> openProfile)
+        public static void Configure(string name, Func<PrefabGameAssetIndex, string, string, GameAssetRuntimeEnvironment> openProfile)
         {
             _profileName = name;
             _openProfile = openProfile;
@@ -25,15 +27,10 @@ namespace DingoGameObjectsCMS.Editor.Authoring
 
         public static JObject Read(JObject query)
         {
-            if (EditorApplication.isPlayingOrWillChangePlaymode)
-                return Failure("Native authoring preview requires Edit mode.");
-            if (_openProfile == null || !PrefabGameAssetIndexConfiguration.IsConfigured)
-                return Failure("This project has no configured native preview profile.");
-            var index = AssetDatabase.LoadAssetAtPath<PrefabGameAssetIndex>(PrefabGameAssetIndexConfiguration.IndexAssetPath);
-            if (index == null)
-                return Failure($"The prepared prefab index is unavailable at {PrefabGameAssetIndexConfiguration.IndexAssetPath}.");
+            if (!TryOpen(out var index, out var opened, out var roots, out var error))
+                return Failure(error);
 
-            using var environment = _openProfile(index);
+            using var environment = opened;
             var profile = new JObject
             {
                 ["name"] = _profileName,
@@ -46,12 +43,50 @@ namespace DingoGameObjectsCMS.Editor.Authoring
                 {
                     ["moduleId"] = module.Mod,
                     ["version"] = module.ManifestVersion,
-                    ["contentHash"] = module.ContentHash
+                    ["contentHash"] = module.ContentHash,
+                    ["sourceRoot"] = module.Mod == GameAssetLibraryManifest.BASE_MOD ? roots.BasePackageRoot : Path.Combine(roots.AssetsRoot, module.Mod)
                 }))
             };
             var result = Read(index, environment, query ?? new JObject());
             result["profile"] = profile;
             return result;
+        }
+
+        internal static bool TryOpen(out PrefabGameAssetIndex index, out GameAssetRuntimeEnvironment environment, out (string BasePackageRoot, string AssetsRoot) roots, out string error)
+        {
+            index = null;
+            environment = null;
+            roots = default;
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                error = "Native authoring preview requires Edit mode.";
+                return false;
+            }
+            if (_openProfile == null || !PrefabGameAssetIndexConfiguration.IsConfigured)
+            {
+                error = "This project has no configured native preview profile.";
+                return false;
+            }
+
+            index = GameAssetEditorCatalog.LoadPrefabIndex();
+            if (index == null)
+            {
+                error = $"The prepared prefab index is unavailable at {PrefabGameAssetIndexConfiguration.IndexAssetPath}.";
+                return false;
+            }
+
+            try
+            {
+                roots = GameAssetEditorCatalog.ResolveRoots();
+                environment = _openProfile(index, roots.BasePackageRoot, roots.AssetsRoot);
+                error = null;
+                return true;
+            }
+            catch (Exception exception)
+            {
+                error = exception.Message;
+                return false;
+            }
         }
 
         public static JObject Read(PrefabGameAssetIndex index, GameAssetRuntimeEnvironment environment, JObject query)

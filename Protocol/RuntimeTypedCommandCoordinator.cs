@@ -48,12 +48,14 @@ namespace DingoGameObjectsCMS.Protocol
         public Func<GameRuntimeComponent, RuntimeTypedCommandExecutionContext, RuntimeCommandRejectCode> Validate { get; private set; }
         public Action<GameRuntimeComponent, RuntimeTypedCommandExecutionContext> Bind { get; private set; }
         public bool IsActive { get; private set; } = true;
-        public RuntimeTypedCommandRegistration(Type componentType, Func<GameRuntimeComponent, RuntimeTypedCommandExecutionContext, RuntimeCommandRejectCode> validate, Action<GameRuntimeComponent, RuntimeTypedCommandExecutionContext> bind) { ComponentType = componentType; Validate = validate; Bind = bind; }
+        public object Metadata { get; private set; }
+        public RuntimeTypedCommandRegistration(Type componentType, Func<GameRuntimeComponent, RuntimeTypedCommandExecutionContext, RuntimeCommandRejectCode> validate, Action<GameRuntimeComponent, RuntimeTypedCommandExecutionContext> bind, object metadata = null) { ComponentType = componentType; Validate = validate; Bind = bind; Metadata = metadata; }
         public void Dispose()
         {
             IsActive = false;
             Validate = null;
             Bind = null;
+            Metadata = null;
         }
     }
 
@@ -106,12 +108,12 @@ namespace DingoGameObjectsCMS.Protocol
             Life = life;
         }
 
-        public IDisposable Register<T>(RuntimeTypedCommandValidator<T> validator, Action<T, RuntimeTypedCommandExecutionContext> binder, RuntimeCommandRatePolicy ratePolicy) where T : GameRuntimeComponent, ICommandLogic
+        public IDisposable Register<T>(RuntimeTypedCommandValidator<T> validator, Action<T, RuntimeTypedCommandExecutionContext> binder, RuntimeCommandRatePolicy ratePolicy, object metadata = null) where T : GameRuntimeComponent, ICommandLogic
         {
-            return Register(validator, binder, Schema.GetPayloadLimit(typeof(T)), ratePolicy);
+            return Register(validator, binder, Schema.GetPayloadLimit(typeof(T)), ratePolicy, metadata);
         }
 
-        public IDisposable Register<T>(RuntimeTypedCommandValidator<T> validator, Action<T, RuntimeTypedCommandExecutionContext> binder, int payloadLimit, RuntimeCommandRatePolicy ratePolicy) where T : GameRuntimeComponent, ICommandLogic
+        public IDisposable Register<T>(RuntimeTypedCommandValidator<T> validator, Action<T, RuntimeTypedCommandExecutionContext> binder, int payloadLimit, RuntimeCommandRatePolicy ratePolicy, object metadata = null) where T : GameRuntimeComponent, ICommandLogic
         {
             if (_disposed || Life?.IsCurrent == false)
                 throw new ObjectDisposedException(nameof(RuntimeTypedCommandCoordinator));
@@ -127,10 +129,12 @@ namespace DingoGameObjectsCMS.Protocol
                 RegisterRoute(type, payloadLimit, ratePolicy);
             if (_registrations.TryGetValue(type, out var previous))
                 previous.Dispose();
-            var registration = new RuntimeTypedCommandRegistration(typeof(T), (component, context) => validator((T)component, context), (component, context) => binder((T)component, context));
+            var registration = new RuntimeTypedCommandRegistration(typeof(T), (component, context) => validator((T)component, context), (component, context) => binder((T)component, context), metadata);
             _registrations[type] = registration;
             return registration;
         }
+
+        public T GetMetadata<T>(uint type) where T : class => _registrations.TryGetValue(type, out var registration) && registration.IsActive ? registration.Metadata as T : null;
 
         private void RegisterRoute(uint type, int payloadLimit, RuntimeCommandRatePolicy ratePolicy)
         {

@@ -59,9 +59,9 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             var details = new Label { style = { marginLeft = 8, marginBottom = 4, overflow = Overflow.Hidden, textOverflow = TextOverflow.Ellipsis, whiteSpace = WhiteSpace.NoWrap } };
             _browser.SelectionChanged += () =>
             {
-                var key = _browser.SelectedKey;
-                details.text = key?.ToString() ?? string.Empty;
-                details.tooltip = details.text;
+                var entry = _browser.SelectedEntry;
+                details.text = entry?.Key.ToString() ?? string.Empty;
+                details.tooltip = entry is { } source ? $"{source.Key}\n{source.SourcePath}" : string.Empty;
             };
             content.Add(details);
         }

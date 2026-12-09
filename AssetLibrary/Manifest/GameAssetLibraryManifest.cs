@@ -365,42 +365,12 @@ namespace DingoGameObjectsCMS.AssetLibrary
         private List<MountInfo> BuildModRootSnapshot()
         {
             var result = new List<MountInfo>();
-            var order = 0;
-
             var assetsRoot = TakeSessionAssetsRootPath();
             Directory.CreateDirectory(assetsRoot);
-
-            var baseRoot = !string.IsNullOrWhiteSpace(
-                    _basePackageRoot)
-                ? _basePackageRoot
-                : Path.Combine(assetsRoot, BASE_MOD);
-            result.Add(new MountInfo(
-                baseRoot,
-                BASE_MOD,
-                priority: 0,
-                order: order++,
-                isSessionBaseline: true));
-
-            var directories = GameAssetLibraryDirectoryPolicy
-                .EnumerateModuleDirectories(assetsRoot)
-                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            for (var i = 0; i < directories.Length; i++)
+            foreach (var (id, root) in GameAssetLibraryDirectoryPolicy.EnumerateModuleRoots(_basePackageRoot, assetsRoot))
             {
-                var mod = Path.GetFileName(directories[i]);
-                if (string.Equals(mod, BASE_MOD, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                result.Add(new MountInfo(
-                    directories[i],
-                    mod,
-                    priority: 0,
-                    order,
-                    isSessionBaseline: true));
-                order++;
+                result.Add(new MountInfo(root, id, priority: 0, order: result.Count, isSessionBaseline: true));
             }
-
             return result;
         }
 

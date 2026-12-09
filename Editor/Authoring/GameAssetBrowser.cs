@@ -30,6 +30,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
         public event Action<GameAssetKey> Chosen;
 
         public GameAssetKey? SelectedKey => _tree.selectedItem is GameAssetBrowserRow row ? row.Key : null;
+        public GameAssetBrowserEntry? SelectedEntry => _tree.selectedItem is GameAssetBrowserRow row ? row.Entry : null;
 
         public GameAssetBrowser(IReadOnlyList<GameAssetBrowserEntry> entries, IEnumerable<string> types, bool picker, string diagnostics)
         {
@@ -82,7 +83,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
 
         public void Reveal(GameAssetKey key, bool clearFilters)
         {
-            var entry = FindEntry(key);
+            var entry = GameAssetEditorCatalog.Resolve(_entries, key);
             if (!entry.HasValue)
                 return;
             var exact = entry.Value.Key;
@@ -115,28 +116,6 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             if (!_types.Add(type))
                 _types.Remove(type);
             Rebuild();
-        }
-
-        private GameAssetBrowserEntry? FindEntry(GameAssetKey requested)
-        {
-            var normalized = GameAssetRequestKey.Normalize(requested);
-            var identity = GameAssetIdentityKey.Normalize(requested);
-            GameAssetBrowserEntry? latest = null;
-            foreach (var entry in _entries)
-            {
-                if (GameAssetRequestKey.Normalize(entry.Key) == normalized)
-                    return entry;
-                if (!string.IsNullOrWhiteSpace(entry.Alias))
-                {
-                    var alias = new GameAssetKey(entry.Key.Mod, entry.Key.Type, entry.Alias, entry.Key.Version);
-                    if (GameAssetRequestKey.Normalize(alias) == normalized)
-                        return entry;
-                }
-                if (string.IsNullOrEmpty(requested.Version) && GameAssetIdentityKey.Normalize(entry.Key) == identity &&
-                    (!latest.HasValue || GameAssetVersionUtils.Compare(entry.Key.Version, latest.Value.Key.Version) > 0))
-                    latest = entry;
-            }
-            return latest;
         }
 
         private string[] SearchTerms() => (_search.value ?? string.Empty).Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
@@ -191,7 +170,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
         }
 
         private TreeViewItemData<GameAssetBrowserRow> AssetRow(GameAssetBrowserEntry entry, string label) =>
-            new(Id("asset/" + GameAssetRequestKey.Normalize(entry.Key)), new GameAssetBrowserRow(label, entry.Key));
+            new(Id("asset/" + GameAssetRequestKey.Normalize(entry.Key)), new GameAssetBrowserRow(label, entry.Key, entry));
 
         private void Select(int id)
         {
@@ -213,23 +192,25 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             row.Add(new Label { name = "label", style = { flexShrink = 1, overflow = Overflow.Hidden, textOverflow = TextOverflow.Ellipsis, whiteSpace = WhiteSpace.NoWrap } });
             row.RegisterCallback<PointerDownEvent>(evt =>
             {
-                if (evt.button != 0 || !evt.ctrlKey || row.userData is not GameAssetBrowserRow { Key: { } key } || !GameAssetEditorCatalog.HasName(key))
+                if (evt.button != 0 || !evt.ctrlKey || row.userData is not GameAssetBrowserRow { Entry: { } entry })
                     return;
                 evt.StopImmediatePropagation();
-                GameAssetPreviewWindow.Open(key);
+                GameAssetPreviewWindow.Open(entry.Key);
             }, TrickleDown.TrickleDown);
             row.AddManipulator(new ContextualMenuManipulator(evt =>
             {
-                if (row.userData is not GameAssetBrowserRow { Key: { } key } || !GameAssetEditorCatalog.HasName(key))
+                if (row.userData is not GameAssetBrowserRow { Entry: { } entry })
                     return;
-                evt.menu.AppendAction("Preview", _ => GameAssetPreviewWindow.Open(key));
-                var path = GameAssetEditorCatalog.PrefabPath(key);
-                if (!string.IsNullOrEmpty(path) && AssetDatabase.LoadAssetAtPath<GameObject>(path) is { } prefab)
+                evt.menu.AppendAction("Preview", _ => GameAssetPreviewWindow.Open(entry.Key));
+                if (entry.Authoring != null)
+                {
+                    var prefab = entry.Authoring.gameObject;
                     evt.menu.AppendAction("Find in Project", _ =>
                     {
                         EditorUtility.FocusProjectWindow();
                         EditorGUIUtility.PingObject(prefab);
                     });
+                }
                 evt.StopPropagation();
             }));
             return row;
@@ -243,7 +224,7 @@ namespace DingoGameObjectsCMS.Editor.Authoring
             element.Q<Image>("icon").image = !row.Key.HasValue ? _folderIcon :
                 row.Key.Value.Mod == PrefabGameAssetDefinitions.MOD ? _prefabIcon :
                 GameAssetEditorCatalog.HasName(row.Key.Value) ? _assetIcon : null;
-            element.tooltip = row.Key.HasValue && GameAssetEditorCatalog.HasName(row.Key.Value) ? row.Key.Value.ToString() : row.Name;
+            element.tooltip = row.Entry is { } entry ? $"{entry.Key}\n{entry.SourcePath}" : row.Name;
         }
     }
 
@@ -251,11 +232,13 @@ namespace DingoGameObjectsCMS.Editor.Authoring
     {
         public readonly string Name;
         public readonly GameAssetKey? Key;
+        public readonly GameAssetBrowserEntry? Entry;
 
-        public GameAssetBrowserRow(string name, GameAssetKey? key = null)
+        public GameAssetBrowserRow(string name, GameAssetKey? key = null, GameAssetBrowserEntry? entry = null)
         {
             Name = name;
             Key = key;
+            Entry = entry;
         }
     }
 }
